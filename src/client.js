@@ -30,6 +30,8 @@ window.__ModuleLoader__.load({
     try { primitives = require('@deepseek-ai/dsh-client-ui-primitives') } catch { primitives = null }
     const DisclosureRow = primitives?.DisclosureRow ?? null
     const HostButton = primitives?.Button ?? null
+    /** 宿主悬停提示（label prop + 单个可接 ref 的 children）；聚焦时也显示，键盘可达。 */
+    const HostTooltip = primitives?.Tooltip ?? null
     /** 统一按钮工厂：优先宿主 Button，否则原生 button.qp-btn；调用方只关心 props 与文字。 */
     const makeButton = (props, label) => (HostButton !== null
       ? h(HostButton, { variant: 'outline', size: 'sm', ...props }, label)
@@ -40,11 +42,17 @@ window.__ModuleLoader__.load({
     /** SSE 失败后的轮询间隔。 */
     const POLL_FALLBACK_MS = 8000
     /**
-     * 等待态窗口：轮次结束时刻距今在此之内、且该轮还没有俏皮话时，显示占位。
-     * 超过窗口仍没有（host 关闭、空轮跳过、生成失败且无兜底）就不再占位。
-     * 翻历史时旧轮次早已超出窗口，不会闪占位。
+     * SSE 未连通时的等待态窗口：轮次结束时刻距今在此之内、且该轮还没有俏皮话时，
+     * 显示占位。超过窗口仍没有（host 关闭、空轮跳过、生成失败且无兜底）就不再占位；
+     * 翻历史时旧轮次早已超出窗口，不会闪占位。SSE 连通时改用更短的小窗（见 LIVE_WINDOW_MS）。
      */
     const WAIT_WINDOW_MS = 15_000
+    /**
+     * SSE 连通时的等待态窗口：turn/end 与 generating 状态帧之间只有几毫秒的事件
+     * 间隙，host 明确说在生成（pending）时占位不受窗口限制；这个短窗只兜住
+     * 「帧还没到」的间隙，长耗时不靠它硬撑——等待点何时消失由 done / quip 帧决定。
+     */
+    const LIVE_WINDOW_MS = 3_000
     /** turnTail 槽登记 id：新 id 与宿主条目并列。 */
     const TAIL_ID = 'dsh-quip'
     /** settings.section 槽登记 id（与 tail 分开，避免同 id 注册互相干扰；宿主插件页 order 15，本分区排其后）。 */
@@ -136,6 +144,17 @@ window.__ModuleLoader__.load({
         genRawText: '输出原文',
         genReasoning: '俏皮话模型的思考',
         genConfig: '配置快照',
+        advanced: '高级选项',
+        advMaxChars: '单句字数上限',
+        advMaxCharsHint: '一句话的字数上限，写进系统提示；显示永不截断。范围 8–200。',
+        advTemperature: '生成温度',
+        advTemperatureHint: '越高越发散。范围 0–2，步长 0.1。',
+        advFallback: '失败时用兜底句',
+        advFallbackHint: '模型调用失败或无输出时，改用内置兜底池（按风格）。',
+        advIncludeInterrupted: '中断的轮次也生成',
+        advIncludeInterruptedHint: '被中断的轮次也尝试生成（素材为已输出的部分）。',
+        advHistoryPerSession: '每会话保留条数',
+        advHistoryPerSessionHint: '每个会话在内存中保留的俏皮话条数。范围 4–512。',
       },
       en: {
         settingsNav: 'Quip footer',
@@ -220,6 +239,17 @@ window.__ModuleLoader__.load({
         genRawText: 'Raw output',
         genReasoning: 'Quip model\'s reasoning',
         genConfig: 'Config snapshot',
+        advanced: 'Advanced options',
+        advMaxChars: 'Max characters per line',
+        advMaxCharsHint: 'Character budget for one line, written into the system prompt; display is never truncated. Range 8–200.',
+        advTemperature: 'Generation temperature',
+        advTemperatureHint: 'Higher is more creative. Range 0–2, step 0.1.',
+        advFallback: 'Fallback line on failure',
+        advFallbackHint: 'When the model call fails or returns nothing, use the built-in fallback pool (by style).',
+        advIncludeInterrupted: 'Generate for interrupted turns',
+        advIncludeInterruptedHint: 'Also try interrupted turns (the material is what was already output).',
+        advHistoryPerSession: 'Kept per session',
+        advHistoryPerSessionHint: 'How many quips each session keeps in memory. Range 4–512.',
       },
     }
 
@@ -310,12 +340,14 @@ window.__ModuleLoader__.load({
       'font-size:12px;line-height:20px;white-space:nowrap;cursor:pointer}',
       '.qp-btn[disabled]{opacity:.55;cursor:default}',
       '@media (hover: hover){.qp-btn:hover:not([disabled]){background:var(--dsw-alias-interactive-bg-hover)}}',
-      '.qp-select:focus-visible,.qp-text:focus-visible,.qp-area:focus-visible,.qp-btn:focus-visible,.qp-gen-head:focus-visible{',
+      '.qp-select:focus-visible,.qp-text:focus-visible,.qp-area:focus-visible,.qp-btn:focus-visible,.qp-gen-head:focus-visible,.qp-adv-head:focus-visible{',
       'outline:var(--dsw-focus-ring-width) solid var(--dsw-focus-ring-color,var(--dsw-alias-state-business-primary));',
       'outline-offset:2px}',
       '.qp-status{font-size:12px;line-height:18px;color:var(--dsw-alias-label-tertiary)}',
       // 折叠标题行（宿主没有 DisclosureRow 时的自绘版）：整行可点，右侧按钮 + chevron
-      '.qp-gen-head{display:flex;justify-content:space-between;align-items:center;gap:12px;',
+      // qp-gen-head 是生成记录面板的标题行、qp-adv-head 是高级选项分区——共用一套布局样式，
+      // 类名分开是为了选择器互不干扰（面板标题行有专属的 role=button 测试与交互路径）
+      '.qp-gen-head,.qp-adv-head{display:flex;justify-content:space-between;align-items:center;gap:12px;',
       'min-height:36px;padding:4px 0;cursor:pointer;border-radius:var(--dsw-radius-sm)}',
       '.qp-gen-head-title{display:flex;align-items:center;gap:8px;min-width:0;color:var(--dsw-alias-label-primary);',
       'font-size:13px;line-height:22px}',
@@ -338,7 +370,13 @@ window.__ModuleLoader__.load({
       '.qp-gen-row:hover{background:var(--dsw-alias-interactive-bg-hover)}',
       '.qp-gen-row:focus-visible{outline:var(--dsw-focus-ring-width) solid var(--dsw-focus-ring-color,var(--dsw-alias-state-business-primary));',
       'outline-offset:-2px}',
-      '.qp-gen-when{flex:none;width:84px;color:var(--dsw-alias-label-tertiary);font-variant-numeric:tabular-nums}',
+      // 时间列带月日：记录跨天保存，只看时分像乱序；窄面板（容器查询）下日期部分单独隐藏、列宽收窄
+      '.qp-gen-when{flex:none;width:84px;color:var(--dsw-alias-label-tertiary);font-variant-numeric:tabular-nums;white-space:nowrap}',
+      // 轮次与会话列：定位一条记录用的短标识（窄面板下与模型列一起让位）
+      '.qp-gen-turn{flex:none;color:var(--dsw-alias-label-tertiary);font-variant-numeric:tabular-nums;white-space:nowrap}',
+      '.qp-gen-session{flex:none;max-width:76px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;',
+      'color:var(--dsw-alias-label-quaternary, var(--dsw-alias-label-tertiary));',
+      'font-family:var(--dsh-font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);font-size:11px}',
       '.qp-gen-file{flex:0 1 120px;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;',
       'color:var(--dsw-alias-label-quaternary, var(--dsw-alias-label-tertiary));',
       'font-family:var(--dsh-font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);font-size:11px}',
@@ -352,8 +390,12 @@ window.__ModuleLoader__.load({
       '.qp-gen-badge[data-outcome]{color:var(--dsw-alias-state-warning-primary, var(--dsw-alias-label-secondary));',
       'background:var(--dsw-alias-state-warning-fill, var(--dsw-alias-interactive-bg-hover))}',
       '.qp-gen-text{flex:1 1 80px;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}',
-      // 窄面板（web 版设置弹窗约 560px）：模型列让位给文本；完整路由仍在 hover title 与详情里
+      // 窄面板（web 版设置弹窗约 560px）：模型列让位给文本；完整路由仍在 Tooltip 与详情里
       '@container (max-width: 640px){.qp-gen-model{display:none}}',
+      '@container (max-width: 640px){.qp-gen-session{display:none}}',
+      '@container (max-width: 640px){.qp-gen-turn{display:none}}',
+      // 时间列在窄面板下只留时分：日期部分（.qp-gen-when-date）单独隐藏，列宽收窄到时分所需
+      '@container (max-width: 640px){.qp-gen-when{width:44px}.qp-gen-when-date{display:none}}',
       '.qp-gen-meta{flex:none;margin-left:auto;color:var(--dsw-alias-label-tertiary);font-size:11px;',
       'font-variant-numeric:tabular-nums;white-space:nowrap}',
       // 详情：缩进 + 顶部分割线，坐标走两列网格，多行内容走带标签的块
@@ -366,6 +408,13 @@ window.__ModuleLoader__.load({
       'font-variant-numeric:tabular-nums}',
       '.qp-gen-kv dd.qp-mono{font-family:var(--dsh-font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);font-size:11.5px}',
       '.qp-gen-block-label{font-size:11px;line-height:16px;color:var(--dsw-alias-label-tertiary);margin-bottom:3px}',
+      // 默认折叠的内容块（系统提示词）：标签行可点展开，chevron 随开合旋转
+      '.qp-gen-block-toggle{display:inline-flex;align-items:center;gap:4px;padding:0;border:0;',
+      'background:transparent;color:var(--dsw-alias-label-tertiary);font:inherit;font-size:11px;',
+      'line-height:16px;cursor:pointer}',
+      '.qp-gen-block-toggle .qp-gen-chevron svg{width:10px;height:10px}',
+      '.qp-gen-block-toggle:focus-visible{outline:var(--dsw-focus-ring-width) solid var(--dsw-focus-ring-color,var(--dsw-alias-state-business-primary));',
+      'outline-offset:2px}',
       '.qp-gen-main{font-size:13px;line-height:20px;color:var(--dsw-alias-label-primary);overflow-wrap:anywhere}',
       '.qp-gen-detail pre{margin:0;padding:8px 10px;border-radius:var(--dsw-radius-sm);',
       'background:var(--dsw-alias-interactive-bg-hover);color:var(--dsw-alias-label-primary);',
@@ -381,9 +430,13 @@ window.__ModuleLoader__.load({
     // ---- 每会话数据 store ----
     /**
      * @typedef {{ v?: number, turn: number, text: string, style?: string, source?: string, provider?: string | null, model?: string | null, usage?: Record<string, number> | null, time?: number }} QuipEntry
+     * @typedef {{ enabled?: boolean, subagent?: boolean, includeInterrupted?: boolean, generating?: number[] }} WatchInfo
+     * @typedef {{ watch: WatchInfo | null, pending: Set<number>, settled: Set<number>, streamLive: boolean }} StatusSnapshot
      * @typedef {{ refCount: number, es: EventSource | null, pollTimer: number | null,
      *            entries: Map<number, QuipEntry>, listeners: Set<() => void>,
-     *            snapshotVersion: number }} SessionStore
+     *            snapshotVersion: number,
+     *            watch: WatchInfo | null, pending: Set<number>, settled: Set<number>,
+     *            streamLive: boolean, status: StatusSnapshot }} SessionStore
      */
     const stores = new Map()
 
@@ -400,6 +453,17 @@ window.__ModuleLoader__.load({
         const data = await apiGet(`${API}/quips?session=${encodeURIComponent(sessionId)}`)
         if (!Array.isArray(data?.quips)) return
         let changed = false
+        // watch 是 host 的状态源（总开关 / 子代理标记 / includeInterrupted / 此刻在生成的轮次）；
+        // 旧版 host 或请求失败时没有这个字段，等待态回退到纯时间窗判断
+        if (data.watch !== null && typeof data.watch === 'object') {
+          store.watch = data.watch
+          if (Array.isArray(data.watch.generating)) {
+            // 页面刷新 / 切换会话后从这里恢复 pending；host 列表是权威——已收到 done 的轮次不再拉回
+            store.pending = new Set(data.watch.generating.filter(
+              (turn) => typeof turn === 'number' && !store.settled.has(turn)))
+          }
+          changed = true
+        }
         for (const entry of data.quips) {
           if (entry && typeof entry.turn === 'number' && typeof entry.text === 'string'
             && store.entries.get(entry.turn)?.text !== entry.text) {
@@ -413,23 +477,55 @@ window.__ModuleLoader__.load({
 
     /** 通知全部订阅者。 */
     function notify(store) {
+      // status 是订阅方的不可变快照：Set/对象每次重建新引用，useSyncExternalStore 才能感知变化
+      store.status = {
+        watch: store.watch,
+        pending: new Set(store.pending),
+        settled: new Set(store.settled),
+        streamLive: store.streamLive,
+      }
       store.snapshotVersion += 1
       for (const listener of [...store.listeners]) listener()
     }
 
     /** 打开 SSE；失败到 CLOSED 时安排轮询兜底。 */
     function openStream(sessionId, store) {
+      // 子代理会话 host 不推俏皮话：不订阅也不轮询（watch.subagent 由 /quips 响应给出）
+      if (store.watch?.subagent === true) return
       if (store.es !== null || typeof EventSource !== 'function') {
         if (store.es === null) startPolling(sessionId, store)
         return
       }
       const es = new EventSource(`${API}/watch?session=${encodeURIComponent(sessionId)}`)
       store.es = es
+      es.onopen = () => {
+        if (store.es === es) {
+          store.streamLive = true
+          notify(store)
+          // 连接建立（含 EventSource 自动重连）期间 host 可能已发过 generating 帧：
+          // 补拉一次全量，用响应里的 watch.generating 把漏掉的 pending 补回来。
+          // refresh 内部吞掉所有错误，reject 不会冒出来。
+          void refresh(sessionId, store)
+        }
+      }
       es.onmessage = (message) => {
         try {
           const entry = JSON.parse(message.data)
+          // 状态帧只迁移等待态，不带文本；quip 帧（有 text 无 state）写尾注并顺带清理 pending
+          if (entry?.state === 'generating' && typeof entry.turn === 'number') {
+            store.pending.add(entry.turn)
+            notify(store)
+            return
+          }
+          if (entry?.state === 'done' && typeof entry.turn === 'number') {
+            store.pending.delete(entry.turn)
+            store.settled.add(entry.turn)
+            notify(store)
+            return
+          }
           if (entry && typeof entry.turn === 'number' && typeof entry.text === 'string') {
             store.entries.set(entry.turn, entry)
+            store.pending.delete(entry.turn)
             notify(store)
           }
         } catch { /* 跳过坏帧 */ }
@@ -440,6 +536,8 @@ window.__ModuleLoader__.load({
           if (store.es === es) {
             store.es = null
             es.close()
+            store.streamLive = false
+            notify(store)
             startPolling(sessionId, store)
           }
         }
@@ -448,6 +546,7 @@ window.__ModuleLoader__.load({
 
     /** 轮询兜底（SSE 不可用时）。 */
     function startPolling(sessionId, store) {
+      if (store.watch?.subagent === true) return
       if (store.pollTimer !== null) return
       store.pollTimer = setInterval(() => {
         void refresh(sessionId, store)
@@ -458,13 +557,21 @@ window.__ModuleLoader__.load({
     function acquireStore(sessionId) {
       let store = stores.get(sessionId)
       if (store === undefined) {
-        store = { refCount: 0, es: null, pollTimer: null, entries: new Map(), listeners: new Set(), snapshotVersion: 0 }
+        store = {
+          refCount: 0, es: null, pollTimer: null, entries: new Map(), listeners: new Set(),
+          snapshotVersion: 0, watch: null, pending: new Set(), settled: new Set(),
+          streamLive: false,
+          status: { watch: null, pending: new Set(), settled: new Set(), streamLive: false },
+        }
         stores.set(sessionId, store)
       }
       store.refCount += 1
       if (store.refCount === 1) {
-        void refresh(sessionId, store)
-        openStream(sessionId, store)
+        // 先拉全量再订阅：是否建 SSE / 轮询要看 /quips 的 watch（子代理会话两者都不做），
+        // 请求失败时 watch 保持未知 → 按普通会话照常订阅，维持旧行为
+        void refresh(sessionId, store).then(() => {
+          if (store.refCount > 0) openStream(sessionId, store)
+        })
       }
       return store
     }
@@ -517,6 +624,33 @@ window.__ModuleLoader__.load({
       return valid ? quip : null
     }
 
+    /**
+     * 订阅会话的生成状态快照（watch / pending / settled / streamLive）。
+     * acquire/release 与 useQuip 各自成对执行：同一 store 引用计数 +2/-2，
+     * 幂等且不重复开连接（refCount === 1 才 refresh + openStream）。
+     */
+    function useSessionStatus(sessionId) {
+      const valid = sessionId !== null
+      const storeRef = React.useRef(null)
+      React.useEffect(() => {
+        if (!valid) return
+        const store = acquireStore(sessionId)
+        storeRef.current = store
+        return () => {
+          releaseStore(sessionId, store)
+          storeRef.current = null
+        }
+      }, [valid, sessionId])
+      const subscribe = React.useCallback((listener) => {
+        const store = storeRef.current
+        if (store === null) return () => {}
+        store.listeners.add(listener)
+        return () => store.listeners.delete(listener)
+      }, [])
+      const getSnapshot = React.useCallback(() => storeRef.current?.status ?? null, [])
+      return valid ? React.useSyncExternalStore(subscribe, getSnapshot, () => null) : null
+    }
+
     // ---- turnTail 渲染 ----
     /**
      * 从 owner props 解析轮次号。
@@ -532,22 +666,23 @@ window.__ModuleLoader__.load({
     }
 
     /**
-     * 等待态：轮次刚结束、俏皮话还没到时渲染占位。
-     * 只在「轮次结束时刻距今 < WAIT_WINDOW_MS」时占位，并定时在窗口到期后自动消失；
-     * 翻历史时旧轮次不满足条件，直接不渲染。
-     * @param {number} endedAt - 轮次结束时刻（turn/end 事件的 time）。
-     * @returns {boolean} 是否仍在等待窗口内。
+     * 窗口到期后的自动收起：占位由状态（pending / 无尾注 + 窗口内）决定，
+     * 这里只在「过了窗口」那一刻补一次重渲染，让条件自然变 false。
+     * 不留 expired 这类不会复位的标志——占位的出现与消失都有确定的状态迁移
+     * （generating 帧 / done 帧 / quip 帧 / 窗口到期）。
      */
-    function useWaiting(endedAt) {
-      const eligible = Number.isFinite(endedAt) && Date.now() - endedAt < WAIT_WINDOW_MS
-      const [expired, setExpired] = React.useState(false)
+    function useWaitWindow(active, endedAt, windowMs) {
+      const [, tick] = React.useState(0)
       React.useEffect(() => {
-        if (!eligible) return
-        const remain = WAIT_WINDOW_MS - (Date.now() - endedAt)
-        const timer = setTimeout(() => setExpired(true), Math.max(0, remain))
+        if (!active || !Number.isFinite(endedAt)) return
+        const remain = endedAt + windowMs - Date.now()
+        if (remain <= 0) {
+          tick((current) => current + 1)
+          return
+        }
+        const timer = setTimeout(() => tick((current) => current + 1), remain)
         return () => clearTimeout(timer)
-      }, [eligible, endedAt])
-      return eligible && !expired
+      }, [active, endedAt, windowMs])
     }
 
     /** turnTail 条目组件：props 收 session 作用域 sessionId 与 owner { turn, seq }。 */
@@ -555,7 +690,24 @@ window.__ModuleLoader__.load({
       const sessionId = typeof props.sessionId === 'string' ? props.sessionId : null
       const turn = turnOf(props)
       const quip = useQuip(sessionId, turn)
-      const waiting = useWaiting(turn >= 0 ? props.turn?.end?.time : NaN)
+      const status = useSessionStatus(sessionId)
+      const end = turn >= 0 && props.turn !== null && typeof props.turn === 'object' ? props.turn.end : null
+      const endedAt = Number.isFinite(end?.time) ? end.time : NaN
+      // 轮次结束原因：owner 的 turn/end 事件携带（end.data.reason.kind）；没拿到时按正常完成对待
+      const reason = typeof end?.data?.reason?.kind === 'string' ? end.data.reason.kind : 'completed'
+      // /quips 没带 watch（旧版 host 或请求失败）时回退现状：只按结束原因放行、走 15 秒窗口
+      const watch = status?.watch ?? null
+      const streamLive = watch !== null && status.streamLive === true
+      const gate = watch === null || (watch.enabled === true && watch.subagent !== true)
+      const interruptedOk = watch === null || watch.includeInterrupted === true
+      const kindOk = reason === 'completed'
+        || ((reason === 'aborted' || reason === 'interrupted') && interruptedOk)
+      const windowMs = streamLive ? LIVE_WINDOW_MS : WAIT_WINDOW_MS
+      const waiting = gate && kindOk && Number.isFinite(endedAt)
+        && quip === null
+        && !(status?.settled.has(turn) ?? false)
+        && ((status?.pending.has(turn) ?? false) || Date.now() - endedAt < windowMs)
+      useWaitWindow(waiting, endedAt, windowMs)
       if (quip === null) {
         return waiting
           ? h('div', { className: 'qp-tail', 'data-quip-turn': turn, 'data-quip-waiting': 'true', 'aria-label': tr('waiting') },
@@ -597,19 +749,48 @@ window.__ModuleLoader__.load({
           ? `${date.getMonth() + 1}-${String(date.getDate()).padStart(2, '0')} ${clockOf(quip.time)}`
           : '')
       }
-      return h('div', {
+      // 悬停明细经宿主 Tooltip（不可用时回退原生 title，文案一致）
+      return withTip(h('div', {
         className: 'qp-tail',
         'data-quip-turn': turn,
         'data-quip-source': quip.source ?? '',
-        title: detailBits.filter(Boolean).join(' · ') || undefined,
       },
-        h('span', { className: 'qp-tail-text' }, String(quip.text ?? '')))
+        h('span', { className: 'qp-tail-text' }, String(quip.text ?? ''))),
+        detailBits.filter(Boolean).join(' · ') || null)
+    }
+
+    /**
+     * 悬停提示统一入口。原生 title 在桌面版（Electron）不弹提示：宿主 Tooltip
+     * 可用时用它（label prop + 单个可接 ref 的 children；聚焦时也显示，键盘可达），
+     * 且不再设置原生 title，避免双重提示；不可用（jsdom / 旧宿主）回退原生 title，
+     * 文案不变。
+     */
+    function withTip(element, text) {
+      if (text === null || text === undefined) return element
+      if (HostTooltip !== null) {
+        // 空 label 会让气泡空白：空串与无提示等价，直接不包
+        return String(text) === '' ? element : h(HostTooltip, { label: String(text) }, element)
+      }
+      return React.cloneElement(element, { title: text })
     }
 
     // ---- 设置卡 ----
     /** 读取一次状态。 */
     function loadStatus() {
       return apiGet(`${API}/status`)
+    }
+
+    /**
+     * 草稿数字 → 安全数字：数字原样返回；空串/非数字落回 fallback。
+     * 保存前用它兜底，保证不把 NaN / 空串发给 host（与 timeoutSeconds 的 || 默认同思路，
+     * 但区分了「合法的 0」与空串——温度 0 是合法值）。
+     */
+    function draftNumber(raw, fallback) {
+      if (typeof raw === 'number' && Number.isFinite(raw)) return raw
+      const text = String(raw ?? '').trim()
+      if (text === '') return fallback
+      const value = Number(text)
+      return Number.isFinite(value) ? value : fallback
     }
 
     /** HH:MM 时间格式。 */
@@ -621,8 +802,9 @@ window.__ModuleLoader__.load({
     }
 
     /**
-     * MM-dd HH:mm：生成记录列表的时间列。记录跨天保存，只显示时分时，昨天 18:36 会排在
-     * 今天 15:56 之后，看起来像乱序——所以带上月日。
+     * MM-dd HH:mm：生成记录列表的时间列。记录会跨天分散在同一个文件里（500 条一个文件），
+     * 只显示时分时，昨天 18:36 会排在今天 15:56 之后，看起来像乱序——所以带上月日。
+     * 窄面板下日期部分由容器查询单独隐藏（见 SECTION_CSS 的 .qp-gen-when-date）。
      */
     function whenOf(ts) {
       const date = new Date(ts)
@@ -647,6 +829,27 @@ window.__ModuleLoader__.load({
         h('div', { className: 'qp-gen-block-label' }, label),
         h('pre', null, typeof value === 'string' ? value : JSON.stringify(value, null, 2)))
     }
+
+    /**
+     * 默认折叠的内容块（系统提示词用）：标签行可点展开。系统提示词是最长且
+     * 变化最少的一块，展开看的人少，默认收起、排在内容块最后，给素材与结论让位置。
+     */
+    function CollapsibleBlock(props) {
+      const [open, setOpen] = React.useState(false)
+      if (props.value === null || props.value === undefined || props.value === '') return null
+      return h('div', { className: 'qp-gen-block' },
+        h('button', {
+          type: 'button', className: 'qp-gen-block-toggle',
+          'aria-expanded': open ? 'true' : 'false',
+          onClick: () => setOpen((current) => !current),
+        },
+          h('span', { className: 'qp-gen-chevron', 'data-open': open ? 'true' : undefined, 'aria-hidden': 'true' }, CHEVRON_ICON),
+          props.label),
+        open ? h('pre', null, typeof props.value === 'string' ? props.value : JSON.stringify(props.value, null, 2)) : null)
+    }
+
+    /** 用量里已知的三键之外，其余键也要原样展示（host 加字段不丢信息）。 */
+    const KNOWN_USAGE_KEYS = new Set(['inputTokens', 'outputTokens', 'totalTokens'])
 
     /** 行内显示的文件名：去掉 generations- 前缀与 .jsonl 后缀，只留时间戳（完整名在 title 与详情里）。 */
     function fileLabel(file) {
@@ -814,6 +1017,7 @@ window.__ModuleLoader__.load({
       const itemOf = (record) => {
         const key = `${record.ts}:${record.turn}`
         const usage = record.usage
+        const whenText = whenOf(record.ts)
         // 行内用缩短格式（1153/892 · 6.5s）把宽度让给文本；完整格式进 hover title
         const metaBits = []
         const metaTitle = []
@@ -829,8 +1033,10 @@ window.__ModuleLoader__.load({
         const command = locateCommandOf(record)
         const buttonState = copyState === `${key}:ok` ? 'ok' : copyState === `${key}:fail` ? 'fail' : ''
         const filePath = dataDir !== null && typeof record.file === 'string' ? `${dataDir}/${record.file}` : (record.file ?? null)
+        // 结局徽章的失败原因（error）做悬停提示，徽章本身只有短词放不下
         const outcomeBadge = record.outcome !== undefined && record.outcome !== 'ok'
-          ? h('span', { className: 'qp-gen-badge', 'data-outcome': record.outcome, title: String(record.error ?? '') }, outcomeLabel(record.outcome))
+          ? withTip(h('span', { className: 'qp-gen-badge', 'data-outcome': record.outcome }, outcomeLabel(record.outcome)),
+              String(record.error ?? ''))
           : null
         // ---- 详情字段：新契约下列表只带字数，全文（素材/系统提示词/思考等）按需取 ----
         // 单条全文：按行键查缓存；拿到后与列表字段合并渲染，新字段空值经 genKv/genBlock 自然不渲染
@@ -839,11 +1045,11 @@ window.__ModuleLoader__.load({
         const merged = hasFull ? { ...record, ...cachedFull } : record
         const isZh = detectLocale() === 'zh'
         // 全文未到时的占位：失败过（或拿到了但没这条）显示失败提示，否则显示读取中
+        // 系统提示词不再放在这里：它是默认折叠块，排在内容块最后（见下方 CollapsibleBlock）
         const bigContent = hasFull
           ? [
               // 素材标题随脱敏状态变化（旧记录缺 redacted 字段时保持「已脱敏」默认）
               h('div', { key: 'qp-gen-material' }, genBlock(merged.redacted === false ? tr('genMaterialRaw') : tr('genMaterial'), merged.material)),
-              h('div', { key: 'qp-gen-prompt' }, genBlock(tr('genPrompt'), merged.systemPrompt)),
             ]
           : h('span', { className: 'qp-gen-hint' },
               failedDetailKeys[key] === true || detailCacheRef.current.has(key) ? tr('loadFailed') : tr('loading'))
@@ -916,21 +1122,52 @@ window.__ModuleLoader__.load({
             ? `字数上限 ${merged.maxChars} · 带思考 ${merged.includeReasoning === false ? '否' : '是'} · 兜底 ${merged.fallbackEnabled === false ? '关' : '开'}`
             : `max ${merged.maxChars} chars · reasoning ${merged.includeReasoning === false ? 'off' : 'on'} · fallback ${merged.fallbackEnabled === false ? 'off' : 'on'}`)
           : null
+        // 用量的扩展字段：三个已知键之外全部按「键: 值」进键值网格，host 加字段不丢。
+        // 用 merged.usage——扩展字段随单条全文回来，列表响应里没有
+        const extraUsage = merged.usage !== null && typeof merged.usage === 'object'
+          ? Object.entries(merged.usage).filter(([name]) => !KNOWN_USAGE_KEYS.has(name))
+          : []
+        // 输出原文与展示文本去掉首尾空白后相同 → 同一句话，不再重复渲染一块。
+        // 比较对象用 merged.text（全文记录与列表项的合并结果）：列表瘦身后的 text 与全文
+        // 响应里的 text 短暂不一致时，按展示的那份（merged）判断才不会误判重复
+        const rawTextDuplicate = typeof merged.rawText === 'string'
+          && merged.rawText.trim() === String(merged.text ?? record.text ?? '').trim()
+        // 会话短标识：id 取稳定的前 8 位（uuid 前缀本身稳定）；没有会话 id 就不给这一格
+        const sessionTag = typeof record.session === 'string' && record.session !== '' ? record.session.slice(0, 8) : null
         return h('div', { className: 'qp-gen-item', key },
-          h('button', {
+          // 整行的路由 Tooltip 与行内文件/模型/meta 各自的 Tooltip 是嵌套的。宿主 Tooltip
+          // 用 pointerenter/pointerleave（React 合成事件，enter/leave 语义：进入后代单元格
+          // 不会触发整行的 leave，也不 stopPropagation），并通过模块内 context 向 Tooltip
+          // 祖先报告自己的打开状态——父层的气泡渲染条件是「自己打开且没有更内层打开」，
+          // 所以内层打开时外层气泡自动隐藏，同一时刻最多一个气泡（原生 title 时代浏览器
+          // 同样只显示最内层）。嵌套结构因此保留：行空白处悬停看路由，单元格悬停看细节。
+          withTip(h('button', {
             type: 'button', className: 'qp-gen-row', 'aria-expanded': isOpen ? 'true' : 'false',
-            // 整行 hover 显示路由：模型列在窄面板下隐藏时仍能看到
-            title: (String(record.provider ?? '?') + '/' + String(record.model ?? '')).replace(/\/$/, ''),
+            // 整行悬停显示路由：模型列在窄面板下隐藏时仍能看到
             onClick: () => { setExpanded(isOpen ? '' : key) },
           },
-            h('span', { className: 'qp-gen-when' }, whenOf(record.ts)),
-            record.file ? h('span', { className: 'qp-gen-file', title: filePath ?? record.file }, fileLabel(record.file)) : null,
-            h('span', { className: 'qp-gen-model', title: `${record.provider ?? ''}/${record.model ?? ''}` },
+            // 时间列：宽面板带月日（跨天记录只看时分像乱序）；窄面板下日期部分由容器查询单独隐藏
+            h('span', { className: 'qp-gen-when' },
+              whenText !== ''
+                ? [
+                    // slice(0, 6) 是「MM-dd 」——尾随空格一起放进日期 span，隐藏后不留双空格
+                    h('span', { className: 'qp-gen-when-date', key: 'date' }, whenText.slice(0, 6)),
+                    whenText.slice(6),
+                  ]
+                : whenText),
+            Number.isFinite(record.turn) ? h('span', { className: 'qp-gen-turn' }, tr('genTurn', { n: record.turn })) : null,
+            sessionTag !== null ? h('span', { className: 'qp-gen-session' }, sessionTag) : null,
+            record.file ? withTip(h('span', { className: 'qp-gen-file' }, fileLabel(record.file)), filePath ?? record.file) : null,
+            withTip(h('span', { className: 'qp-gen-model' },
               `${record.provider ?? record.request?.provider ?? '?'}/${record.model ?? record.request?.model ?? ''}`.replace(/\/$/, '')),
+              `${record.provider ?? ''}/${record.model ?? ''}`),
             h('span', { className: 'qp-gen-badge', 'data-src': record.source ?? '' }, sourceLabel(record.source)),
             outcomeBadge,
             h('span', { className: 'qp-gen-text' }, String(record.text ?? record.error ?? '')),
-            metaBits.length > 0 ? h('span', { className: 'qp-gen-meta', title: metaTitle.join(' · ') }, metaBits.join(' · ')) : null),
+            metaBits.length > 0
+              ? withTip(h('span', { className: 'qp-gen-meta' }, metaBits.join(' · ')), metaTitle.join(' · '))
+              : null),
+            (String(record.provider ?? '?') + '/' + String(record.model ?? '')).replace(/\/$/, '')),
           isOpen ? h('div', { className: 'qp-gen-detail' },
             // 主内容：用户最终看到的那句（模型原文或兜底句），来源看行内徽章
             h('div', { className: 'qp-gen-block' },
@@ -947,6 +1184,7 @@ window.__ModuleLoader__.load({
               genKv(tr('genUsage'), usage && typeof usage === 'object'
                 ? tr('genUsageFull', { in: usage.inputTokens ?? 0, out: usage.outputTokens ?? 0, total: usage.totalTokens ?? ((usage.inputTokens ?? 0) + (usage.outputTokens ?? 0)) })
                 : null),
+              ...extraUsage.map(([name, value]) => genKv(name, value)),
               genKv(tr('genDurationLabel'), Number.isFinite(record.durationMs) ? tr('genDuration', { ms: record.durationMs }) : null),
               genKv(tr('genRoute'), routeText, true),
               genKv(tr('genEffort'), effortText),
@@ -965,10 +1203,12 @@ window.__ModuleLoader__.load({
             // 全文块：未到时占位提示（列表已有的字段已在上面照常渲染）；到货后包一层
             // div 是为了给数组 children 一个稳定 key
             bigContent,
-            genBlock(tr('genRawText'), merged.rawText),
+            genBlock(tr('genRawText'), rawTextDuplicate ? null : merged.rawText),
             genBlock(tr('genReasoning'), merged.reasoningText),
             genBlock(tr('genError'), record.error),
             genBlock(tr('genFailure'), failureText),
+            // 系统提示词默认折叠、排在内容块最后：最长且最少展开看的一块
+            h(CollapsibleBlock, { label: tr('genPrompt'), value: merged.systemPrompt }),
             command !== ''
               ? h('div', { className: 'qp-gen-locate' },
                   h('code', { className: 'qp-gen-cmd' }, command),
@@ -982,11 +1222,12 @@ window.__ModuleLoader__.load({
 
       /** 「刷新记录」：清缓存重新拉列表；加载失败时点它就是重试。 */
       const refreshButton = makeButton({ onClick: onRefreshRecords }, tr('genRefreshRecords'))
-      const folderButton = makeButton({
+      const folderButton = withTip(makeButton({
         disabled: !openable,
-        title: dataDir ?? tr('genOpenFailed'),
         onClick: () => { void onOpenFolder() },
-      }, folderState === 'opening' ? '…' : folderState === 'ok' ? tr('genOpened') : folderState === 'fail' ? tr('genOpenFailed') : tr('genOpenFolder'))
+      }, folderState === 'opening' ? '…' : folderState === 'ok' ? tr('genOpened') : folderState === 'fail' ? tr('genOpenFailed') : tr('genOpenFolder')),
+        // 悬停时给出将打开的目录（或上次失败的原因）
+        dataDir ?? tr('genOpenFailed'))
 
       const body = open
           ? (failed
@@ -1042,6 +1283,8 @@ window.__ModuleLoader__.load({
       const [draft, setDraft] = React.useState(null)
       const [saving, setSaving] = React.useState(false)
       const [saveNote, setSaveNote] = React.useState('')
+      // 高级选项折叠区默认收起：低频项不与常用项抢位置
+      const [advancedOpen, setAdvancedOpen] = React.useState(false)
 
       const reload = React.useCallback(() => {
         setFailed(false)
@@ -1059,6 +1302,12 @@ window.__ModuleLoader__.load({
             followSessionModel: data?.config?.followSessionModel !== false,
             timeoutSeconds: data?.config?.timeoutSeconds ?? 120,
             redact: data?.config?.redact !== false,
+            // 高级选项：/status 读到的 config 回填初值，缺省用各自默认
+            maxChars: data?.config?.maxChars ?? 64,
+            temperature: data?.config?.temperature ?? 1.2,
+            fallback: data?.config?.fallback !== false,
+            includeInterrupted: data?.config?.includeInterrupted === true,
+            historyPerSession: data?.config?.historyPerSession ?? 32,
           })
         }).catch(() => setFailed(true))
       }, [])
@@ -1099,6 +1348,12 @@ window.__ModuleLoader__.load({
           redact: draft.redact !== false,
           // 数字输入的中间态可能是数字字符串：夹到 5–600 并取整，非法输入落回默认 120
           timeoutSeconds: Math.min(600, Math.max(5, Math.round(Number(draft.timeoutSeconds) || 120))),
+          // 高级项同样不把 NaN / 空串发给 host：非法（空、非数字）落回各自默认，越界夹回范围
+          maxChars: Math.min(200, Math.max(8, Math.round(draftNumber(draft.maxChars, 64)))),
+          temperature: Math.min(2, Math.max(0, Math.round(draftNumber(draft.temperature, 1.2) * 10) / 10)),
+          fallback: draft.fallback !== false,
+          includeInterrupted: draft.includeInterrupted === true,
+          historyPerSession: Math.min(512, Math.max(4, Math.round(draftNumber(draft.historyPerSession, 32)))),
         }
         if (draft.model === 'auto') {
           next.provider = 'auto'
@@ -1149,14 +1404,13 @@ window.__ModuleLoader__.load({
 
       // 思考等级：与模型同一行；只在选中了具体模型且该模型声明了等级时出现，否则不占位
       const reasoningSelect = selectedEfforts !== null && selectedEfforts.length > 0
-        ? h('select', {
+        ? withTip(h('select', {
             className: 'qp-select qp-select--narrow', value: draft.reasoningEffort ?? 'auto', 'aria-label': tr('reasoning'),
-            title: tr('reasoning'),
             onChange: (event) => patch({ reasoningEffort: event.target.value }),
           }, [
             h('option', { key: 'auto', value: 'auto' }, tr('reasoningAuto')),
             ...selectedEfforts.map((effort) => h('option', { key: effort.id, value: effort.id }, effort.name ?? effort.id)),
-          ])
+          ]), tr('reasoning'))
         : null
       const customRow = draft.style === 'custom'
         ? [
@@ -1176,6 +1430,79 @@ window.__ModuleLoader__.load({
       const saveButton = h('button', {
         type: 'button', className: 'qp-btn', disabled: saving, onClick: onSave,
       }, saving ? '…' : tr('save'))
+
+      // ---- 高级选项：低频配置收进默认折叠的分区，控件风格与卡片其它行一致 ----
+      const advancedToggle = () => setAdvancedOpen((current) => !current)
+      const advancedBody = advancedOpen
+        ? h('div', { className: 'qp-gen-body' },
+            // 数字输入的中间态允许数字字符串/空串（清空保留空串，Number('') 是 0 会顶框）；
+            // 非法值在保存时落回默认，不把 NaN / 空串发给 host
+            h('div', { className: 'qp-row', key: 'qp-adv-maxchars' },
+              h('div', { className: 'qp-row-copy' },
+                h('span', null, tr('advMaxChars')),
+                h('span', { className: 'qp-hint' }, tr('advMaxCharsHint'))),
+              h('input', {
+                type: 'number', min: 8, max: 200, step: 1,
+                className: 'qp-text', style: { width: '120px' },
+                value: draft.maxChars, 'aria-label': tr('advMaxChars'),
+                onChange: (event) => patch({ maxChars: event.target.value === '' ? '' : Number(event.target.value) }),
+              })),
+            h('div', { className: 'qp-row', key: 'qp-adv-temperature' },
+              h('div', { className: 'qp-row-copy' },
+                h('span', null, tr('advTemperature')),
+                h('span', { className: 'qp-hint' }, tr('advTemperatureHint'))),
+              h('input', {
+                type: 'number', min: 0, max: 2, step: 0.1,
+                className: 'qp-text', style: { width: '120px' },
+                value: draft.temperature, 'aria-label': tr('advTemperature'),
+                onChange: (event) => patch({ temperature: event.target.value === '' ? '' : Number(event.target.value) }),
+              })),
+            h('div', { className: 'qp-row', key: 'qp-adv-fallback' },
+              h('div', { className: 'qp-row-copy' },
+                h('span', null, tr('advFallback')),
+                h('span', { className: 'qp-hint' }, tr('advFallbackHint'))),
+              h('input', {
+                type: 'checkbox', checked: draft.fallback, 'aria-label': tr('advFallback'),
+                onChange: (event) => patch({ fallback: event.target.checked }),
+              })),
+            h('div', { className: 'qp-row', key: 'qp-adv-interrupted' },
+              h('div', { className: 'qp-row-copy' },
+                h('span', null, tr('advIncludeInterrupted')),
+                h('span', { className: 'qp-hint' }, tr('advIncludeInterruptedHint'))),
+              h('input', {
+                type: 'checkbox', checked: draft.includeInterrupted, 'aria-label': tr('advIncludeInterrupted'),
+                onChange: (event) => patch({ includeInterrupted: event.target.checked }),
+              })),
+            h('div', { className: 'qp-row', key: 'qp-adv-history' },
+              h('div', { className: 'qp-row-copy' },
+                h('span', null, tr('advHistoryPerSession')),
+                h('span', { className: 'qp-hint' }, tr('advHistoryPerSessionHint'))),
+              h('input', {
+                type: 'number', min: 4, max: 512, step: 1,
+                className: 'qp-text', style: { width: '120px' },
+                value: draft.historyPerSession, 'aria-label': tr('advHistoryPerSession'),
+                onChange: (event) => patch({ historyPerSession: event.target.value === '' ? '' : Number(event.target.value) }),
+              })))
+        : null
+      // 折叠行：宿主 DisclosureRow 与生成记录面板同一套；没有时用自绘标题行
+      const advancedNodes = DisclosureRow !== null
+        ? [h(DisclosureRow, {
+            title: tr('advanced'), open: advancedOpen, expandable: true, expandOnRowClick: true,
+            onToggle: advancedToggle,
+          }, advancedBody)]
+        : [
+            h('div', {
+              className: 'qp-adv-head', role: 'button', tabIndex: 0, key: 'qp-adv-head',
+              'aria-expanded': advancedOpen ? 'true' : 'false', 'aria-label': tr('advanced'),
+              onClick: advancedToggle,
+              onKeyDown: (event) => {
+                if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); advancedToggle() }
+              },
+            },
+              h('span', { className: 'qp-gen-head-title' }, tr('advanced')),
+              h('span', { className: 'qp-gen-chevron', 'data-open': advancedOpen ? 'true' : undefined, 'aria-hidden': 'true' }, CHEVRON_ICON)),
+            advancedBody,
+          ]
 
       return h('div', { className: 'qp-settings' },
         h('style', null, SECTION_CSS),
@@ -1210,7 +1537,7 @@ window.__ModuleLoader__.load({
                 h('div', { className: 'qp-actions' },
                   modelSelect,
                   reasoningSelect,
-                  makeButton({ onClick: reload, title: tr('reload'), 'aria-label': tr('reload') }, tr('genRefresh'))))
+                  withTip(makeButton({ onClick: reload, 'aria-label': tr('reload') }, tr('genRefresh')), tr('reload'))))
             : null,
           h('div', { className: 'qp-divider' }),
           h('div', { className: 'qp-row' },
@@ -1246,6 +1573,8 @@ window.__ModuleLoader__.load({
               onChange: (event) => patch({ timeoutSeconds: event.target.value === '' ? '' : Number(event.target.value) }),
             })),
           ...customRow,
+          h('div', { className: 'qp-divider' }),
+          ...advancedNodes,
           h('div', { className: 'qp-divider' }),
           h('div', { className: 'qp-actions' },
             saveNote !== '' ? h('span', { className: 'qp-status', role: 'status' }, saveNote) : null,

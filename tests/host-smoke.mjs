@@ -16,7 +16,7 @@ import { tmpdir } from 'node:os'
 import { join, dirname } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { apply, pluginRecordOf, isCurrentQuipRecord, textOfRecord, PURGED_RECORD_TYPE, candidateSessionModules, probeHostSessionUrl } from '../src/index.js'
-import { SKIP_SENTINEL } from '../src/styles.js'
+import { SKIP_SENTINEL, STYLE_IDS, buildSystemPrompt } from '../src/styles.js'
 
 // ---- 临时目录：假 dsh-session 包 + 生成记录目录 ----
 const root = mkdtempSync(join(tmpdir(), 'dsh-quip-test-'))
@@ -52,6 +52,13 @@ const routes = new Map()
 const listeners = []
 let generatedCalls = []
 let streamMode = 'ok'
+/** gatedFinish 流模式的放行闸：resolve 之前流停在 finish 之前（构造「quip 帧即将推出」的精确时机）。 */
+let finishGate = null
+let finishGateResolve = null
+/** 活会话表（ctx.get('sessions') 的替身）：/quips 的 watch.subagent 优先查这里。 */
+const liveSessions = new Map()
+/** readSession 调用计数：证明「不为判断子代理读日志」。 */
+let sessionQueryReads = 0
 /** POST /config 走到的编辑函数（fn(current) 的返回值），验证写回路径。 */
 const configEdits = []
 
@@ -174,6 +181,16 @@ const ctx = {
           throw new Error('boom')
         })()
       }
+      if (streamMode === 'gatedFinish') {
+        // 正文先到、finish 等 gate：generate 会停在流中途，测试 resolve gate 后，
+        // pushQuip 与 finally 之间只剩微任务——dispose 可借微任务节拍命中该窗口
+        return (async function* () {
+          yield { type: 'text-delta', index: 0, text: '闸门后的一句' }
+          await finishGate
+          yield { type: 'usage', usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 } }
+          yield { type: 'finish', reason: { kind: 'stop' } }
+        })()
+      }
       return okStream('（叉腰）这波我自己都觉得很可以')
     },
   },
@@ -196,8 +213,18 @@ const ctx = {
       }
     }
     if (name === 'sessionQuery') {
-      // 冷读与「轮次中途重载后的素材补折」共用：按会话 id 给不同夹具
-      return { readSession: async (id) => ({ events: id === 'session-rebuild' ? rebuildEvents : id === 'session-rebuild2' ? rebuildEvents2 : id === 'session-rebuild3' ? rebuildEvents3 : id === 'session-rebuild4' ? rebuildEvents4 : coldLogEvents }) }
+      // 冷读与「轮次中途重载后的素材补折」共用：按会话 id 给不同夹具；
+      // 计数用于证明 /quips 的 watch.subagent 不为判断子代理额外读日志
+      return {
+        readSession: async (id) => {
+          sessionQueryReads += 1
+          return logFixtureOf(id)
+        },
+      }
+    }
+    if (name === 'sessions') {
+      // 活会话表（内存会话服务）：get 返回带 header 的活会话对象
+      return { get: (id) => liveSessions.get(id) }
     }
     if (name === 'configEditor') {
       // /config 写回：edit 收到 entry 与 fn(current)，fn 的返回值就是新配置
@@ -279,6 +306,68 @@ const rebuildEvents4 = [
   { type: 'assistant/message', seq: 506, time: Date.now() - 500, data: { turn: 8, step: 1, message: { id: 'asst-over', source: { kind: 'model', provider: 'deepseek', model: 'deepseek-chat' }, content: [{ type: 'text', text: '越界轮回复' }] } } },
   { type: 'turn/end', seq: 508, time: Date.now() - 300, data: { turn: 8, reason: { kind: 'completed' } } },
 ]
+
+// 历史去重夹具：1 条兜底句 + 6 条模型句，时间递增。去重段落只该带最近 5 条模型句
+// （倒序），最旧的模型句出窗，兜底句永不进历史。
+const dedupeEvents = [
+  { type: 'plugin:dsh-quip/quip', seq: 601, time: 1000, ignorable: true, data: currentRecord(40, 1, 'dsh-quip', '去重兜底句不要进历史', { outcome: 'timeout' }) },
+  ...Array.from({ length: 6 }, (_, i) => ({
+    type: 'plugin:dsh-quip/quip', seq: 610 + i, time: 2000 + i * 100, ignorable: true,
+    data: currentRecord(41 + i, 1, 'model', `去重模型句${'一二三四五六'[i]}`),
+  })),
+]
+
+// 重载恢复夹具：2 条模型句 + 1 条兜底句。内存清空（模拟重载）后的第一轮，
+// 从这份日志把历史补回来；兜底句仍然不进。
+const reloadEvents = [
+  { type: 'plugin:dsh-quip/quip', seq: 701, time: 100, ignorable: true, data: currentRecord(60, 1, 'model', '重载历史模型句甲') },
+  { type: 'plugin:dsh-quip/quip', seq: 702, time: 200, ignorable: true, data: currentRecord(61, 1, 'model', '重载历史模型句乙') },
+  { type: 'plugin:dsh-quip/quip', seq: 703, time: 300, ignorable: true, data: currentRecord(62, 1, 'dsh-quip', '重载兜底句不进历史', { outcome: 'empty' }) },
+]
+
+// 恢复会话模型夹具：turn 250 的完整一轮 + 两个模型选择事件——request/header 在前、
+// model/selection 在后，取日志里最后一个能解析出的（即 model/selection 这条）。
+const modelRestoreEvents = [
+  { type: 'turn/start', seq: 801, time: Date.now() - 5000, data: { turn: 250 } },
+  { type: 'user/message', seq: 802, time: Date.now() - 4500, data: { source: { kind: 'user' }, content: [{ type: 'text', text: '恢复会话模型轮的发言' }] } },
+  { type: 'assistant/message', seq: 803, time: Date.now() - 4000, data: { turn: 250, step: 1, message: { id: 'asst-restore', source: { kind: 'model', provider: 'deepseek', model: 'deepseek-chat' }, content: [{ type: 'text', text: '恢复会话模型轮的回复' }] } } },
+  { type: 'request/header', seq: 804, time: Date.now() - 3500, data: { header: { config: { provider: 'p-restore-header', model: 'm-restore-header' } } } },
+  { type: 'model/selection', seq: 805, time: Date.now() - 3000, data: { provider: 'p-restore-select', model: 'm-restore-select', reasoningEffort: 'high' } },
+]
+
+// 实时优先夹具：turn 251 的一轮 + 日志里的 request/header。内存里已有实时事件记下的
+// 选择时，补折不得用这份日志覆盖它。
+const modelLiveEvents = [
+  { type: 'turn/start', seq: 851, time: Date.now() - 3000, data: { turn: 251 } },
+  { type: 'user/message', seq: 852, time: Date.now() - 2500, data: { source: { kind: 'user' }, content: [{ type: 'text', text: '实时优先轮的发言' }] } },
+  { type: 'assistant/message', seq: 853, time: Date.now() - 2000, data: { turn: 251, step: 1, message: { id: 'asst-live', source: { kind: 'model', provider: 'deepseek', model: 'deepseek-chat' }, content: [{ type: 'text', text: '实时优先轮的回复' }] } } },
+  { type: 'request/header', seq: 854, time: Date.now() - 1500, data: { header: { config: { provider: 'p-log-header', model: 'm-log-header', reasoningEffort: 'low' } } } },
+]
+
+/** 各夹具会话的日志快照：readSession 按 id 分发；带 session 字段的快照模拟宿主克隆的会话 header。 */
+/** volatile 夹具的快照 header：测试中途可改，用来验证 dispose 后冷读重新判定（表已清）。 */
+let volatileSubagentHeader = { origin: 'subagent', delegationDepth: 1 }
+function logFixtureOf(id) {
+  if (id === 'session-fresh') return { events: [] }
+  if (id === 'session-dedupe') return { events: dedupeEvents }
+  if (id === 'session-reload') return { events: reloadEvents }
+  // 快照带子代理 header、但没有活会话：watch.subagent 走快照 header 也该为 true
+  if (id === 'session-cold-header') return { events: coldLogEvents, session: { origin: 'subagent', delegationDepth: 1 } }
+  if (id === 'session-sub-volatile') {
+    return volatileSubagentHeader === null
+      ? { events: coldLogEvents }
+      : { events: coldLogEvents, session: volatileSubagentHeader }
+  }
+  if (id === 'session-model-restore') return { events: modelRestoreEvents }
+  if (id === 'session-model-live') return { events: modelLiveEvents }
+  return {
+    events: id === 'session-rebuild' ? rebuildEvents
+      : id === 'session-rebuild2' ? rebuildEvents2
+      : id === 'session-rebuild3' ? rebuildEvents3
+      : id === 'session-rebuild4' ? rebuildEvents4
+      : coldLogEvents,
+  }
+}
 
 const config = {
   enabled: true, style: 'playful', customPrompt: '', followSessionModel: false, provider: 'auto', model: 'auto', reasoningEffort: 'auto',
@@ -621,8 +710,13 @@ fakeSession.state.mode = 'ok'
   emit({ type: 'turn/end', time: Date.now(), data: { turn: 3, reason: { kind: 'completed' } }, seq: 12 })
   await wait(120)
   const frames = res.events.filter((frame) => frame.startsWith('data: '))
-  assert.equal(frames.length, 1, 'one SSE push for turn 3')
-  assert.equal(JSON.parse(frames[0].slice(6)).turn, 3)
+  // 状态帧契约：开跑 generating → 推出 quip 帧；推了 quip 帧就不再发 done
+  assert.equal(frames.length, 2, 'generating frame then the quip frame for turn 3')
+  assert.deepEqual(JSON.parse(frames[0].slice(6)), { state: 'generating', turn: 3 }, 'the generating frame opens the turn')
+  const quipFrame = JSON.parse(frames[1].slice(6))
+  assert.equal(quipFrame.turn, 3)
+  assert.ok(typeof quipFrame.text === 'string' && quipFrame.text !== '', 'the quip frame carries the shown text')
+  assert.equal(frames.some((frame) => JSON.parse(frame.slice(6)).state === 'done'), false, 'no done frame follows a pushed quip frame')
 }
 
 // ---- 流程 4：开关关闭、error 轮次、子代理 ----
@@ -1447,6 +1541,318 @@ await wait(500) // > QUIP_TIMEOUT_MS(150) + 余量
   const res = makeRes()
   await routes.get('/api/quip/v1/status').handler({ url: '/api/quip/v1/status' }, res)
   assert.equal(JSON.parse(res.body).dataDir, realpathSync(join(process.env.QUIP_DATA_DIR, 'generations')), 'dataDir is the real path of the records dir')
+}
+
+
+// ==================== 第二批次（host 侧）：状态帧 / watch 概览 / 历史去重 / 关闭中止 / 恢复会话模型 ====================
+
+// ---- 本批次 helpers ----
+/** 注册一个 SSE 订阅者（mock req 的 close 永不触发，帧累积在 res.events）。 */
+const attachWatcher = (sessionId) => {
+  const res = makeRes()
+  const req = { url: `/api/quip/v1/watch?session=${encodeURIComponent(sessionId)}`, on: () => {} }
+  routes.get('/api/quip/v1/watch').handler(req, res)
+  return res
+}
+/** 把一个 res 上累积的 data: 帧解析成对象列表（过滤 retry 心跳行）。 */
+const dataFramesOf = (res) => res.events.filter((frame) => frame.startsWith('data: ')).map((frame) => JSON.parse(frame.slice(6)))
+/** 触发 session/disposed（清内存 + 中止在途生成）。 */
+const disposeSession = (sess) => {
+  for (const { name, listener } of listeners) {
+    if (name === 'session/disposed') listener(sess)
+  }
+}
+/** GET /quips 的 watch 概览字段。 */
+const watchOf = async (sessionId) => {
+  const res = makeRes()
+  await routes.get('/api/quip/v1/quips').handler({ url: `/api/quip/v1/quips?session=${encodeURIComponent(sessionId)}` }, res)
+  assert.equal(res.statusCode, 200)
+  return JSON.parse(res.body).watch
+}
+/** 一轮完整事件（turn/start → user → assistant → turn/end）。 */
+const runTurnOn = async (sess, turn, userText) => {
+  emit({ type: 'turn/start', time: Date.now() - 1000, data: { turn }, seq: 9000 + turn }, sess)
+  emit({ type: 'user/message', time: Date.now() - 900, data: { source: { kind: 'user' }, content: [{ type: 'text', text: userText }] }, seq: 9000.1 + turn }, sess)
+  emit({ type: 'assistant/message', time: Date.now() - 500, data: { turn, step: 1, message: { id: `asst-b2-${turn}`, source: { kind: 'model', provider: 'deepseek', model: 'deepseek-chat' }, content: [{ type: 'text', text: `第二批次第 ${turn} 轮的回复` }] } }, seq: 9000.2 + turn }, sess)
+  emit({ type: 'turn/end', time: Date.now(), data: { turn, reason: { kind: 'completed' } }, seq: 9000.3 + turn }, sess)
+  await wait(120)
+}
+
+// ---- 批次 A：SSE 状态帧（generating / done） ----
+{
+  streamMode = 'ok'
+  // 正常生成：generating → quip，没有 done
+  const sessA = { id: 'session-frames-ok', header: { origin: null, delegationDepth: 0 } }
+  const wA = attachWatcher(sessA.id)
+  await runTurnOn(sessA, 201, '状态帧正常轮')
+  const framesA = dataFramesOf(wA)
+  assert.deepEqual(framesA[0], { state: 'generating', turn: 201 }, 'frames: generating opens a normal turn')
+  assert.equal(framesA[1]?.turn, 201, 'frames: the quip frame follows generating')
+  assert.ok(framesA[1]?.text, 'frames: the quip frame carries text')
+  assert.equal(framesA.some((f) => f.state === 'done'), false, 'frames: a pushed quip frame is not followed by done')
+  assert.equal(framesA.length, 2, 'frames: a normal turn is exactly generating + quip')
+
+  // 跳过（哨兵 + stop）：generating → done，没有 quip 帧
+  streamMode = 'skipOnStop'
+  const sessS = { id: 'session-frames-skip', header: { origin: null, delegationDepth: 0 } }
+  const wS = attachWatcher(sessS.id)
+  await runTurnOn(sessS, 202, '状态帧跳过轮')
+  const framesS = dataFramesOf(wS)
+  assert.deepEqual(framesS[0], { state: 'generating', turn: 202 }, 'frames: skip announces generating too')
+  assert.deepEqual(framesS.at(-1), { state: 'done', turn: 202 }, 'frames: a skipped attempt ends with done')
+  assert.equal(framesS.some((f) => f.text !== undefined), false, 'frames: a skipped attempt produces no quip frame')
+
+  // 无兜底失败：generating → done
+  config.fallback = false
+  streamMode = 'fail'
+  const sessF = { id: 'session-frames-fail', header: { origin: null, delegationDepth: 0 } }
+  const wF = attachWatcher(sessF.id)
+  await runTurnOn(sessF, 203, '状态帧无兜底失败轮')
+  const framesF = dataFramesOf(wF)
+  assert.deepEqual(framesF[0], { state: 'generating', turn: 203 }, 'frames: a failing attempt announces generating')
+  assert.deepEqual(framesF.at(-1), { state: 'done', turn: 203 }, 'frames: a no-fallback failure ends with done, not a quip')
+  assert.equal(framesF.some((f) => f.text !== undefined), false, 'frames: a no-fallback failure produces no quip frame')
+  config.fallback = true
+  streamMode = 'ok'
+
+  // finishTurn 分支：总开关关闭 → 只有 done，没有 generating
+  config.enabled = false
+  const sessD = { id: 'session-frames-disabled', header: { origin: null, delegationDepth: 0 } }
+  const wD = attachWatcher(sessD.id)
+  await runTurnOn(sessD, 204, '状态帧总开关关闭轮')
+  assert.deepEqual(dataFramesOf(wD), [{ state: 'done', turn: 204 }], 'frames: a disabled switch finishes with exactly one done frame')
+  config.enabled = true
+
+  // finishTurn 分支：结束原因不参与（error 且未开 includeInterrupted）→ 只有 done
+  const sessE = { id: 'session-frames-reason', header: { origin: null, delegationDepth: 0 } }
+  const wE = attachWatcher(sessE.id)
+  emit({ type: 'turn/start', time: Date.now() - 1000, data: { turn: 205 }, seq: 9205 }, sessE)
+  emit({ type: 'user/message', time: Date.now() - 900, data: { source: { kind: 'user' }, content: [{ type: 'text', text: '状态帧 error 轮' }] }, seq: 9205.1 }, sessE)
+  emit({ type: 'turn/end', time: Date.now(), data: { turn: 205, reason: { kind: 'error' } }, seq: 9205.2 }, sessE)
+  await wait(80)
+  assert.deepEqual(dataFramesOf(wE), [{ state: 'done', turn: 205 }], 'frames: a non-participating end reason finishes with exactly one done frame')
+  // finishTurn 分支：空轮（素材不足）→ 只有 done
+  emit({ type: 'turn/start', time: Date.now() - 1000, data: { turn: 206 }, seq: 9206 }, sessE)
+  emit({ type: 'turn/end', time: Date.now(), data: { turn: 206, reason: { kind: 'completed' } }, seq: 9206.1 }, sessE)
+  await wait(80)
+  assert.deepEqual(dataFramesOf(wE).at(-1), { state: 'done', turn: 206 }, 'frames: an empty turn finishes with done')
+  assert.equal(dataFramesOf(wE).some((f) => f.state === 'generating'), false, 'frames: an empty turn never opens generating')
+}
+
+// ---- 批次 B：/quips 的 watch 概览 ----
+{
+  streamMode = 'ok'
+  // enabled / includeInterrupted 随配置变化
+  config.enabled = false
+  config.includeInterrupted = false
+  assert.equal((await watchOf('session-watch-conf')).enabled, false, 'watch.enabled mirrors the disabled config')
+  config.enabled = true
+  config.includeInterrupted = true
+  const w1 = await watchOf('session-watch-conf')
+  assert.equal(w1.enabled, true, 'watch.enabled mirrors the enabled config')
+  assert.equal(w1.includeInterrupted, true, 'watch.includeInterrupted mirrors the enabled config')
+  config.includeInterrupted = false
+  assert.equal((await watchOf('session-watch-conf')).includeInterrupted, false, 'watch.includeInterrupted follows config changes')
+  assert.equal(typeof w1.subagent, 'boolean', 'watch.subagent is always a boolean')
+  assert.ok(Array.isArray(w1.generating), 'watch.generating is always a list')
+
+  // generating：生成进行中列出该 turn（升序），结束后为空；缓存命中的读取不碰日志
+  const sessG = { id: 'session-watch-gen', header: { origin: null, delegationDepth: 0 } }
+  await watchOf(sessG.id) // 预热：miss 一次（读日志），之后的读取走缓存
+  const readsBefore = sessionQueryReads
+  streamMode = 'hang'
+  emit({ type: 'turn/start', time: Date.now() - 1000, data: { turn: 210 }, seq: 9210 }, sessG)
+  emit({ type: 'user/message', time: Date.now() - 900, data: { source: { kind: 'user' }, content: [{ type: 'text', text: 'watch generating 轮' }] }, seq: 9210.1 }, sessG)
+  emit({ type: 'turn/end', time: Date.now(), data: { turn: 210, reason: { kind: 'completed' } }, seq: 9210.2 }, sessG)
+  const wG = await watchOf(sessG.id)
+  assert.deepEqual(wG.generating, [210], 'watch.generating lists the in-flight turn')
+  assert.equal(sessionQueryReads, readsBefore, 'a warm /quips read does not touch the session log')
+  await wait(400) // > QUIP_TIMEOUT_MS(150)：超时 → 照旧兜底，generating 清空
+  streamMode = 'ok'
+  const wG2 = await watchOf(sessG.id)
+  assert.deepEqual(wG2.generating, [], 'watch.generating empties once the generation settles')
+  {
+    const res = makeRes()
+    await routes.get('/api/quip/v1/quips').handler({ url: '/api/quip/v1/quips?session=session-watch-gen' }, res)
+    assert.ok(JSON.parse(res.body).quips.some((entry) => entry.turn === 210 && entry.source === 'fallback'), 'the timed-out turn still got its fallback quip (contrast with the disposed abort)')
+  }
+
+  // subagent：活会话 header 标了子代理 → true；快照带子代理 header 且无活会话 → true
+  liveSessions.set('session-sub-live', { id: 'session-sub-live', header: { origin: 'subagent', delegationDepth: 1 } })
+  assert.equal((await watchOf('session-sub-live')).subagent, true, 'a live subagent session reports subagent true')
+  assert.equal((await watchOf('session-cold-header')).subagent, true, 'a cold snapshot with a subagent header reports subagent true')
+  // 判定随缓存持久化：第二次是缓存命中（活会话表里也没有该会话），不得翻转成 false
+  assert.equal((await watchOf('session-cold-header')).subagent, true, 'a warm second read keeps subagent true without the live session')
+  // 活会话存在时以活会话 header 为准，即使冷读判定表里记的是别的值
+  liveSessions.set('session-cold-header', { id: 'session-cold-header', header: { origin: null, delegationDepth: 0 } })
+  assert.equal((await watchOf('session-cold-header')).subagent, false, 'a live non-subagent session wins over the recorded subagent flag')
+  liveSessions.delete('session-cold-header')
+  assert.equal((await watchOf('session-cold-header')).subagent, true, 'removing the live session falls back to the recorded subagent flag')
+  // session/disposed 清掉判定表：dispose 后冷读的快照不再带 header → 不得沿用旧值 true
+  assert.equal((await watchOf('session-sub-volatile')).subagent, true, 'the volatile session starts as a subagent via its snapshot header')
+  volatileSubagentHeader = null
+  disposeSession({ id: 'session-sub-volatile', header: { origin: null, delegationDepth: 0 } })
+  assert.equal((await watchOf('session-sub-volatile')).subagent, false, 'a disposed session re-judges from a fresh cold read instead of the stale flag')
+  // 拿不到活会话、快照也没带 header：false，且缓存命中不为它读日志
+  const readsBefore2 = sessionQueryReads
+  const plainWatch = await watchOf('session-watch-gen')
+  assert.equal(plainWatch.subagent, false, 'no live session and no snapshot header → subagent false')
+  assert.equal(sessionQueryReads, readsBefore2, 'subagent=false on a warm cache does not read the log')
+  liveSessions.clear()
+}
+
+// ---- 批次 C：历史去重（素材里带上最近用过的模型句，排在固定指令行之前） ----
+{
+  streamMode = 'ok'
+  // 同会话已有 6 条模型尾注：素材带最近 5 条（倒序），最旧的与兜底句不进
+  const sessX = { id: 'session-dedupe', header: { origin: null, delegationDepth: 0 } }
+  await watchOf(sessX.id) // 预热缓存（miss 一次）
+  await runTurnOn(sessX, 220, '去重轮')
+  const matX = generatedCalls.at(-1).messages[0].content[0].text
+  assert.ok(matX.includes('已经用过的俏皮话'), 'dedupe: the history preamble is appended to the material')
+  const dedupeAnchor = '不要与它们相似：'
+  // 历史段排在固定指令行之前（素材保持「内容 → 指令」的收尾结构）：只数这两个锚点之间的行
+  const dedupeInstruction = '请依据以上素材，按系统指令输出一句话。'
+  const historyBlock = matX.slice(matX.indexOf(dedupeAnchor) + dedupeAnchor.length, matX.lastIndexOf(dedupeInstruction))
+  const historyLines = historyBlock.split('\n').filter((line) => line.trim() !== '')
+  assert.equal(historyLines.length, 5, 'dedupe: exactly five history entries')
+  assert.ok(matX.trimEnd().endsWith(dedupeInstruction), 'dedupe: the history sits before the closing instruction line')
+  assert.deepEqual(historyLines, ['去重模型句六', '去重模型句五', '去重模型句四', '去重模型句三', '去重模型句二'], 'dedupe: the newest five, newest first')
+  assert.ok(!matX.includes('去重模型句一'), 'dedupe: the oldest model quip is out of the window')
+  assert.ok(!matX.includes('去重兜底句'), 'dedupe: fallback lines never enter the history')
+
+  // 首轮（无历史、无日志）：不追加这一段
+  const sessFresh = { id: 'session-fresh', header: { origin: null, delegationDepth: 0 } }
+  await runTurnOn(sessFresh, 221, '首轮无历史')
+  assert.ok(!generatedCalls.at(-1).messages[0].content[0].text.includes('已经用过的俏皮话'), 'a first turn without history has no dedupe section')
+
+  // 只用本会话的历史：下一条会话（自己的日志为空、内存只有自己的句子）不带别人的
+  await runTurnOn(sessFresh, 222, '不跨会话轮')
+  const matOther = generatedCalls.at(-1).messages[0].content[0].text
+  assert.ok(matOther.includes('已经用过的俏皮话'), 'the fresh session now carries its own one-line history')
+  assert.ok(matOther.includes('（叉腰）这波我自己都觉得很可以'), 'the history is this session\'s own quip')
+  assert.ok(!matOther.includes('去重模型句'), 'history never crosses sessions')
+
+  // 内存清空（模拟重载）后的第一轮：仍能从会话日志带上历史
+  const sessR = { id: 'session-reload', header: { origin: null, delegationDepth: 0 } }
+  await runTurnOn(sessR, 230, '重载前轮')
+  const matPre = generatedCalls.at(-1).messages[0].content[0].text
+  assert.ok(matPre.includes('重载历史模型句甲') && matPre.includes('重载历史模型句乙'), 'a cold first turn restores history from the log')
+  assert.ok(!matPre.includes('重载兜底句'), 'the restored history still excludes fallback lines')
+  disposeSession(sessR) // 清 quips / sessionModels / watchers —— 模拟重载后的空内存
+  await runTurnOn(sessR, 231, '重载后轮')
+  const matR = generatedCalls.at(-1).messages[0].content[0].text
+  assert.ok(matR.includes('已经用过的俏皮话') && matR.includes('重载历史模型句乙'), 'the first turn after a memory wipe still carries history from the log')
+  assert.ok(!matR.includes('重载兜底句'), 'the post-wipe history still excludes fallback lines')
+}
+
+// ---- 批次 D：系统提示词的新公共规则 ----
+{
+  for (const styleId of STYLE_IDS) {
+    assert.ok(buildSystemPrompt(styleId, '', { maxChars: 40 }).includes('不必逐字点算字数'), `style ${styleId}: the system prompt says not to count characters`)
+  }
+}
+
+// ---- 批次 E：会话关闭中止在途生成 ----
+{
+  const sess = { id: 'session-dispose', header: { origin: null, delegationDepth: 0 } }
+  const w = attachWatcher(sess.id)
+  streamMode = 'hang'
+  emit({ type: 'turn/start', time: Date.now() - 1000, data: { turn: 240 }, seq: 9240 }, sess)
+  emit({ type: 'user/message', time: Date.now() - 900, data: { source: { kind: 'user' }, content: [{ type: 'text', text: '关闭中止轮' }] }, seq: 9240.1 }, sess)
+  emit({ type: 'turn/end', time: Date.now(), data: { turn: 240, reason: { kind: 'completed' } }, seq: 9240.2 }, sess)
+  disposeSession(sess) // 生成进行中（远未到 150ms 超时）关闭会话
+  await wait(300)
+  streamMode = 'ok'
+  const frames = dataFramesOf(w)
+  assert.deepEqual(frames[0], { state: 'generating', turn: 240 }, 'dispose: the in-flight generation had announced itself')
+  assert.deepEqual(frames.at(-1), { state: 'done', turn: 240 }, 'dispose: the watcher still receives the done frame')
+  assert.equal(frames.some((f) => f.text !== undefined), false, 'dispose: no quip frame for the aborted generation')
+  const t = await fullTraceOf(240, 'session-dispose')
+  assert.ok(t, 'dispose: the aborted attempt is still traced as a generation record')
+  assert.equal(t.outcome, 'aborted', 'dispose: the outcome stays aborted')
+  assert.equal(t.timedOut, false, 'dispose: the abort came from the dispose, not the timeout timer')
+  assert.deepEqual(t.failure, { code: 'session-disposed', message: 'session disposed during generation' }, 'dispose: the failure code names the dispose')
+  assert.equal(t.text, '', 'dispose: no fallback line for a disposed session')
+  assert.equal(fakeSession.calls.some((c) => c.session?.id === 'session-dispose'), false, 'dispose: no session-log record for the disposed session')
+  assert.deepEqual((await watchOf('session-dispose')).generating, [], 'dispose: the in-flight turn is cleared from watch.generating')
+}
+
+// ---- 批次 F：轮次中途重载后恢复会话模型 ----
+{
+  streamMode = 'ok'
+  config.followSessionModel = true
+  // 补折路径从日志恢复选择：取日志里最后一个能解析出的（model/selection 在 request/header 之后）
+  const sessR = { id: 'session-model-restore', header: { origin: null, delegationDepth: 0 } }
+  emit({ type: 'turn/end', time: Date.now(), data: { turn: 250, reason: { kind: 'completed' } }, seq: 9250 }, sessR)
+  await wait(150)
+  const callR = generatedCalls.at(-1)
+  assert.equal(callR.provider, 'p-restore-select', 'reload: the route follows the model restored from the log')
+  assert.equal(callR.model, 'm-restore-select', 'reload: the restored model id is used')
+  assert.equal(callR.reasoningEffort, 'high', 'reload: the restored selection keeps its reasoning effort')
+  {
+    const res = makeRes()
+    await routes.get('/api/quip/v1/status').handler({ url: '/api/quip/v1/status' }, res)
+    assert.deepEqual(JSON.parse(res.body).sessionModels['session-model-restore'], { provider: 'p-restore-select', model: 'm-restore-select', reasoningEffort: 'high' }, 'reload: /status exposes the restored session model')
+  }
+  // 内存里已有（实时事件记的）时不被日志覆盖
+  const sessL = { id: 'session-model-live', header: { origin: null, delegationDepth: 0 } }
+  emit({ type: 'model/selection', data: { provider: 'p-live', model: 'm-live', reasoningEffort: 'low' }, seq: 9251 }, sessL)
+  // 只发 turn/end（内存素材缺失 → 补折路径）：实时选择必须赢过日志里的 request/header
+  emit({ type: 'turn/end', time: Date.now(), data: { turn: 251, reason: { kind: 'completed' } }, seq: 9252 }, sessL)
+  await wait(150)
+  const callL = generatedCalls.at(-1)
+  assert.equal(callL.provider, 'p-live', 'a live selection wins over the log snapshot on the rebuild path')
+  assert.equal(callL.model, 'm-live', 'the live model id survives the rebuild')
+  config.followSessionModel = false
+}
+
+// ---- 批次 G：session/disposed 不给已推出 quip 帧的在途生成补 done ----
+{
+  const sess = { id: 'session-dispose-quip', header: { origin: null, delegationDepth: 0 } }
+  const w = attachWatcher(sess.id)
+  // 同一会话两条并发生成：A 停在 finish 之前等闸门（即将推出 quip 帧），B 挂死（远未到 quip 帧）
+  finishGate = new Promise((resolve) => { finishGateResolve = resolve })
+  // mock 的 stream 工厂在「调用时」读 streamMode，而 generate 的 stream 调用发生在微任务
+  // 链里——所以必须先等 A 真正挂上闸门，再切 hang 去启动 B
+  streamMode = 'gatedFinish'
+  emit({ type: 'turn/start', time: Date.now() - 1000, data: { turn: 260 }, seq: 9260 }, sess)
+  emit({ type: 'user/message', time: Date.now() - 900, data: { source: { kind: 'user' }, content: [{ type: 'text', text: '门槛轮 A' }] }, seq: 9260.1 }, sess)
+  emit({ type: 'turn/end', time: Date.now(), data: { turn: 260, reason: { kind: 'completed' } }, seq: 9260.2 }, sess)
+  await wait(20) // A 已挂上闸门（远小于 150ms 超时）
+  streamMode = 'hang'
+  emit({ type: 'turn/start', time: Date.now() - 800, data: { turn: 261 }, seq: 9261 }, sess)
+  emit({ type: 'user/message', time: Date.now() - 700, data: { source: { kind: 'user' }, content: [{ type: 'text', text: '挂起轮 B' }] }, seq: 9261.1 }, sess)
+  emit({ type: 'turn/end', time: Date.now(), data: { turn: 261, reason: { kind: 'completed' } }, seq: 9261.2 }, sess)
+  await wait(20) // B 挂死；A 仍在闸门后：两条都在索引里
+  // 放行闸门，并在 quip 帧出现的那个微任务拍上触发 session/disposed——
+  // 此刻 A 已推出 quip 帧、还挂在 await persisted（索引未摘除），B 仍是未推帧的在途生成
+  let ticks = 0
+  const disposeWhenQuipPushed = () => {
+    if (dataFramesOf(w).some((f) => f.turn === 260 && f.text !== undefined)) {
+      disposeSession(sess)
+      return
+    }
+    ticks += 1
+    assert.ok(ticks <= 5000, 'the quip frame never arrived within the microtask tick budget')
+    queueMicrotask(disposeWhenQuipPushed)
+  }
+  finishGateResolve()
+  queueMicrotask(disposeWhenQuipPushed)
+  await wait(120)
+  streamMode = 'ok'
+  finishGate = null
+  finishGateResolve = null
+  const frames = dataFramesOf(w)
+  assert.deepEqual(frames[0], { state: 'generating', turn: 260 }, 'dispose-late: turn A had announced generating')
+  const quipFrameA = frames.find((f) => f.turn === 260 && f.text !== undefined)
+  assert.ok(quipFrameA, 'dispose-late: turn A pushed its quip frame before the dispose landed')
+  assert.equal(frames.some((f) => f.state === 'done' && f.turn === 260), false, 'dispose-late: no extra done after an already pushed quip frame')
+  assert.ok(frames.some((f) => f.state === 'done' && f.turn === 261), 'dispose-late: the in-flight generation without a quip frame still gets done')
+  const tb = await fullTraceOf(261, 'session-dispose-quip')
+  assert.ok(tb, 'dispose-late: the hanging generation is traced')
+  assert.equal(tb.outcome, 'aborted', 'dispose-late: the hanging generation was aborted by the dispose')
+  assert.equal(tb.failure?.code, 'session-disposed', 'dispose-late: the hanging generation keeps the dispose failure code')
 }
 
 

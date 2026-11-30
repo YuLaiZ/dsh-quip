@@ -305,7 +305,9 @@ function stepLabel(step, text) {
 /**
  * 把素材渲染成给生成模型的用户消息正文。各段逐字原样，不做任何截断。
  * @param {ReturnType<freshTurnMaterial>} material - 折叠后的素材。
- * @param {{ includeReasoning?: boolean }} [options] - 是否带上思考过程（首尾两条全文）。
+ * @param {{ includeReasoning?: boolean, appendix?: string }} [options] - includeReasoning：是否带上
+ *   思考过程（首尾两条全文）；appendix：附加在思考过程之后、固定指令行之前的补充段（如本会话
+ *   最近用过的俏皮话），空串或非字符串不追加——素材始终保持「内容 → 指令」的收尾结构。
  * @returns {string} 素材正文。
  */
 export function renderMaterial(material, options = {}) {
@@ -330,6 +332,9 @@ export function renderMaterial(material, options = {}) {
       ? '（本轮无思考过程）'
       : (first === last ? stepLabel(first.step, first.text) : `${stepLabel(first.step, first.text)}\n${stepLabel(last.step, last.text)}`)
     lines.push(`【本轮助手思考过程（模型内心的犹豫、绕路与自我纠正；自评时可以引用）】\n${body}`)
+  }
+  if (typeof options.appendix === 'string' && options.appendix !== '') {
+    lines.push(options.appendix)
   }
   lines.push('请依据以上素材，按系统指令输出一句话。')
   return lines.join('\n\n')

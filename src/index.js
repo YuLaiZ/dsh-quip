@@ -14,8 +14,8 @@
  * 4. 通过 `ctx.webServer.register` 开放同源端点：
  *    - GET  /api/quip/v1/health              匿名；运行态与持久化诊断
  *    - GET  /api/quip/v1/status              匿名；配置 + provider/model 目录
- *    - GET  /api/quip/v1/quips?session=<id>  当前会话的全部俏皮话（JSON）
- *    - GET  /api/quip/v1/watch?session=<id>  增量订阅（SSE）
+ *    - GET  /api/quip/v1/quips?session=<id>  当前会话的全部俏皮话 + watch 概览（JSON）
+ *    - GET  /api/quip/v1/watch?session=<id>  增量订阅（SSE：quip 帧 + generating/done 状态帧）
  *    - GET  /api/quip/v1/generations         生成过程记录（列表：不带大字段，改带四个字数；
  *                                            带 `session` + `ts` 时返回该条完整记录）
  *    - POST /api/quip/v1/config              写回插件配置（configEditor）
@@ -531,12 +531,21 @@ function currentConfig(config) {
   }
 }
 
-/** 子代理会话不生成：看 header 里的 origin / delegationDepth（header 形态随版本演进，识别不出就不过滤）。 */
-function isSubagentSession(session) {
-  const header = session?.header
+/**
+ * header 形态的子代理判定：看 `origin === 'subagent'` 或 `delegationDepth > 0`
+ * （header 形态随版本演进，识别不出就不过滤）。
+ * 独立成函数是因为活会话（`session.header`）与冷读快照（`SessionLogSnapshot.session`
+ * 本身就是 header）的携带位置不同，判定逻辑必须共用同一份。
+ */
+function isSubagentHeader(header) {
   if (header === null || typeof header !== 'object') return false
   if (header.origin === 'subagent') return true
   return typeof header.delegationDepth === 'number' && header.delegationDepth > 0
+}
+
+/** 子代理会话不生成：看活会话对象 header 里的 origin / delegationDepth。 */
+function isSubagentSession(session) {
+  return isSubagentHeader(session?.header)
 }
 
 /** 已注册 provider 列表（容错取 id）。 */
@@ -839,8 +848,24 @@ export function apply(ctx, config) {
    * 哪个模型，俏皮话就用哪个——这样口径一致，也避免插件固定用一个可能没额度的模型。
    */
   const sessionModels = new Map()
+  /**
+   * 冷读判定过的「是否子代理会话」，按会话索引。`/quips` 的 `watch.subagent` 只在缓存
+   * miss 那一次能从快照拿到 header——之后缓存命中、活会话表里又没有该会话（已离开活
+   * 会话表但俏皮话缓存还在）时，若无这张表判定就会翻转成 false，前端据此给子代理会话
+   * 建了 SSE。活会话存在时永远以活会话 header 为准；session/disposed 时一并清掉。
+   */
+  const subagentBySession = new Map()
   /** 进行中的生成任务（防同轮重复）。 */
   const generating = new Set()
+  /**
+   * 在途生成的中止器，按会话索引：Map<sessionId, Map<token, entry>>，token 形如
+   * `${sessionId}:${turn}`，entry = { controller, turn, quipPushed }（quipPushed 由
+   * pushQuip 之后置真，索引里存的是同一个对象）。session/disposed 时逐个 abort——
+   * 会话没了，在途生成既不该再往它的会话日志写 record，也不该再走兜底；已推出
+   * quip 帧的条目不再补 done。
+   * 超时中止不走这个索引（timer 自己 abort，`timedOut` 先置真），与关闭中止可区分。
+   */
+  const abortsInFlight = new Map()
   /**
    * 生成过程记录（内存，最近在前）：启动从磁盘加载最近 GEN_MEMORY_LIMIT 条，
    * 查询端点发现目录变化（用户增删文件）时重载。磁盘上按文件永久保留。
@@ -1031,11 +1056,16 @@ export function apply(ctx, config) {
   }
   /**
    * 从会话日志恢复一个会话的俏皮话（冷读：readSession 扫 plugin record）。
-   * @returns {Promise<Array<Record<string, unknown>>>} 恢复的列表（可能为空）。
+   * 顺带带回快照携带的会话 header（宿主的 `SessionLogSnapshot.session` 本身就是克隆的
+   * header；拿不到时为 undefined）——`/quips` 的 `watch.subagent` 只在缓存 miss 真读了
+   * 日志时顺手用它，绝不为了判断子代理额外读一次日志。
+   * @returns {Promise<{ quips: Array<Record<string, unknown>>, header: unknown }>} 恢复的列表（可能为空）与快照 header。
    */
   async function restoreFromLog(sessionId) {
     const sessionQuery = ctx.get('sessionQuery')
-    if (sessionQuery === undefined || typeof sessionQuery.readSession !== 'function') return []
+    if (sessionQuery === undefined || typeof sessionQuery.readSession !== 'function') {
+      return { quips: [], header: undefined }
+    }
     try {
       const snapshot = await sessionQuery.readSession(sessionId)
       const events = Array.isArray(snapshot?.events) ? snapshot.events : []
@@ -1054,11 +1084,46 @@ export function apply(ctx, config) {
           time: event.time,
         })
       }
-      return restored
+      return { quips: restored, header: snapshot?.session }
     } catch (error) {
       ctx.logger.debug(`${PLUGIN_TAG}: restore from log failed: %s`, describeError(error).message)
-      return []
+      return { quips: [], header: undefined }
     }
+  }
+
+  /**
+   * 历史去重段落的引导语（发给生成模型看）：连续几轮一个腔调很乏味，先把用过的摆出来。
+   */
+  const RECENT_QUIPS_PREAMBLE = '下面是本会话最近几轮已经用过的俏皮话，换一换句式、切入点和表情，不要与它们相似：'
+  /**
+   * 历史去重的条数：再多素材明显变长、模型容易分心，再少防不住近几轮的重复。
+   */
+  const RECENT_QUIPS_LIMIT = 5
+
+  /**
+   * 本会话最近由模型生成的俏皮话（时间倒序，最多 {@link RECENT_QUIPS_LIMIT} 条，每条压成一行）。
+   * 只认 `source === 'model'`：兜底句来自固定的内置池，进了历史等于把池子里大半句子
+   * 「禁」掉；跳过与空文本用户没看到过，不算「用过」。只在会话内取，不跨会话。
+   * 内存里没有该会话（插件重载 / 重启后的第一轮）时从会话日志冷读补，保证重载后的
+   * 第一轮也能带上历史；恢复失败或没有日志就当没有历史（首轮自然没有这一段）。
+   * 这里只读不写回缓存：缓存条目的恢复与淘汰仍归 `/quips` 端点管。
+   * @param {string} sessionId - 会话 id。
+   * @returns {Promise<string[]>} 倒序的历史文本列表（可能为空）。
+   */
+  async function recentSessionQuips(sessionId) {
+    let list = quips.get(sessionId)
+    if (list === undefined) {
+      list = (await restoreFromLog(sessionId)).quips
+    }
+    const texts = []
+    for (let i = list.length - 1; i >= 0 && texts.length < RECENT_QUIPS_LIMIT; i--) {
+      const entry = list[i]
+      if (entry?.source !== 'model' || typeof entry.text !== 'string' || entry.text === '') continue
+      // 哨兵句不是真正展示过的俏皮话，防御性排除
+      if (entry.text.includes(SKIP_SENTINEL)) continue
+      texts.push(entry.text.replace(/\s+/g, ' ').trim())
+    }
+    return texts
   }
 
   /** 向一个会话的全部 SSE 订阅者推送一条事件。 */
@@ -1073,6 +1138,23 @@ export function apply(ctx, config) {
         set.delete(res)
       }
     }
+  }
+
+  /**
+   * 某会话此刻正在生成的 turn 列表（升序）。`generating` 的元素形如
+   * `${sessionId}:${turn}`；会话 id 里也可能带冒号，按完整前缀切再解析数字。
+   * @param {string} sessionId - 会话 id。
+   * @returns {number[]}
+   */
+  function generatingTurnsOf(sessionId) {
+    const prefix = `${sessionId}:`
+    const turns = []
+    for (const token of generating) {
+      if (!token.startsWith(prefix)) continue
+      const turn = Number(token.slice(prefix.length))
+      if (Number.isFinite(turn)) turns.push(turn)
+    }
+    return turns.sort((a, b) => a - b)
   }
 
   /** 兜底池抽取。 */
@@ -1145,6 +1227,21 @@ export function apply(ctx, config) {
   /**
    * 生成一句俏皮话（fire-and-forget；所有异常吞掉并按配置降级）。
    * 每次尝试（含跳过与失败）都会记入生成过程记录。
+   *
+   * SSE 状态帧契约（与 client 侧约定）：进入时广播 `{ state: 'generating', turn }`；
+   * 结束时若这次尝试**没有**推出 quip 帧（跳过、空输出且无兜底、失败且无兜底、被中止…）
+   * 广播 `{ state: 'done', turn }`，推了 quip 帧则不再发 done。
+   *
+   * 会话关闭中止：session/disposed 会 abort 在途生成。被关闭中止的尝试结局沿用
+   * `aborted`、失败码 `session-disposed`，不走兜底、不写会话日志（会话已关闭），
+   * 生成过程记录照常落盘，并在关闭处理里同步补发 done 帧（已推出 quip 帧的除外，
+   * 见 disposed 监听）。与超时中止（outcome `timeout`、失败码无、照常兜底）可区分。
+   *
+   * 已接受的毫秒级窗口：session/disposed 恰好落在「流已 resolve、续体还在排队」时，
+   * disposedAbort 虽已置真，但这次尝试的代码已走过判定分支，会照常走 ok 路径、把
+   * record 写进已关闭会话的日志。接受它：那条俏皮话在用户重新打开会话时反而能看到，
+   * 无害，不值得为这个竞态加锁或回滚已写内容。
+   *
    * @param {object} session - 宿主 Session 实例（用于写 plugin record）。
    * @param {import('./quip-lib.js').TurnMaterial} material - 本轮素材。
    */
@@ -1153,12 +1250,31 @@ export function apply(ctx, config) {
     const token = `${sessionId}:${material.turn}`
     if (generating.has(token)) return
     generating.add(token)
+    // 状态帧：开跑先声明 generating；结束时若没推 quip 帧则补 done（见 finally）。
+    // 没有订阅者时 broadcast 是空操作，发帧本身不花什么。
+    broadcast(sessionId, { state: 'generating', turn: material.turn })
     const startedAt = Date.now()
     const conf = currentConfig(config)
     const timeoutMs = generationTimeoutMs(conf)
     const controller = new AbortController()
     let timedOut = false
     const timer = setTimeout(() => { timedOut = true; controller.abort() }, timeoutMs)
+    // 会话关闭也能中止在途生成：把 controller 按会话登记进 abortsInFlight，
+    // session/disposed 时逐个 abort。关闭中止与超时中止必须可区分——超时路径先把
+    // timedOut 置真再 abort，这里的 abort 监听据此判定本次中止的来源。
+    let disposedAbort = false
+    controller.signal.addEventListener('abort', () => {
+      if (!timedOut) disposedAbort = true
+    }, { once: true })
+    // inFlight 是索引里的同一个对象：pushQuip 之后quipPushed 置真，session/disposed
+    // 据此跳过已推出 quip 帧的生成（quip 帧本身就是终态，再补 done 就重复了）
+    const inFlight = { controller, turn: material.turn, quipPushed: false }
+    let sessionControllers = abortsInFlight.get(sessionId)
+    if (sessionControllers === undefined) {
+      sessionControllers = new Map()
+      abortsInFlight.set(sessionId, sessionControllers)
+    }
+    sessionControllers.set(token, inFlight)
     // 跟随会话：会话当前选中的模型就是用户眼前看到的模型，用它生成口径一致；
     // 会话还没记录过选择时才回落到配置的 provider/model。
     const sessionSelection = conf.followSessionModel ? sessionModels.get(sessionId) : undefined
@@ -1179,8 +1295,15 @@ export function apply(ctx, config) {
       : null
     /** 路由与思考等级解析完成的时刻（相对发起时刻）：之后的耗时都算模型的。 */
     const routeMs = Date.now() - startedAt
+    // 历史去重：本会话最近用过的俏皮话作为素材的附加段，排在固定指令行之前（素材保持
+    // 「内容 → 指令」的结构）。冷读（内存 miss）发生在路由耗时记完之后，routeMs 口径不变；
+    // 没有历史（首轮 / 无日志）就不追加这一段。
+    const recentQuips = await recentSessionQuips(sessionId)
     const systemPrompt = buildSystemPrompt(conf.style, conf.customPrompt, { maxChars: conf.maxChars })
-    const materialText = renderMaterial(material, { includeReasoning: conf.includeReasoning })
+    const materialText = renderMaterial(material, {
+      includeReasoning: conf.includeReasoning,
+      appendix: recentQuips.length > 0 ? `${RECENT_QUIPS_PREAMBLE}\n${recentQuips.join('\n')}` : '',
+    })
     /** 会话日志写入的 promise：拿到 seq 后回填 trace.recordSeq，再落生成记录。 */
     let persisted = null
     /** 生成过程记录（成功与失败都记；恢复查看器用）。不设字数限制：要大要全。 */
@@ -1278,7 +1401,13 @@ export function apply(ctx, config) {
     try {
       let text = ''
       let source = 'fallback'
-      if (route !== null) {
+      if (disposedAbort) {
+        // 会话已关闭，流还没起就中止：结局沿用 aborted，失败码 session-disposed。
+        // text 恒空且不走兜底（见下），也就不会往已关闭的会话日志写 record。
+        trace.outcome = 'aborted'
+        trace.failure = { code: 'session-disposed', message: 'session disposed during generation' }
+        trace.error = withFailure('generation aborted', trace.failure)
+      } else if (route !== null) {
         try {
           const streamStartedAt = Date.now()
           const result = await collectStreamResult(ctx.llm.stream({
@@ -1313,9 +1442,16 @@ export function apply(ctx, config) {
           // 模型原文只去首尾空白：用户要求看到的就是模型真实输出的内容，不再剥引号、不再截首行
           const modelText = result.rawText.trim()
           if (result.abortedBySignal) {
-            // 插件自己的超时信号先打断：finish 与之后的 usage 都拿不到，照实记 null
-            trace.outcome = 'timeout'
-            trace.error = `generation exceeded ${timeoutMs} ms`
+            if (disposedAbort) {
+              // 会话关闭触发的中止（不是超时）：已收到的部分输出同样不展示
+              trace.outcome = 'aborted'
+              trace.failure = { code: 'session-disposed', message: 'session disposed during generation' }
+              trace.error = withFailure('generation aborted', trace.failure)
+            } else {
+              // 插件自己的超时信号先打断：finish 与之后的 usage 都拿不到，照实记 null
+              trace.outcome = 'timeout'
+              trace.error = `generation exceeded ${timeoutMs} ms`
+            }
           } else if (result.finishKind === 'aborted') {
             // 宿主侧中止（不是插件超时）：已收到的部分输出不展示
             trace.outcome = 'aborted'
@@ -1362,7 +1498,9 @@ export function apply(ctx, config) {
         trace.source = 'no-provider'
         trace.error = 'no registered llm provider'
       }
-      if (text === '' && conf.fallback) {
+      // 会话已关闭时不再兜底：用户已经看不到这个会话，写一条兜底 record 进已关闭的
+      // 会话日志没有意义。其余失败路径照旧兜底，不丢轮。
+      if (text === '' && conf.fallback && !disposedAbort) {
         text = fallbackQuip(conf.style)
         source = route === null ? 'no-provider' : 'fallback'
       }
@@ -1438,6 +1576,9 @@ export function apply(ctx, config) {
             ...(trace.failure === null ? {} : { failure: failureSummaryOf(trace.failure) }),
           },
         }, trace.timing)
+        // quip 帧已在 pushQuip 里同步广播给订阅者：从这一刻起这次尝试有了终态帧，
+        // session/disposed 不再为它补 done（索引里是同一个 inFlight 对象，直接可见）
+        inFlight.quipPushed = true
       }
     } finally {
       if (trace.durationMs === 0) trace.durationMs = Date.now() - startedAt
@@ -1448,6 +1589,15 @@ export function apply(ctx, config) {
       recordGeneration(trace)
       clearTimeout(timer)
       generating.delete(token)
+      // 从在途索引摘除（session/disposed 已清掉整个会话的条目时这里是空操作；
+      // 再核对一次引用，避免误删同会话新一代任务刚建的索引）
+      sessionControllers.delete(token)
+      if (sessionControllers.size === 0 && abortsInFlight.get(sessionId) === sessionControllers) {
+        abortsInFlight.delete(sessionId)
+      }
+      // 状态帧：这次尝试没有推出 quip 帧（跳过、空输出且无兜底、失败且无兜底、被中止…）
+      // 就补一帧 done，前端的「生成中」徽标才有着落；推了 quip 帧本身就是终态，不再发 done
+      if (persisted === null) broadcast(sessionId, { state: 'done', turn: material.turn })
     }
   }
 
@@ -1469,6 +1619,34 @@ export function apply(ctx, config) {
     }
   }
 
+  /**
+   * 从一个会话事件解析会话模型选择：`model/selection`（用户主动切换）与
+   * `request/header`（实际请求路由，含 adapter 默认值）。解析不出为 null。
+   * 实时订阅与日志补折（重载后恢复会话模型）共用这一段，两处口径必须一致。
+   * @param {{ type?: unknown, data?: any }} event - 会话事件。
+   * @returns {{ provider: string, model: string, reasoningEffort?: string } | null}
+   */
+  function selectionFromEvent(event) {
+    const type = event?.type
+    if (type === 'model/selection') {
+      const data = event?.data
+      if (data !== null && typeof data === 'object'
+        && typeof data.provider === 'string' && data.provider !== ''
+        && typeof data.model === 'string' && data.model !== '') {
+        return {
+          provider: data.provider,
+          model: data.model,
+          ...(typeof data.reasoningEffort === 'string' && data.reasoningEffort !== ''
+            ? { reasoningEffort: data.reasoningEffort }
+            : {}),
+        }
+      }
+      return null
+    }
+    if (type === 'request/header') return selectionOfHeader(event?.data?.header)
+    return null
+  }
+
   // ---- 事件折叠与触发 ----
   ctx.on('session/event', (session, event) => {
     const sessionId = session?.id
@@ -1476,23 +1654,8 @@ export function apply(ctx, config) {
     const type = event?.type
 
     // 模型跟随：`model/selection` 是用户主动切换，`request/header` 是实际请求路由（含 adapter 默认值）
-    if (type === 'model/selection') {
-      const data = event?.data
-      if (data !== null && typeof data === 'object'
-        && typeof data.provider === 'string' && data.provider !== ''
-        && typeof data.model === 'string' && data.model !== '') {
-        sessionModels.set(sessionId, {
-          provider: data.provider,
-          model: data.model,
-          ...(typeof data.reasoningEffort === 'string' && data.reasoningEffort !== ''
-            ? { reasoningEffort: data.reasoningEffort }
-            : {}),
-        })
-      }
-      return
-    }
-    if (type === 'request/header') {
-      const selection = selectionOfHeader(event?.data?.header)
+    if (type === 'model/selection' || type === 'request/header') {
+      const selection = selectionFromEvent(event)
       if (selection !== null) sessionModels.set(sessionId, selection)
       return
     }
@@ -1529,6 +1692,9 @@ export function apply(ctx, config) {
 
   /**
    * 轮次收尾：折进 turn/end、按配置与结束原因决定是否生成。
+   * 决定不生成的各分支（总开关关闭、结束原因不参与、素材为空轮）都广播
+   * `{ state: 'done', turn }` 状态帧——见函数内的 done 助手。
+   *
    * @param {object} session - 宿主 Session 实例。
    * @param {import('./quip-lib.js').TurnMaterial} material - 本轮素材（实时折叠或从日志补折）。
    * @param {{ type: string, seq?: number, time?: number, data?: any }} event - 本轮的 turn/end 事件。
@@ -1538,10 +1704,22 @@ export function apply(ctx, config) {
     foldEvent(material, event, { redact: currentConfig(config).redact })
     const reason = event.data?.reason?.kind ?? 'completed'
     const conf = currentConfig(config)
-    if (!conf.enabled) return
+    // 决定不生成的每个出口都补一帧 done：前端的「生成中」徽标不能停在半路。
+    // 前端可能还没连上 watch、收不到也不要紧——它有自己的短兜底，这里不做持久化。
+    const done = () => broadcast(session.id, { state: 'done', turn: material.turn })
+    if (!conf.enabled) {
+      done()
+      return
+    }
     const interrupted = reason === 'aborted' || reason === 'interrupted'
-    if (reason !== 'completed' && !(interrupted && conf.includeInterrupted)) return
-    if (!materialWorthQuip(material)) return
+    if (reason !== 'completed' && !(interrupted && conf.includeInterrupted)) {
+      done()
+      return
+    }
+    if (!materialWorthQuip(material)) {
+      done()
+      return
+    }
     void generate(session, material)
   }
 
@@ -1570,6 +1748,18 @@ export function apply(ctx, config) {
     try {
       const snapshot = await sessionQuery.readSession(session.id)
       const events = Array.isArray(snapshot?.events) ? snapshot.events : []
+      // 顺手恢复会话模型选择（仅当内存里还没有）：插件在轮次中途重载后，第一轮若开启
+      // 跟随会话模型，用的是用户之前选的模型，而不是落到默认值。内存里已有说明是实时
+      // 事件记的，以实时为准，日志不覆盖。倒序扫，取日志里最后一个能解析出的选择。
+      if (!sessionModels.has(session.id)) {
+        for (let i = events.length - 1; i >= 0; i--) {
+          const selection = selectionFromEvent(events[i])
+          if (selection !== null) {
+            sessionModels.set(session.id, selection)
+            break
+          }
+        }
+      }
       let start = -1
       for (let i = events.length - 1; i >= 0; i--) {
         if (events[i]?.type === 'turn/start' && events[i]?.data?.turn === turn) { start = i; break }
@@ -1602,9 +1792,25 @@ export function apply(ctx, config) {
   ctx.on('session/disposed', (session) => {
     const sessionId = session?.id
     if (typeof sessionId !== 'string') return
+    // 先中止该会话所有在途生成：会话没了，在途尝试不该再往它的会话日志写 record，
+    // 也不该再走兜底（用户已经看不到这个会话）。这里同步补发 done 帧——此刻订阅者
+    // 还在，能收到；各次生成自己的 finally 之后也会广播 done，但那时订阅者已被清掉，
+    // 天然不会重复。已经推出 quip 帧的尝试不再补（quip 帧就是终态，与 generate 自己
+    // 的 finally 同一口径）。abort 的同步监听会把该次生成标成关闭中止（失败码
+    // session-disposed）。
+    const controllers = abortsInFlight.get(sessionId)
+    if (controllers !== undefined) {
+      for (const { controller, turn, quipPushed } of controllers.values()) {
+        controller.abort()
+        if (!quipPushed) broadcast(sessionId, { state: 'done', turn })
+      }
+      abortsInFlight.delete(sessionId)
+    }
     folding.delete(sessionId)
     quips.delete(sessionId)
     sessionModels.delete(sessionId)
+    // 冷读判定的子代理标记一并清掉：会话关闭后下次查询重新冷读重新判定
+    subagentBySession.delete(sessionId)
     const set = watchers.get(sessionId)
     if (set !== undefined) {
       for (const res of set) {
@@ -1664,6 +1870,12 @@ export function apply(ctx, config) {
       },
     })
 
+    // GET /quips 响应契约（与 client 侧约定）：{ quips: [...] } 不变，外加 watch 概览——
+    //   { enabled, subagent, includeInterrupted, generating }
+    // enabled / includeInterrupted 是当前配置；subagent 是该会话是否子代理会话，判定
+    // 优先级为：活会话 header → 冷读判定表（缓存 miss 拿到快照 header 时写入，此后缓存
+    // 命中也保持判定稳定，不会在活会话离开后翻转成 false）→ false。绝不为判断子代理
+    // 额外读一次日志。generating 是此刻正在生成的 turn 列表（升序）。
     addRoute({
       kind: 'exact',
       path: `${API_PREFIX}/quips`,
@@ -1673,13 +1885,32 @@ export function apply(ctx, config) {
           sendJson(res, 400, { error: 'missing session parameter' })
           return
         }
+        const conf = currentConfig(config)
         let list = quips.get(sessionId)
+        /** 冷读快照带回来的会话 header；只有缓存 miss 真读了日志时才有值。 */
+        let coldHeader
         if (list === undefined) {
           // 内存缓存 miss：从会话日志的 plugin record 恢复（重启/冷会话）。
-          list = await restoreFromLog(sessionId)
+          const restored = await restoreFromLog(sessionId)
+          list = restored.quips
+          coldHeader = restored.header
           quips.set(sessionId, list)
+          // 冷读拿到了 header 就把判定存进表里：这次请求之后缓存命中不再读快照，
+          // 活会话也可能随时离开，没有这张表 subagent 会翻转为 false
+          if (coldHeader !== undefined) subagentBySession.set(sessionId, isSubagentHeader(coldHeader))
         }
-        sendJson(res, 200, { quips: list })
+        const live = ctx.get('sessions')?.get(sessionId)
+        sendJson(res, 200, {
+          quips: list,
+          watch: {
+            enabled: conf.enabled,
+            subagent: live !== undefined
+              ? isSubagentSession(live)
+              : (subagentBySession.get(sessionId) ?? false),
+            includeInterrupted: conf.includeInterrupted,
+            generating: generatingTurnsOf(sessionId),
+          },
+        })
       },
     })
 
@@ -1707,6 +1938,13 @@ export function apply(ctx, config) {
       },
     })
 
+    // SSE 帧契约（与 client 侧约定）：
+    // - quip 帧 { turn, text, time, source, … }：原有形状，不变；
+    // - 状态帧 { state: 'generating', turn }：生成开跑即发；
+    //   { state: 'done', turn }：这次尝试没有推出 quip 帧时补发（跳过、空输出且无兜底、
+    //   失败且无兜底、被中止，以及 finishTurn 决定不生成的各分支）。推了 quip 帧就
+    //   不再发 done——quip 帧本身就是终态。前端可能还没连上、收不到状态帧也不要紧，
+    //   它有自己的短兜底，这里不为此做持久化。
     addRoute({
       kind: 'exact',
       path: `${API_PREFIX}/watch`,

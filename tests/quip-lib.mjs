@@ -138,6 +138,23 @@ assert.equal(redactSecrets(123), '', '非字符串入参返回空串')
   assert.ok(rendered.includes('【本轮耗时】约 '), '没有 turn/end 时仍渲染耗时行且不抛错')
 }
 {
+  // 附加段（本会话最近用过的俏皮话）排在固定指令行之前：素材保持「内容 → 指令」的收尾结构
+  const material = freshTurnMaterial()
+  foldEvent(material, { type: 'turn/start', seq: 1, time: 1_700_000_000_000, data: { turn: 1 } })
+  const instruction = '请依据以上素材，按系统指令输出一句话。'
+  const withAppendix = renderMaterial(material, { appendix: '【最近用过的俏皮话】\n上一句' })
+  const appendixAt = withAppendix.indexOf('【最近用过的俏皮话】\n上一句')
+  // 先单独断言附加段存在：indexOf 找不到时返回 -1，直接比较位置会恒真
+  assert.ok(appendixAt >= 0, '附加段原样出现在素材里')
+  assert.ok(appendixAt < withAppendix.lastIndexOf(instruction), '附加段排在固定指令行之前')
+  assert.ok(withAppendix.trimEnd().endsWith(instruction), '素材仍以固定指令行收尾')
+  // 没有 turn/end 时耗时行随当前时刻变化，比较时剔除
+  const seconds = /【本轮耗时】约 \d+ 秒/
+  const emptyAppendix = renderMaterial(material, { appendix: '' })
+  const noAppendix = renderMaterial(material)
+  assert.ok(!emptyAppendix.includes('【最近用过的俏皮话】') && emptyAppendix.replace(seconds, '') === noAppendix.replace(seconds, ''), '空附加段与不传附加段的输出一致')
+}
+{
   // turn/end 缺 time：endedAt 回落到当前时刻而不是停在 0
   const material = freshTurnMaterial()
   foldEvent(material, { type: 'turn/end', seq: 1, data: { turn: 1, reason: { kind: 'completed' } } })
