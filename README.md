@@ -15,7 +15,7 @@ GitHub：<https://github.com/YuLaiZ/dsh-quip>
 ## 功能
 
 - **不占主对话上下文**。由独立模型调用生成，主模型不知道它的存在；不改写任何对话消息。
-- **多种风格**：playful 俏皮 / hype 夸夸 / roast 毒舌自嘲 / calm 冷静自评 / custom 自定义提示词，各有独立系统提示词与兜底池。
+- **多种风格**：playful 俏皮弹幕 / roast 毒舌自嘲 / narrator 旁白解说 / calm 冷静复盘 / custom 自定义提示词，各有独立系统提示词与兜底池（内置风格均为纯文字、不加 emoji）。
 - **模型可选**：设置卡下拉列出全部已注册 provider / model 与思考等级；可以跟随会话当前选中的模型，也可以固定一个小模型专门干这个。
 - **写入会话日志**：以 plugin record（`plugin:dsh-quip/quip`，带 `ignorable` 标记）写入，重启后冷读恢复，随 fork / 导出携带。record 的 data 与原生 `assistant/message` 同构，并用 `after` 钉回它所评论的那条回复。
 - **完整展示**：不对生成结果做长度截断。
@@ -47,11 +47,11 @@ Web 版与桌面版各自独立安装，profile 互不相通。本插件目前�
 
 | 风格 | 感觉 |
 |------|------|
-| playful 俏皮（默认） | 像干完活歪头邀功：「（叉腰）这波我自己都觉得很可以」 |
-| hype 夸夸 | 热情吹捧本轮战绩 |
-| roast 毒舌自嘲 | 温和地损自己，火力对准自己 |
-| calm 冷静自评 | 工程师收工日志：「本轮定位到根因并修复，回归通过」 |
-| custom 自定义 | 由你提供提示词，描述人设与语气 |
+| playful 俏皮弹幕（默认） | 轻松自然的内心弹幕，顺手时小小得意、遇坑时随口吐槽，纯文字不加 emoji |
+| roast 毒舌自嘲 | 温和地损自己，火力对准自己；干得干净时不硬找茬 |
+| narrator 旁白解说 | 第三人称冷幽默纪录片/赛事旁白，播报本轮人机协作 |
+| calm 冷静复盘 | 克制的工程复盘，不复述正文结论，点出过程代价、权衡或隐忧 |
+| custom 自定义 | 由你提供提示词，描述人设、视角与语气；公共输出规则自动附加在末尾 |
 
 ### 设置页
 
@@ -60,7 +60,7 @@ Web 版与桌面版各自独立安装，profile 互不相通。本插件目前�
 | 配置 | 默认 | 说明 |
 |------|------|------|
 | enabled | true | 总开关 |
-| style | playful | 风格（playful / hype / roast / calm / custom） |
+| style | playful | 风格（playful / roast / narrator / calm / custom） |
 | customPrompt | '' | custom 风格的自定义提示词 |
 | followSessionModel | true | 跟随会话当前选中的模型（含思考等级） |
 | provider / model | auto | 固定模型，关闭跟随时生效；auto = 第一个已注册 |
@@ -76,7 +76,7 @@ Web 版与桌面版各自独立安装，profile 互不相通。本插件目前�
 
 上表全部配置项都在设置卡上可改，其中 `maxChars` / `temperature` / `fallback` / `includeInterrupted` / `historyPerSession` 收在卡片底部默认折叠的「高级选项」里。
 
-「风格」下拉的正下方固定展示当前风格的提示词区，两种风格同一款布局（标签在上、说明在中、通栏内容块在下）：内置风格（playful / hype / roast / calm）只读展示其系统提示词，按已保存的「单句字数上限」渲染、保存后更新；选「custom 自定义」时同一位置变为可编辑的自定义提示词输入框（初始 8 行，可拖拽调整）。
+「风格」下拉的正下方固定展示当前风格的提示词区，两种风格同一款布局（标签在上、说明在中、通栏内容块在下）：内置风格（playful / roast / narrator / calm）只读展示其系统提示词，按已保存的「单句字数上限」渲染、保存后更新；选「custom 自定义」时同一位置变为可编辑的自定义提示词输入框（初始 8 行，可拖拽调整，不能为空），并在其下方只读展示系统会自动附加在末尾的公共输出规则。
 
 修改后点保存即时生效。保存按钮旁的「恢复默认」把整张卡的全部配置重置为默认值，只改草稿、需再点保存才生效。
 
@@ -116,7 +116,7 @@ Web 版与桌面版各自独立安装，profile 互不相通。本插件目前�
 | 端点 | 认证 | 用途 |
 |------|------|------|
 | `GET /api/quip/v1/health` | 匿名 | 版本、持久化诊断（写入器来源、实例比对、宿主/写入器 URL、成功/失败计数、最近错误） |
-| `GET /api/quip/v1/status` | 匿名 | 当前配置 + provider/model 目录 + 各内置风格的完整提示词（`stylePrompts`，每次请求现算） + 全部配置字段的默认值（`defaults`，直接来自配置 schema） + 记录目录真实路径（`dataDir`） |
+| `GET /api/quip/v1/status` | 匿名 | 当前配置 + provider/model 目录 + 各内置风格的完整提示词（`stylePrompts`，每次请求现算） + 自定义风格的公共输出规则（`outputRules`，每次请求现算） + 全部配置字段的默认值（`defaults`，直接来自配置 schema） + 记录目录真实路径（`dataDir`） |
 | `GET /api/quip/v1/quips?session=<id>` | 需认证 | 某会话全部俏皮话（内存 miss 时从会话日志冷读），响应 `{ quips, watch: { enabled, subagent, includeInterrupted, generating } }` |
 | `GET /api/quip/v1/watch?session=<id>` | 需认证 | SSE 增量推送；帧分两种——俏皮话帧 `{ turn, text, time, source, … }` 与状态帧 `{ state: 'generating' \| 'done', turn }` |
 | `GET /api/quip/v1/generations?limit=` | 需认证 | 最近生成过程记录的列表（上限 500；不带素材等大字段，改带字数；每次先比对记录目录）。带 `session` 与 `ts` 时返回该条完整记录 |

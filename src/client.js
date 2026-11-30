@@ -67,9 +67,12 @@ window.__ModuleLoader__.load({
         waiting: '正在想一句俏皮话…',
         enabled: '启用俏皮话',
         style: '风格',
-        styles: { playful: '俏皮', hype: '夸夸', roast: '毒舌自嘲', calm: '冷静自评', custom: '自定义' },
+        styles: { playful: '俏皮弹幕', roast: '毒舌自嘲', narrator: '旁白解说', calm: '冷静复盘', custom: '自定义' },
         customPrompt: '自定义提示词',
-        customPromptHint: '描述这句话的人设与语气，仅在风格为「自定义」时生效。',
+        customPromptHint: '描述人设、视角与语气（无需写字数上限、禁换行等格式规则，系统会自动附加在末尾）。',
+        customRulesLabel: '自动附加的输出规则',
+        customRulesHint: '保存后系统会自动拼接在自定义提示词末尾（按已保存的「单句字数上限」渲染，保存后更新）。',
+        customPromptRequired: '自定义风格的提示词不能为空',
         stylePromptLabel: '{name} 的提示词',
         stylePromptViewHint: '内置风格自带的完整提示词，只读；按已保存的「单句字数上限」渲染，草稿里改字数上限不会立即变，保存后更新。',
         includeReasoning: '素材带上思考过程',
@@ -166,9 +169,12 @@ window.__ModuleLoader__.load({
         waiting: 'Thinking of a one-liner…',
         enabled: 'Enable quips',
         style: 'Style',
-        styles: { playful: 'Playful', hype: 'Hyping', roast: 'Self-roasting', calm: 'Calm', custom: 'Custom' },
+        styles: { playful: 'Playful', roast: 'Self-roasting', narrator: 'Narrator', calm: 'Calm review', custom: 'Custom' },
         customPrompt: 'Custom prompt',
-        customPromptHint: 'Describe the persona and tone; used only when the style is Custom.',
+        customPromptHint: 'Describe the persona, perspective, and tone (no need to repeat length or formatting rules; they are appended automatically).',
+        customRulesLabel: 'Appended output rules',
+        customRulesHint: 'Automatically appended after your custom prompt (rendered with the saved max-characters setting; updates after saving).',
+        customPromptRequired: 'Custom prompt cannot be empty when style is Custom.',
         stylePromptLabel: '{name} prompt',
         stylePromptViewHint: 'The full prompt built into this style, read-only. Rendered with the saved max-characters setting; editing that setting in the draft does not change it here until you save.',
         includeReasoning: 'Include reasoning in material',
@@ -1327,6 +1333,7 @@ window.__ModuleLoader__.load({
      */
     function promptSectionNodes(draft, status, patch) {
       if (draft.style === 'custom') {
+        const outputRules = typeof status?.outputRules === 'string' ? status.outputRules : null
         return [
           h('div', { key: 'qp-prompt-section' },
             h('div', { className: 'qp-row-copy' },
@@ -1337,7 +1344,15 @@ window.__ModuleLoader__.load({
               id: 'qp-custom-prompt', className: 'qp-area', rows: 8,
               value: draft.customPrompt,
               onChange: (event) => patch({ customPrompt: event.target.value }),
-            })),
+            }),
+            outputRules === null
+              ? null
+              : h('div', { className: 'qp-row-copy', style: { marginTop: '10px' } },
+                h('span', null, tr('customRulesLabel')),
+                h('span', { className: 'qp-hint' }, tr('customRulesHint'))),
+            outputRules === null
+              ? null
+              : h('pre', { className: 'qp-prompt-view', tabIndex: 0, 'aria-label': tr('customRulesLabel') }, outputRules)),
         ]
       }
       const stylePrompts = status?.stylePrompts
@@ -1399,6 +1414,10 @@ window.__ModuleLoader__.load({
       const selectedEfforts = effortsByModel.get(draft.model) ?? null
 
       const onSave = () => {
+        if (draft.style === 'custom' && (typeof draft.customPrompt !== 'string' || draft.customPrompt.trim() === '')) {
+          setSaveNote(tr('customPromptRequired'))
+          return
+        }
         const next = {
           enabled: draft.enabled,
           style: draft.style,
@@ -1457,7 +1476,7 @@ window.__ModuleLoader__.load({
         ? makeButton({ onClick: onResetDefaults, 'aria-label': tr('restoreDefaults') }, tr('restoreDefaults'))
         : null
 
-      const styleIds = Array.isArray(status?.styles) ? status.styles : ['playful', 'hype', 'roast', 'calm', 'custom']
+      const styleIds = Array.isArray(status?.styles) ? status.styles : ['playful', 'roast', 'narrator', 'calm', 'custom']
       const styleSelect = h('select', {
         className: 'qp-select', value: draft.style, 'aria-label': tr('style'),
         onChange: (event) => patch({ style: event.target.value }),

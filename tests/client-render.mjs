@@ -85,10 +85,11 @@ const statusConfig = { enabled: true, style: 'playful', customPrompt: '', provid
 // 整体置 null 可模拟旧版 host（响应不带该字段），用完恢复
 let stylePromptsMock = {
   playful: 'playful 风格的完整提示词（mock）',
-  hype: 'hype 风格的完整提示词（mock）',
   roast: 'roast 风格的完整提示词（mock）',
+  narrator: 'narrator 风格的完整提示词（mock）',
   calm: 'calm 风格的完整提示词（mock）',
 }
+let outputRulesMock = '输出规则（必须遵守）：mock'
 // /status 的 defaults：host 从 schema 现算的全量默认值，「恢复默认」按钮的数据来源；
 // 整体置 null 可模拟旧版 host（响应不带该字段），用完恢复
 let defaultsMock = {
@@ -118,9 +119,11 @@ globalThis.fetch = dom.window.fetch = async (url, init) => {
             { id: 'hy4flash-free', name: 'Hy4 flash', efforts: [{ id: 'high', name: 'High' }], defaultEffort: 'high' },
           ] },
         ],
-        styles: ['playful', 'hype', 'roast', 'calm', 'custom'],
+        styles: ['playful', 'roast', 'narrator', 'calm', 'custom'],
         // 每个内置风格的完整提示词（旧版 host 场景由 stylePromptsMock = null 模拟）
         stylePrompts: stylePromptsMock,
+        // custom 风格末尾自动附加的公共输出规则（旧版 host 场景由 outputRulesMock = null 模拟）
+        outputRules: outputRulesMock,
         // 全部配置字段的默认值（旧版 host 场景由 defaultsMock = null 模拟）
         defaults: defaultsMock,
         // 记录目录的真实路径：面板「打开记录文件夹」把它交给宿主
@@ -1080,9 +1083,9 @@ assert.notEqual(tailEntry.options.id, settingsEntry.options.id, 'tail and settin
     assert.equal(container.querySelector('#qp-custom-prompt'), null, 'no custom prompt textarea for a built-in style')
     assert.equal(promptBlock.querySelector('.qp-prompt-view').getAttribute('tabindex'), '0', 'the read-only pre is focusable for keyboard scrolling')
     // 只读 pre 是文本容器、无内部文本节点语义：可编程关联的名称挂 aria-label（与可见标签同文本）
-    assert.equal(promptBlock.querySelector('.qp-prompt-view').getAttribute('aria-label'), '俏皮 的提示词', 'the read-only pre carries an accessible name for the style prompt')
+    assert.equal(promptBlock.querySelector('.qp-prompt-view').getAttribute('aria-label'), '俏皮弹幕 的提示词', 'the read-only pre carries an accessible name for the style prompt')
 
-    // 切到 custom：textarea 紧跟风格行，只读块消失且全卡恰好一处
+    // 切到 custom：textarea 紧跟风格行，下方展示自动附加的输出规则只读块
     const selectSetter = Object.getOwnPropertyDescriptor(dom.window.HTMLSelectElement.prototype, 'value').set
     await actFn(async () => {
       selectSetter.call(styleSelect, 'custom')
@@ -1092,7 +1095,10 @@ assert.notEqual(tailEntry.options.id, settingsEntry.options.id, 'tail and settin
     promptBlock = styleRow.nextElementSibling
     assert.ok(promptBlock !== null && promptBlock.querySelector('#qp-custom-prompt') !== null, 'the custom prompt sits directly below the style row')
     assert.equal(container.querySelectorAll('#qp-custom-prompt').length, 1, 'the custom prompt appears exactly once (no longer at the card bottom)')
-    assert.equal(container.querySelector('.qp-prompt-view'), null, 'the read-only view is gone for the custom style')
+    const rulesView = promptBlock.querySelector('.qp-prompt-view')
+    assert.ok(rulesView !== null, 'custom mode renders the appended output rules read-only view')
+    assert.equal(rulesView.textContent, outputRulesMock, 'the read-only view shows the appended output rules')
+    assert.equal(rulesView.getAttribute('aria-label'), '自动附加的输出规则', 'the appended rules view carries its accessible name')
     // 与内置风格同款布局：整块不是 qp-row 左右两栏——标签在上、说明在中、编辑框通栏占满整行
     assert.ok(!promptBlock.classList.contains('qp-row'), 'the custom prompt block is not a two-column qp-row (same layout as the built-in view)')
     const customTextarea = Array.from(promptBlock.children).find((child) => child.tagName === 'TEXTAREA') ?? null
@@ -1101,25 +1107,36 @@ assert.notEqual(tailEntry.options.id, settingsEntry.options.id, 'tail and settin
     const customLabel = promptBlock.querySelector('label[for="qp-custom-prompt"]')
     assert.ok(customLabel !== null && customLabel.textContent.includes('自定义提示词'), 'the label keeps pointing at the textarea via htmlFor')
 
+    // custom 提示词留空点保存：客户端拦截，不发 POST，状态栏给出必填提示
+    const postsBeforeEmpty = postBodies.length
+    const saveBtn = [...container.querySelectorAll('button')].find((b) => b.textContent === '保存')
+    assert.ok(saveBtn !== undefined, 'save button rendered')
+    await actFn(async () => { saveBtn.dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true })) })
+    await settle(1)
+    assert.equal(postBodies.length, postsBeforeEmpty, 'empty customPrompt does not send a save request')
+    assert.ok(container.querySelector('.qp-status')?.textContent.includes('自定义风格的提示词不能为空'), 'empty customPrompt shows required validation note')
+
     // 切回内置风格：只读块回来且文本跟着换，textarea 消失
     await actFn(async () => {
-      selectSetter.call(styleSelect, 'hype')
+      selectSetter.call(styleSelect, 'narrator')
       styleSelect.dispatchEvent(new dom.window.Event('change', { bubbles: true }))
     })
     await settle(1)
     promptBlock = styleRow.nextElementSibling
     assert.ok(promptBlock !== null && promptBlock.querySelector('.qp-prompt-view') !== null, 'the read-only view comes back for a built-in style')
-    assert.equal(promptBlock.querySelector('.qp-prompt-view').textContent, stylePromptsMock.hype, 'the view text follows the switched style')
+    assert.equal(promptBlock.querySelector('.qp-prompt-view').textContent, stylePromptsMock.narrator, 'the view text follows the switched style')
     assert.equal(container.querySelector('#qp-custom-prompt'), null, 'the custom prompt disappears for a built-in style')
   } finally {
     root.unmount()
   }
 }
 
-// ---- 旧版 host：/status 不带 stylePrompts 时不渲染只读块、也不报错 ----
+// ---- 旧版 host：/status 不带 stylePrompts / outputRules 时不渲染只读块、也不报错 ----
 {
-  const saved = stylePromptsMock
+  const savedPrompts = stylePromptsMock
+  const savedRules = outputRulesMock
   stylePromptsMock = null
+  outputRulesMock = null
   try {
     const container = document.createElement('div')
     document.body.appendChild(container)
@@ -1128,9 +1145,19 @@ assert.notEqual(tailEntry.options.id, settingsEntry.options.id, 'tail and settin
     await settle(2)
     assert.ok(container.querySelector('.qp-settings') !== null, 'the settings card still renders without stylePrompts')
     assert.equal(container.querySelector('.qp-prompt-view'), null, 'no read-only prompt view without stylePrompts')
+    const selectSetter = Object.getOwnPropertyDescriptor(dom.window.HTMLSelectElement.prototype, 'value').set
+    const styleSelect = container.querySelector('.qp-select[aria-label="风格"]')
+    await actFn(async () => {
+      selectSetter.call(styleSelect, 'custom')
+      styleSelect.dispatchEvent(new dom.window.Event('change', { bubbles: true }))
+    })
+    await settle(1)
+    assert.ok(container.querySelector('#qp-custom-prompt') !== null, 'custom textarea still renders without outputRules')
+    assert.equal(container.querySelector('.qp-prompt-view'), null, 'no read-only outputRules view without outputRules')
     root.unmount()
   } finally {
-    stylePromptsMock = saved
+    stylePromptsMock = savedPrompts
+    outputRulesMock = savedRules
   }
 }
 
@@ -1217,7 +1244,7 @@ assert.notEqual(tailEntry.options.id, settingsEntry.options.id, 'tail and settin
   const savedDefaults = defaultsMock
   // config 只带非布尔字段：给非默认值，同时确认这些仍被正确回填
   for (const key of Object.keys(statusConfig)) delete statusConfig[key]
-  Object.assign(statusConfig, { style: 'hype', customPrompt: '非默认提示词', timeoutSeconds: 300, maxChars: 100, temperature: 1.5, historyPerSession: 16 })
+  Object.assign(statusConfig, { style: 'narrator', customPrompt: '非默认提示词', timeoutSeconds: 300, maxChars: 100, temperature: 1.5, historyPerSession: 16 })
   // defaults 同样缺全部布尔字段
   defaultsMock = { style: 'roast', customPrompt: '', timeoutSeconds: 240, maxChars: 48, temperature: 0.5, historyPerSession: 8, provider: 'auto', model: 'auto', reasoningEffort: 'auto' }
   postBodies.length = 0
@@ -1228,7 +1255,7 @@ assert.notEqual(tailEntry.options.id, settingsEntry.options.id, 'tail and settin
     await actFn(async () => { root.render(React.createElement(settingsEntry.component, {})) })
     await settle(2)
     // 非布尔字段仍按 config 回填（顺手锁住回填路径没有被布尔兜底改动波及）
-    assert.equal(container.querySelector('.qp-select[aria-label="风格"]').value, 'hype', 'config non-boolean fields still fill the draft (style)')
+    assert.equal(container.querySelector('.qp-select[aria-label="风格"]').value, 'narrator', 'config non-boolean fields still fill the draft (style)')
     assert.equal(container.querySelector('input[type="number"][aria-label="生成超时（秒）"]').value, '300', 'config non-boolean fields still fill the draft (timeout)')
     // 「失败时用兜底句」在高级选项里：先展开再断言
     await actFn(async () => { container.querySelector('.qp-adv-head').dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true })) })

@@ -331,11 +331,11 @@ export function renderMaterial(material, options = {}) {
     const body = first === null
       ? '（本轮无思考过程）'
       : (first === last ? stepLabel(first.step, first.text) : `${stepLabel(first.step, first.text)}\n${stepLabel(last.step, last.text)}`)
-    lines.push(`【本轮助手思考过程（模型内心的犹豫、绕路与自我纠正；自评时可以引用）】\n${body}`)
+    lines.push(`【本轮助手思考过程（模型内心的犹豫、绕路与自我纠正；可作为素材引用）】\n${body}`)
   }
   if (typeof options.appendix === 'string' && options.appendix !== '') {
     lines.push(options.appendix)
   }
-  lines.push('请依据以上素材，按系统指令输出一句话。')
+  lines.push('请依据以上素材，按系统指令输出最终文本。')
   return lines.join('\n\n')
 }

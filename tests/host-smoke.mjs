@@ -16,7 +16,7 @@ import { tmpdir } from 'node:os'
 import { join, dirname } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { apply, pluginRecordOf, isCurrentQuipRecord, textOfRecord, PURGED_RECORD_TYPE, candidateSessionModules, probeHostSessionUrl, Config } from '../src/index.js'
-import { SKIP_SENTINEL, STYLE_IDS, buildSystemPrompt } from '../src/styles.js'
+import { NEUTRAL_FALLBACKS, SKIP_SENTINEL, STYLE_IDS, buildOutputRules, buildSystemPrompt, fallbackPoolOf } from '../src/styles.js'
 
 // ---- 临时目录：假 dsh-session 包 + 生成记录目录 ----
 const root = mkdtempSync(join(tmpdir(), 'dsh-quip-test-'))
@@ -518,7 +518,7 @@ emit({ type: 'turn/end', time: Date.now(), data: { turn: 1, reason: { kind: 'com
 await wait(120)
 
 assert.equal(generatedCalls.length, 1, 'exactly one llm call')
-assert.ok(generatedCalls[0].system.includes('俏皮'), 'system prompt uses playful style')
+assert.ok(generatedCalls[0].system.includes('内心弹幕'), 'system prompt uses playful style')
 assert.ok(generatedCalls[0].messages[0].content[0].text.includes('帮我修一下登录页'), 'material carries user text')
 // 思考过程进素材：模型内心的犹豫与绕路是自评最贴切的依据
 assert.ok(generatedCalls[0].messages[0].content[0].text.includes('也可能是容器高度'), 'material carries reasoning')
@@ -532,7 +532,7 @@ assert.equal(generatedCalls[0].purpose, 'dsh-quip/generate')
 assert.equal(generatedCalls[0].maxTokens, undefined, 'no hard maxTokens on the request')
 assert.equal('maxTokens' in generatedCalls[0], false, 'maxTokens is not even present on the request')
 assert.ok(generatedCalls[0].system.includes('不超过 40 个字'), 'system prompt carries the hard char limit from maxChars')
-assert.ok(generatedCalls[0].system.includes('思考过程、解释、前后缀一律不要写进正文'), 'system prompt keeps reasoning out of the answer')
+assert.ok(generatedCalls[0].system.includes('只输出最终展示文本本身，不写思考过程'), 'system prompt keeps reasoning out of the answer')
 assert.equal(generatedCalls[0].reasoningEffort, undefined, 'no effort without an exact model')
 
 // 会话日志写入：解析到的写入器来自假包（host-resolve 候选）
@@ -643,7 +643,7 @@ assert.deepEqual(fakeSession.calls[0].data.usage, { inputTokens: 321, outputToke
   const t1 = await fullTraceOf(1)
   assert.ok(t1, 'full trace of turn 1 retrievable via session + ts')
   assert.ok(t1.material.includes('帮我修一下登录页'), 'full trace carries the material')
-  assert.ok(t1.systemPrompt.includes('俏皮'), 'full trace carries the system prompt')
+  assert.ok(t1.systemPrompt.includes('内心弹幕'), 'full trace carries the system prompt')
   {
     const miss = makeRes()
     await routes.get('/api/quip/v1/generations').handler({ url: '/api/quip/v1/generations?session=session-test-1&ts=1' }, miss)
@@ -754,6 +754,7 @@ const schemaDefaults = {
   assert.ok(body.stylePrompts !== null && typeof body.stylePrompts === 'object', 'status carries stylePrompts')
   assert.deepEqual(Object.keys(body.stylePrompts).sort(), [...STYLE_IDS].sort(), 'stylePrompts covers exactly the built-in styles')
   assert.equal('custom' in body.stylePrompts, false, 'stylePrompts excludes custom: its prompt is the user-edited config itself')
+  assert.equal(body.outputRules, buildOutputRules({ maxChars: body.config.maxChars }), 'status carries outputRules rendered at the current maxChars')
   // 口径要对「误带用户提示词」敏感：内置风格的提示词必须以空 customPrompt 组装，
   // 即便配置里的 customPrompt 是非空的用户文案也不得混进去
   config.customPrompt = '用户自定义提示词XYZ'
@@ -768,13 +769,14 @@ const schemaDefaults = {
   } finally {
     config.customPrompt = ''
   }
-  // 字数上限改配置后再次请求，提示词跟着变（现算不缓存，配置是 volatile 的）
+  // 字数上限改配置后再次请求，提示词与 outputRules 跟着变（现算不缓存，配置是 volatile 的）
   config.maxChars = 72
   {
     const res72 = makeRes()
     await routes.get('/api/quip/v1/status').handler({}, res72)
     const body72 = JSON.parse(res72.body)
     assert.equal(body72.stylePrompts.playful, buildSystemPrompt('playful', '', { maxChars: 72 }), 'stylePrompts recompute against the new maxChars on the next request')
+    assert.equal(body72.outputRules, buildOutputRules({ maxChars: 72 }), 'outputRules recomputes against the new maxChars on the next request')
     // defaults 与当前配置无关：config.maxChars 已改成 72，defaults 仍是 schema 的 64
     assert.deepEqual(body72.defaults, schemaDefaults, 'defaults stay at the schema defaults while the config changes')
   }
@@ -789,6 +791,18 @@ const schemaDefaults = {
   }
   delete config.timeoutSeconds
   config.maxChars = 40
+
+  // POST /config 校验：style 为 custom 时 customPrompt 不能为空或纯空白
+  const editsBeforeCustom = configEdits.length
+  const rEmpty = await postConfig({ style: 'custom', customPrompt: '' })
+  assert.equal(rEmpty.status, 400, 'POST /config rejects custom style with empty customPrompt')
+  assert.ok(JSON.parse(rEmpty.body).error.includes('customPrompt'), '400 error mentions customPrompt')
+  const rBlank = await postConfig({ style: 'custom', customPrompt: '   \n\t ' })
+  assert.equal(rBlank.status, 400, 'POST /config rejects custom style with whitespace-only customPrompt')
+  assert.equal(configEdits.length, editsBeforeCustom, 'rejected custom config does not call configEditor')
+  const rValidCustom = await postConfig({ style: 'custom', customPrompt: '用第三人称旁白播报' })
+  assert.equal(rValidCustom.status, 200, 'POST /config accepts custom style with non-empty customPrompt')
+  assert.equal(configEdits.length, editsBeforeCustom + 1, 'valid custom config commits via configEditor')
 }
 
 // ---- 流程 2：品牌检查失败必须可见 ----
@@ -1176,7 +1190,7 @@ await wait(500) // > QUIP_TIMEOUT_MS(150) + 余量
   const R2 = '第二步的思考：也可能是容器高度。'
   const R3 = '第三步的思考：回归应该没问题。'
   const R4 = '第四步的思考：这里写一段超过八百字的思考，' + '继续想。'.repeat(210) + '第四步思考结尾标记'
-  const REASONING_SECTION = '【本轮助手思考过程（模型内心的犹豫、绕路与自我纠正；自评时可以引用）】'
+  const REASONING_SECTION = '【本轮助手思考过程（模型内心的犹豫、绕路与自我纠正；可作为素材引用）】'
   const TOOLS_LINE = '【本轮工具使用】共 5 次：read×2、edit×1、bash×2'
   const REPLY_4STEPS = '【本轮助手回复】\n第 1 步：' + S1 + '\n第 2 步：' + S2 + '\n第 3 步：' + S3 + '\n第 4 步：' + S4
   let seq = 200
@@ -1947,10 +1961,10 @@ const runTurnOn = async (sess, turn, userText) => {
   await watchOf(sessX.id) // 预热缓存（miss 一次）
   await runTurnOn(sessX, 220, '去重轮')
   const matX = generatedCalls.at(-1).messages[0].content[0].text
-  assert.ok(matX.includes('已经用过的俏皮话'), 'dedupe: the history preamble is appended to the material')
+  assert.ok(matX.includes('已经用过的尾注'), 'dedupe: the history preamble is appended to the material')
   const dedupeAnchor = '不要与它们相似：'
   // 历史段排在固定指令行之前（素材保持「内容 → 指令」的收尾结构）：只数这两个锚点之间的行
-  const dedupeInstruction = '请依据以上素材，按系统指令输出一句话。'
+  const dedupeInstruction = '请依据以上素材，按系统指令输出最终文本。'
   const historyBlock = matX.slice(matX.indexOf(dedupeAnchor) + dedupeAnchor.length, matX.lastIndexOf(dedupeInstruction))
   const historyLines = historyBlock.split('\n').filter((line) => line.trim() !== '')
   assert.equal(historyLines.length, 5, 'dedupe: exactly five history entries')
@@ -1962,14 +1976,28 @@ const runTurnOn = async (sess, turn, userText) => {
   // 首轮（无历史、无日志）：不追加这一段
   const sessFresh = { id: 'session-fresh', header: { origin: null, delegationDepth: 0 } }
   await runTurnOn(sessFresh, 221, '首轮无历史')
-  assert.ok(!generatedCalls.at(-1).messages[0].content[0].text.includes('已经用过的俏皮话'), 'a first turn without history has no dedupe section')
+  assert.ok(!generatedCalls.at(-1).messages[0].content[0].text.includes('已经用过的尾注'), 'a first turn without history has no dedupe section')
 
   // 只用本会话的历史：下一条会话（自己的日志为空、内存只有自己的句子）不带别人的
   await runTurnOn(sessFresh, 222, '不跨会话轮')
   const matOther = generatedCalls.at(-1).messages[0].content[0].text
-  assert.ok(matOther.includes('已经用过的俏皮话'), 'the fresh session now carries its own one-line history')
+  assert.ok(matOther.includes('已经用过的尾注'), 'the fresh session now carries its own one-line history')
   assert.ok(matOther.includes('（叉腰）这波我自己都觉得很可以'), 'the history is this session\'s own quip')
   assert.ok(!matOther.includes('去重模型句'), 'history never crosses sessions')
+
+  // 切换风格后不串味：同一会话里 playful 的历史不进 roast 的素材
+  const savedStyle = config.style
+  try {
+    config.style = 'roast'
+    await runTurnOn(sessFresh, 223, '切换到 roast 第一轮')
+    const matSwitch = generatedCalls.at(-1).messages[0].content[0].text
+    assert.ok(!matSwitch.includes('已经用过的尾注'), 'switching to roast skips previous playful quips in history')
+    await runTurnOn(sessFresh, 224, '切换到 roast 第二轮')
+    const matSameStyle = generatedCalls.at(-1).messages[0].content[0].text
+    assert.ok(matSameStyle.includes('已经用过的尾注') && matSameStyle.includes('（叉腰）这波我自己都觉得很可以'), 'second turn in roast carries its own roast history')
+  } finally {
+    config.style = savedStyle
+  }
 
   // 内存清空（模拟重载）后的第一轮：仍能从会话日志带上历史
   const sessR = { id: 'session-reload', header: { origin: null, delegationDepth: 0 } }
@@ -1980,15 +2008,25 @@ const runTurnOn = async (sess, turn, userText) => {
   disposeSession(sessR) // 清 quips / sessionModels / watchers —— 模拟重载后的空内存
   await runTurnOn(sessR, 231, '重载后轮')
   const matR = generatedCalls.at(-1).messages[0].content[0].text
-  assert.ok(matR.includes('已经用过的俏皮话') && matR.includes('重载历史模型句乙'), 'the first turn after a memory wipe still carries history from the log')
+  assert.ok(matR.includes('已经用过的尾注') && matR.includes('重载历史模型句乙'), 'the first turn after a memory wipe still carries history from the log')
   assert.ok(!matR.includes('重载兜底句'), 'the post-wipe history still excludes fallback lines')
 }
 
-// ---- 批次 D：系统提示词的新公共规则 ----
+// ---- 批次 D：系统提示词的新公共规则、风格枚举与中性兜底池 ----
 {
+  assert.deepEqual(STYLE_IDS, ['playful', 'roast', 'narrator', 'calm'], 'STYLE_IDS exposes the four orthogonal built-in styles')
   for (const styleId of STYLE_IDS) {
-    assert.ok(buildSystemPrompt(styleId, '', { maxChars: 40 }).includes('不必逐字点算字数'), `style ${styleId}: the system prompt says not to count characters`)
+    const prompt = buildSystemPrompt(styleId, '', { maxChars: 40 })
+    assert.ok(prompt.includes('不必逐字计数'), `style ${styleId}: the system prompt says not to count characters`)
+    assert.ok(prompt.includes('不要加 emoji'), `style ${styleId}: built-in styles forbid emoji`)
   }
+  const rules = buildOutputRules({ maxChars: 40 })
+  assert.ok(!rules.includes('主角 AI'), 'shared output rules do not lock custom prompts to first-person AI')
+  assert.ok(!rules.includes('emoji'), 'shared output rules do not inject emoji instructions')
+  const customBuilt = buildSystemPrompt('custom', '第三人称解说员', { maxChars: 40 })
+  assert.ok(customBuilt.startsWith('第三人称解说员') && customBuilt.includes(rules), 'custom prompt is paired directly with shared output rules')
+  assert.deepEqual(fallbackPoolOf('custom'), NEUTRAL_FALLBACKS, 'custom style falls back to neutral fallbacks instead of playful')
+  assert.deepEqual(fallbackPoolOf('unknown-style'), NEUTRAL_FALLBACKS, 'unknown style falls back to neutral fallbacks')
 }
 
 // ---- 批次 E：会话关闭中止在途生成 ----

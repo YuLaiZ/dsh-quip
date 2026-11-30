@@ -38,6 +38,7 @@ import {
   CUSTOM_STYLE_ID,
   SKIP_SENTINEL,
   STYLE_IDS,
+  buildOutputRules,
   buildSystemPrompt,
   fallbackPoolOf,
 } from './styles.js'
@@ -454,9 +455,9 @@ try {
 export const Config = Schema === null ? undefined : Schema.object({
   enabled: Schema.boolean().default(true).volatile().description('总开关：关闭后不再生成新的俏皮话'),
   style: Schema.union(STYLE_IDS.concat([CUSTOM_STYLE_ID])).default('playful').volatile()
-    .description('风格：playful 俏皮 / hype 夸夸 / roast 毒舌自嘲 / calm 冷静自评 / custom 自定义'),
+    .description('风格：playful 俏皮弹幕 / roast 毒舌自嘲 / narrator 旁白解说 / calm 冷静复盘 / custom 自定义'),
   customPrompt: Schema.string().default('').volatile().role('textarea')
-    .description('custom 风格的自定义提示词（描述这句话该用什么人设与语气）'),
+    .description('custom 风格的自定义提示词（描述人设、视角与语气；输出规则会自动附加在末尾）'),
   followSessionModel: Schema.boolean().default(true).volatile()
     .description('跟随会话：用本会话当前选中的模型生成（含思考等级）；关闭后改用下面的 provider/model'),
   provider: Schema.string().default('auto').volatile()
@@ -1149,31 +1150,38 @@ export function apply(ctx, config) {
   /**
    * 历史去重段落的引导语（发给生成模型看）：连续几轮一个腔调很乏味，先把用过的摆出来。
    */
-  const RECENT_QUIPS_PREAMBLE = '下面是本会话最近几轮已经用过的俏皮话，换一换句式、切入点和表情，不要与它们相似：'
+  const RECENT_QUIPS_PREAMBLE = '下面是本会话最近几轮已经用过的尾注，请换个切入点、句式和用词，不要与它们相似：'
   /**
    * 历史去重的条数：再多素材明显变长、模型容易分心，再少防不住近几轮的重复。
    */
   const RECENT_QUIPS_LIMIT = 5
 
   /**
-   * 本会话最近由模型生成的俏皮话（时间倒序，最多 {@link RECENT_QUIPS_LIMIT} 条，每条压成一行）。
+   * 本会话最近由模型生成的尾注（时间倒序，最多 {@link RECENT_QUIPS_LIMIT} 条，每条压成一行）。
    * 只认 `source === 'model'`：兜底句来自固定的内置池，进了历史等于把池子里大半句子
-   * 「禁」掉；跳过与空文本用户没看到过，不算「用过」。只在会话内取，不跨会话。
+   * 「禁」掉；跳过与空文本用户没看到过，不算「用过」。按当前风格过滤，避免切换风格后
+   * 旧风格的句子污染新风格的语感；只在会话内取，不跨会话。
    * 内存里没有该会话（插件重载 / 重启后的第一轮）时从会话日志冷读补，保证重载后的
    * 第一轮也能带上历史；恢复失败或没有日志就当没有历史（首轮自然没有这一段）。
    * 这里只读不写回缓存：缓存条目的恢复与淘汰仍归 `/quips` 端点管。
    * @param {string} sessionId - 会话 id。
+   * @param {string} [styleId] - 当前生效的风格 id；传入时跳过明确属于其他风格的条目。
    * @returns {Promise<string[]>} 倒序的历史文本列表（可能为空）。
    */
-  async function recentSessionQuips(sessionId) {
+  async function recentSessionQuips(sessionId, styleId) {
     let list = quips.get(sessionId)
     if (list === undefined) {
       list = (await restoreFromLog(sessionId)).quips
     }
+    const filterByStyle = typeof styleId === 'string' && styleId !== ''
     const texts = []
     for (let i = list.length - 1; i >= 0 && texts.length < RECENT_QUIPS_LIMIT; i--) {
       const entry = list[i]
       if (entry?.source !== 'model' || typeof entry.text !== 'string' || entry.text === '') continue
+      if (filterByStyle) {
+        const entryStyle = entry.plugin?.style ?? entry.style
+        if (typeof entryStyle === 'string' && entryStyle !== '' && entryStyle !== styleId) continue
+      }
       // 哨兵句不是真正展示过的俏皮话，防御性排除
       if (entry.text.includes(SKIP_SENTINEL)) continue
       texts.push(entry.text.replace(/\s+/g, ' ').trim())
@@ -1350,11 +1358,19 @@ export function apply(ctx, config) {
       : null
     /** 路由与思考等级解析完成的时刻（相对发起时刻）：之后的耗时都算模型的。 */
     const routeMs = Date.now() - startedAt
-    // 历史去重：本会话最近用过的俏皮话作为素材的附加段，排在固定指令行之前（素材保持
+    // custom 风格若未填写有效提示词（例如直接改配置文件留空），显式回退到 playful 并如实记录风格，
+    // 避免提示词走了 playful 而日志/去重仍写着 custom。
+    const emptyCustomPrompt = conf.style === CUSTOM_STYLE_ID
+      && (typeof conf.customPrompt !== 'string' || conf.customPrompt.trim() === '')
+    if (emptyCustomPrompt) {
+      ctx.logger.warn(`${PLUGIN_TAG}: style is "custom" but customPrompt is empty; falling back to "playful"`)
+    }
+    const effectiveStyle = emptyCustomPrompt ? 'playful' : conf.style
+    // 历史去重：本会话最近用过的尾注作为素材的附加段，排在固定指令行之前（素材保持
     // 「内容 → 指令」的结构）。冷读（内存 miss）发生在路由耗时记完之后，routeMs 口径不变；
     // 没有历史（首轮 / 无日志）就不追加这一段。
-    const recentQuips = await recentSessionQuips(sessionId)
-    const systemPrompt = buildSystemPrompt(conf.style, conf.customPrompt, { maxChars: conf.maxChars })
+    const recentQuips = await recentSessionQuips(sessionId, effectiveStyle)
+    const systemPrompt = buildSystemPrompt(effectiveStyle, conf.customPrompt, { maxChars: conf.maxChars })
     const materialText = renderMaterial(material, {
       includeReasoning: conf.includeReasoning,
       appendix: recentQuips.length > 0 ? `${RECENT_QUIPS_PREAMBLE}\n${recentQuips.join('\n')}` : '',
@@ -1374,7 +1390,7 @@ export function apply(ctx, config) {
       recordSeq: null,
       afterSeq: material.lastAssistantSeq,
       turnEndSeq: material.turnEndSeq,
-      style: conf.style,
+      style: effectiveStyle,
       // 对齐 DSH request/header.header.config（LlmCallConfig）
       provider: route?.provider ?? null,
       model: route?.model ?? null,
@@ -1556,7 +1572,7 @@ export function apply(ctx, config) {
       // 会话已关闭时不再兜底：用户已经看不到这个会话，写一条兜底 record 进已关闭的
       // 会话日志没有意义。其余失败路径照旧兜底，不丢轮。
       if (text === '' && conf.fallback && !disposedAbort) {
-        text = fallbackQuip(conf.style)
+        text = fallbackQuip(effectiveStyle)
         source = route === null ? 'no-provider' : 'fallback'
       }
       if (text !== '') {
@@ -1619,7 +1635,7 @@ export function apply(ctx, config) {
           plugin: {
             name: PLUGIN_TAG,
             purpose: CALL_PURPOSE,
-            style: conf.style,
+            style: effectiveStyle,
             source,
             outcome: trace.outcome,
             routeSource: trace.routeSource,
@@ -2120,11 +2136,13 @@ export function apply(ctx, config) {
         for (const id of STYLE_IDS) {
           stylePrompts[id] = buildSystemPrompt(id, '', { maxChars: conf.maxChars })
         }
+        const outputRules = buildOutputRules({ maxChars: conf.maxChars })
         sendJson(res, 200, {
           config: conf,
           providers,
           styles: STYLE_IDS.concat([CUSTOM_STYLE_ID]),
           stylePrompts,
+          outputRules,
           // 全部配置字段的默认值（CONFIG_DEFAULTS，见其注释）：设置卡「恢复默认」
           // 一键把草稿重置成这份数据，只改草稿不写回
           defaults: CONFIG_DEFAULTS,
@@ -2162,6 +2180,15 @@ export function apply(ctx, config) {
           }
           if (Object.keys(next).length === 0) {
             sendJson(res, 400, { error: 'no recognized fields' })
+            return
+          }
+          // custom 风格不允许保存空提示词：否则运行时只能静默回退成其他风格，导致配置与行为不一致
+          const cur = currentConfig(config)
+          const effectiveStyle = 'style' in next ? next.style : cur.style
+          const effectiveCustomPrompt = 'customPrompt' in next ? next.customPrompt : cur.customPrompt
+          if (effectiveStyle === CUSTOM_STYLE_ID
+            && (typeof effectiveCustomPrompt !== 'string' || effectiveCustomPrompt.trim() === '')) {
+            sendJson(res, 400, { error: 'customPrompt must not be empty when style is custom' })
             return
           }
           // 超时秒数必须是数字并落在合法范围内（设置卡已夹过，这里是接口自己的兜底）

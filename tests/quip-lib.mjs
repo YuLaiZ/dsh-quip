@@ -141,7 +141,7 @@ assert.equal(redactSecrets(123), '', '非字符串入参返回空串')
   // 附加段（本会话最近用过的俏皮话）排在固定指令行之前：素材保持「内容 → 指令」的收尾结构
   const material = freshTurnMaterial()
   foldEvent(material, { type: 'turn/start', seq: 1, time: 1_700_000_000_000, data: { turn: 1 } })
-  const instruction = '请依据以上素材，按系统指令输出一句话。'
+  const instruction = '请依据以上素材，按系统指令输出最终文本。'
   const withAppendix = renderMaterial(material, { appendix: '【最近用过的俏皮话】\n上一句' })
   const appendixAt = withAppendix.indexOf('【最近用过的俏皮话】\n上一句')
   // 先单独断言附加段存在：indexOf 找不到时返回 -1，直接比较位置会恒真
