@@ -81,6 +81,14 @@ let staleDetailPromise = null
 let staleDetailServed = false
 // /status 的 config：各测试块可临时加字段（用完恢复），影响 draft 初值与保存 payload
 const statusConfig = { enabled: true, style: 'playful', customPrompt: '', provider: 'auto', model: 'auto', timeoutSeconds: 120, redact: true }
+// 内置风格的完整提示词 mock（host /status 新增的 stylePrompts 字段，按已保存的字数上限渲染）；
+// 整体置 null 可模拟旧版 host（响应不带该字段），用完恢复
+let stylePromptsMock = {
+  playful: 'playful 风格的完整提示词（mock）',
+  hype: 'hype 风格的完整提示词（mock）',
+  roast: 'roast 风格的完整提示词（mock）',
+  calm: 'calm 风格的完整提示词（mock）',
+}
 // 状态驱动等待态的 watch 夹具：按 session 前缀 s-(gen|sub|…) 的 /quips 响应返回它
 let watchFixture = { enabled: true, subagent: false, includeInterrupted: true, generating: [] }
 
@@ -102,6 +110,8 @@ globalThis.fetch = dom.window.fetch = async (url, init) => {
           ] },
         ],
         styles: ['playful', 'hype', 'roast', 'calm', 'custom'],
+        // 每个内置风格的完整提示词（旧版 host 场景由 stylePromptsMock = null 模拟）
+        stylePrompts: stylePromptsMock,
         // 记录目录的真实路径：面板「打开记录文件夹」把它交给宿主
         dataDir: '/tmp/dsh-quip-test/generations',
       }),
@@ -1037,6 +1047,95 @@ assert.notEqual(tailEntry.options.id, settingsEntry.options.id, 'tail and settin
     root.unmount()
   } finally {
     for (const key of ['maxChars', 'temperature', 'fallback', 'includeInterrupted', 'historyPerSession']) delete statusConfig[key]
+  }
+}
+
+// ---- 提示词区固定在「风格」行正下方：custom 可编辑 / 内置只读展示，随风格切换 ----
+{
+  const container = document.createElement('div')
+  document.body.appendChild(container)
+  const root = createRoot(container)
+  try {
+    await actFn(async () => { root.render(React.createElement(settingsEntry.component, {})) })
+    await settle(2)
+    const styleSelect = container.querySelector('.qp-select[aria-label="风格"]')
+    assert.ok(styleSelect !== null, 'style select rendered for the prompt section check')
+    const styleRow = styleSelect.closest('.qp-row')
+    assert.ok(styleRow !== null, 'the style row is located')
+    // 默认 playful（内置）：只读块紧跟风格行，文本取 mock 的该风格提示词；textarea 不出现
+    let promptBlock = styleRow.nextElementSibling
+    assert.ok(promptBlock !== null && promptBlock.querySelector('.qp-prompt-view') !== null, 'the read-only prompt view sits directly below the style row')
+    assert.equal(promptBlock.querySelector('.qp-prompt-view').textContent, stylePromptsMock.playful, 'the read-only view shows the current style prompt')
+    assert.equal(container.querySelector('#qp-custom-prompt'), null, 'no custom prompt textarea for a built-in style')
+    assert.equal(promptBlock.querySelector('.qp-prompt-view').getAttribute('tabindex'), '0', 'the read-only pre is focusable for keyboard scrolling')
+    // 只读 pre 是文本容器、无内部文本节点语义：可编程关联的名称挂 aria-label（与可见标签同文本）
+    assert.equal(promptBlock.querySelector('.qp-prompt-view').getAttribute('aria-label'), '俏皮 的提示词', 'the read-only pre carries an accessible name for the style prompt')
+
+    // 切到 custom：textarea 紧跟风格行（原卡片底部的行整体上移），只读块消失且全卡恰好一处
+    const selectSetter = Object.getOwnPropertyDescriptor(dom.window.HTMLSelectElement.prototype, 'value').set
+    await actFn(async () => {
+      selectSetter.call(styleSelect, 'custom')
+      styleSelect.dispatchEvent(new dom.window.Event('change', { bubbles: true }))
+    })
+    await settle(1)
+    promptBlock = styleRow.nextElementSibling
+    assert.ok(promptBlock !== null && promptBlock.querySelector('#qp-custom-prompt') !== null, 'the custom prompt sits directly below the style row')
+    assert.equal(container.querySelectorAll('#qp-custom-prompt').length, 1, 'the custom prompt appears exactly once (no longer at the card bottom)')
+    assert.equal(container.querySelector('.qp-prompt-view'), null, 'the read-only view is gone for the custom style')
+
+    // 切回内置风格：只读块回来且文本跟着换，textarea 消失
+    await actFn(async () => {
+      selectSetter.call(styleSelect, 'hype')
+      styleSelect.dispatchEvent(new dom.window.Event('change', { bubbles: true }))
+    })
+    await settle(1)
+    promptBlock = styleRow.nextElementSibling
+    assert.ok(promptBlock !== null && promptBlock.querySelector('.qp-prompt-view') !== null, 'the read-only view comes back for a built-in style')
+    assert.equal(promptBlock.querySelector('.qp-prompt-view').textContent, stylePromptsMock.hype, 'the view text follows the switched style')
+    assert.equal(container.querySelector('#qp-custom-prompt'), null, 'the custom prompt disappears for a built-in style')
+  } finally {
+    root.unmount()
+  }
+}
+
+// ---- 旧版 host：/status 不带 stylePrompts 时不渲染只读块、也不报错 ----
+{
+  const saved = stylePromptsMock
+  stylePromptsMock = null
+  try {
+    const container = document.createElement('div')
+    document.body.appendChild(container)
+    const root = createRoot(container)
+    await actFn(async () => { root.render(React.createElement(settingsEntry.component, {})) })
+    await settle(2)
+    assert.ok(container.querySelector('.qp-settings') !== null, 'the settings card still renders without stylePrompts')
+    assert.equal(container.querySelector('.qp-prompt-view'), null, 'no read-only prompt view without stylePrompts')
+    root.unmount()
+  } finally {
+    stylePromptsMock = saved
+  }
+}
+
+// ---- 「每会话保留条数」提示改直白：说明停止显示与恢复行为 ----
+{
+  const container = document.createElement('div')
+  document.body.appendChild(container)
+  const root = createRoot(container)
+  try {
+    await actFn(async () => { root.render(React.createElement(settingsEntry.component, {})) })
+    await settle(2)
+    // 提示文案在默认折叠的高级选项里：先展开再断言
+    await actFn(async () => { container.querySelector('.qp-adv-head').dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true })) })
+    await settle(1)
+    const historyHint = container.querySelector('input[type="number"][aria-label="每会话保留条数"]')
+      ?.closest('.qp-row')?.querySelector('.qp-hint')?.textContent ?? ''
+    assert.ok(historyHint.includes('只保留最近'), 'the kept-per-session hint states the count-based retention: ' + historyHint)
+    assert.ok(historyHint.includes('不影响会话日志与生成记录') || historyHint.includes('会话日志与生成记录不受影响'), 'the hint states logs are unaffected')
+    assert.ok(historyHint.includes('重新打开会话才会读回更多'), 'the hint states raising the limit needs a session reopen to read more back')
+    assert.ok(historyHint.includes('范围 4–512'), 'the hint keeps the range')
+    root.unmount()
+  } finally {
+    /* 无全局状态需恢复 */
   }
 }
 

@@ -325,6 +325,14 @@ const reloadEvents = [
   { type: 'plugin:dsh-quip/quip', seq: 703, time: 300, ignorable: true, data: currentRecord(62, 1, 'dsh-quip', '重载兜底句不进历史', { outcome: 'empty' }) },
 ]
 
+// 冷读截断夹具：6 条完整 record，轮次与时间都递增（日志顺序旧 → 新）。
+// historyPerSession 设为 4 时冷读应只保留最新的 4 条（turn 303–306）；
+// 两个会话 id 指向同一份日志，各自冷读一次（读过的会话进缓存，上限不会再生效）。
+const capEvents = Array.from({ length: 6 }, (_, i) => ({
+  type: 'plugin:dsh-quip/quip', seq: 801 + i, time: 100 + i, ignorable: true,
+  data: currentRecord(301 + i, 1, 'model', `冷读截断句${i + 1}`),
+}))
+
 // 恢复会话模型夹具：turn 250 的完整一轮 + 两个模型选择事件——request/header 在前、
 // model/selection 在后，取日志里最后一个能解析出的（即 model/selection 这条）。
 const modelRestoreEvents = [
@@ -351,6 +359,35 @@ function logFixtureOf(id) {
   if (id === 'session-fresh') return { events: [] }
   if (id === 'session-dedupe') return { events: dedupeEvents }
   if (id === 'session-reload') return { events: reloadEvents }
+  // 主流程会话：日志 = 冷读夹具 + 本会话实时写进假写入器的 record。真实宿主里实时
+  // 俏皮话同样落进会话日志——/quips 的补读按这份快照替换缓存时不会丢实时条目
+  if (id === 'session-test-1') {
+    return {
+      events: [
+        ...coldLogEvents,
+        ...fakeSession.calls
+          .filter((call) => call.session?.id === id)
+          .map((call, index) => ({ type: 'plugin:dsh-quip/quip', seq: 900 + index, time: 9000 + index, ignorable: true, data: call.data })),
+      ],
+    }
+  }
+  // 冷读截断的两个会话共用同一份 6 条日志：一个在上限 4 下读、一个在上限 6 下读
+  if (id === 'session-cold-cap4' || id === 'session-cold-cap6') return { events: capEvents }
+  // 补读夹具：日志 = 静态 6 条 + 本会话实时追加写进假写入器的 record——贴近真实宿主
+  // （实时俏皮话同样落进会话日志），补读能把它们一起读回。
+  // session-keep-restart 专门模拟「重启后老会话没打开过就生成」：缓存由 pushQuip 新建
+  if (id === 'session-keep-live' || id === 'session-keep-restart') {
+    return {
+      events: [
+        ...capEvents,
+        ...fakeSession.calls
+          .filter((call) => call.session?.id === id)
+          .map((call, index) => ({ type: 'plugin:dsh-quip/quip', seq: 950 + index, time: 500 + index, ignorable: true, data: call.data })),
+      ],
+    }
+  }
+  // 补读顺序断言与 dispose 清标记各用一份同样的 6 条日志
+  if (id === 'session-keep-readback' || id === 'session-keep-dispose') return { events: capEvents }
   // 快照带子代理 header、但没有活会话：watch.subagent 走快照 header 也该为 true
   if (id === 'session-cold-header') return { events: coldLogEvents, session: { origin: 'subagent', delegationDepth: 1 } }
   if (id === 'session-sub-volatile') {
@@ -549,18 +586,23 @@ assert.deepEqual(fakeSession.calls[0].data.usage, { inputTokens: 321, outputToke
   assert.equal('ts' in data, false, 'no redundant ts field')
 }
 
-// quips 端点
+// quips 端点。session-test-1 的缓存是 pushQuip 在缓存 miss 时新建的（实时追加路径、
+// 没经过冷读），被标记为「可能不完整」：首次 /quips 命中后条数不足会先补读日志再返回
+// 全量——这正是「内存中不够也要从文件中读取」的行为，端点返回的是补齐后的列表
 {
   const res = makeRes()
   await routes.get('/api/quip/v1/quips').handler({ url: '/api/quip/v1/quips?session=session-test-1' }, res)
   const body = JSON.parse(res.body)
   assert.equal(res.statusCode, 200)
-  assert.equal(body.quips.length, 1)
-  assert.equal(body.quips[0].text, '（叉腰）这波我自己都觉得很可以')
-  assert.equal(body.quips[0].source, 'model')
+  // 补读把冷读夹具里的 2 条历史读回，与实时生成的 turn 1 一起返回（日志条目在前）
+  assert.equal(body.quips.length, 3, 'the refill merges log history with the live quip')
+  const live = body.quips.find((entry) => entry.turn === 1)
+  assert.ok(live, 'the live quip survives the refill')
+  assert.equal(live.text, '（叉腰）这波我自己都觉得很可以')
+  assert.equal(live.source, 'model')
   // 运行时 entry 在 record 上补 time（刚生成时由插件填），供 client 悬停显示
-  assert.ok(Number.isFinite(body.quips[0].time), 'runtime entry carries time')
-  assert.equal('ts' in body.quips[0], false, 'runtime entry does not carry legacy ts')
+  assert.ok(Number.isFinite(live.time), 'runtime entry carries time')
+  assert.equal('ts' in live, false, 'runtime entry does not carry legacy ts')
 }
 
 // health：写入器已解析、实例比对（探测不到宿主 URL 时为 unverified）、appended 计数
@@ -650,6 +692,26 @@ assert.deepEqual(fakeSession.calls[0].data.usage, { inputTokens: 321, outputToke
   assert.equal(body.quips[1].time, 8000, 'time comes from the outer event envelope')
 }
 
+// 冷读截断：/quips 缓存 miss 恢复出列表后按「每会话保留条数」截掉开头的旧条目，
+// 与内存追加（pushQuip）共用同一个上限取法——重开长会话不再先看到全量历史
+{
+  // 上限 4：6 条日志只留最新的 4 条（turn 303–306），开头两条（301/302）被截掉
+  config.historyPerSession = 4
+  const res = makeRes()
+  await routes.get('/api/quip/v1/quips').handler({ url: '/api/quip/v1/quips?session=session-cold-cap4' }, res)
+  const body = JSON.parse(res.body)
+  assert.equal(body.quips.length, 4, 'cold read truncates to the kept-per-session limit')
+  assert.deepEqual(body.quips.map((entry) => entry.turn), [303, 304, 305, 306], 'cold read keeps the newest entries, oldest dropped')
+
+  // 上限 6：6 条全在（上限不小于日志条数时不截）
+  config.historyPerSession = 6
+  const res6 = makeRes()
+  await routes.get('/api/quip/v1/quips').handler({ url: '/api/quip/v1/quips?session=session-cold-cap6' }, res6)
+  assert.equal(JSON.parse(res6.body).quips.length, 6, 'a limit at or above the log size keeps every entry')
+  config.historyPerSession = 32
+  // 默认 32 不截断：上面的 session-cold-1 夹具只有 2 条完整记录，全量恢复（复用其断言）
+}
+
 // status 匿名；返回配置 + 每个模型的思考等级元数据（设置卡下拉用）
 assert.equal(routes.get('/api/quip/v1/status').auth, 'anonymous')
 {
@@ -663,6 +725,34 @@ assert.equal(routes.get('/api/quip/v1/status').auth, 'anonymous')
   assert.equal(body.providers[0].models[1].defaultEffort, 'max')
   assert.equal(body.config.style, 'playful')
   assert.equal(body.config.reasoningEffort, 'auto')
+  // stylePrompts：恰好 4 个内置风格、不含 custom，值与 generate() 的系统提示词同口径
+  // 存在性断言先行：字段缺失时让消息可见，而不是在 Object.keys(undefined) 上抛 TypeError
+  assert.ok(body.stylePrompts !== null && typeof body.stylePrompts === 'object', 'status carries stylePrompts')
+  assert.deepEqual(Object.keys(body.stylePrompts).sort(), [...STYLE_IDS].sort(), 'stylePrompts covers exactly the built-in styles')
+  assert.equal('custom' in body.stylePrompts, false, 'stylePrompts excludes custom: its prompt is the user-edited config itself')
+  // 口径要对「误带用户提示词」敏感：内置风格的提示词必须以空 customPrompt 组装，
+  // 即便配置里的 customPrompt 是非空的用户文案也不得混进去
+  config.customPrompt = '用户自定义提示词XYZ'
+  try {
+    const resUser = makeRes()
+    await routes.get('/api/quip/v1/status').handler({}, resUser)
+    const bodyUser = JSON.parse(resUser.body)
+    for (const id of STYLE_IDS) {
+      assert.equal(bodyUser.stylePrompts[id], buildSystemPrompt(id, '', { maxChars: bodyUser.config.maxChars }), `stylePrompts[${id}] equals the assembled system prompt at the current maxChars`)
+      assert.ok(!bodyUser.stylePrompts[id].includes('用户自定义提示词XYZ'), `stylePrompts[${id}] never embeds the user's custom prompt`)
+    }
+  } finally {
+    config.customPrompt = ''
+  }
+  // 字数上限改配置后再次请求，提示词跟着变（现算不缓存，配置是 volatile 的）
+  config.maxChars = 72
+  {
+    const res72 = makeRes()
+    await routes.get('/api/quip/v1/status').handler({}, res72)
+    const body72 = JSON.parse(res72.body)
+    assert.equal(body72.stylePrompts.playful, buildSystemPrompt('playful', '', { maxChars: 72 }), 'stylePrompts recompute against the new maxChars on the next request')
+  }
+  config.maxChars = 40
 }
 
 // ---- 流程 2：品牌检查失败必须可见 ----
@@ -684,11 +774,12 @@ assert.equal(fakeSession.calls.length, 2, 'second append attempted (not short-ci
   assert.equal(body.persistence.lastError.message, 'Receiver must be an instance of class Session')
   assert.equal(body.persistence.ok, false, 'health reports not ok after a failed append')
 }
-// 俏皮话本身仍在内存里（SSE/端点可读），不因持久化失败丢句
+// 俏皮话本身仍在内存里（SSE/端点可读），不因持久化失败丢句。
+// 首次 /quips 已把冷读夹具的 2 条历史补进缓存：列表 = 历史 2 条 + turn 1 + turn 2
 {
   const res = makeRes()
   await routes.get('/api/quip/v1/quips').handler({ url: '/api/quip/v1/quips?session=session-test-1' }, res)
-  assert.equal(JSON.parse(res.body).quips.length, 2)
+  assert.equal(JSON.parse(res.body).quips.length, 4)
 }
 fakeSession.state.mode = 'ok'
 
@@ -1576,6 +1667,117 @@ const runTurnOn = async (sess, turn, userText) => {
   emit({ type: 'assistant/message', time: Date.now() - 500, data: { turn, step: 1, message: { id: `asst-b2-${turn}`, source: { kind: 'model', provider: 'deepseek', model: 'deepseek-chat' }, content: [{ type: 'text', text: `第二批次第 ${turn} 轮的回复` }] } }, seq: 9000.2 + turn }, sess)
   emit({ type: 'turn/end', time: Date.now(), data: { turn, reason: { kind: 'completed' } }, seq: 9000.3 + turn }, sess)
   await wait(120)
+}
+
+// ---- 批次 H：保留上限的补读——上限管展示条数，内存只是缓存，不足时回日志补齐 ----
+{
+  streamMode = 'ok'
+  /** GET /quips 拿列表。 */
+  const quipsOf = async (sessionId) => {
+    const res = makeRes()
+    await routes.get('/api/quip/v1/quips').handler({ url: `/api/quip/v1/quips?session=${encodeURIComponent(sessionId)}` }, res)
+    assert.equal(res.statusCode, 200)
+    return JSON.parse(res.body).quips
+  }
+
+  // 1. 上限 4：首次冷读只留最新的 4 条（截断发生，标记）
+  config.historyPerSession = 4
+  const first = await quipsOf('session-keep-readback')
+  assert.equal(first.length, 4, 'readback: the first cold read truncates to the limit')
+  assert.deepEqual(first.map((entry) => entry.turn), [303, 304, 305, 306], 'readback: the newest entries survive the cold read')
+  const readsAfterCold = sessionQueryReads
+
+  // 2. 上限调大到 6：命中缓存但条数不足且被截断过 → 补读一次，读回全部 6 条
+  config.historyPerSession = 6
+  const refilled = await quipsOf('session-keep-readback')
+  assert.equal(refilled.length, 6, 'readback: raising the limit refills from the session log')
+  assert.deepEqual(refilled.map((entry) => entry.turn), [301, 302, 303, 304, 305, 306], 'readback: the refill restores the full log in order')
+  assert.equal(sessionQueryReads, readsAfterCold + 1, 'readback: the refill reads the session log exactly once')
+
+  // 3. 上限调回 4：命中且超出新上限 → 截掉、不读日志；再调回 6 → 又一次补读
+  config.historyPerSession = 4
+  const recut = await quipsOf('session-keep-readback')
+  assert.equal(recut.length, 4, 'readback: lowering the limit re-truncates the cached list')
+  assert.equal(sessionQueryReads, readsAfterCold + 1, 'readback: lowering the limit does not read the log')
+  config.historyPerSession = 6
+  const refilled2 = await quipsOf('session-keep-readback')
+  assert.equal(refilled2.length, 6, 'readback: raising the limit refills again after a re-truncation')
+  assert.equal(sessionQueryReads, readsAfterCold + 2, 'readback: the second refill reads the log exactly once more')
+
+  // 4. 上限 100：上一步补读已取回全部 6 条、未被再截断 → 缓存够用，不再读日志
+  config.historyPerSession = 100
+  const all = await quipsOf('session-keep-readback')
+  assert.equal(all.length, 6, 'readback: a limit above the log size keeps every entry without reading again')
+  assert.equal(sessionQueryReads, readsAfterCold + 2, 'readback: an un-truncated session never re-reads the log (first check)')
+  const allAgain = await quipsOf('session-keep-readback')
+  assert.equal(allAgain.length, 6, 'readback: the follow-up request still serves the cache')
+  assert.equal(sessionQueryReads, readsAfterCold + 2, 'readback: an un-truncated session never re-reads the log (second check)')
+
+  // 5. 实时追加路径同样标记：上限 4 下连续生成使缓存被截 → 调大后从日志补齐（含实时写入日志的条目）
+  config.historyPerSession = 4
+  const sessLive = { id: 'session-keep-live', header: { origin: null, delegationDepth: 0 } }
+  const liveStart = await quipsOf(sessLive.id)
+  assert.equal(liveStart.length, 4, 'readback: the live session starts truncated from its log')
+  const readsLive = sessionQueryReads
+  await runTurnOn(sessLive, 320, '补读实时轮甲')
+  await runTurnOn(sessLive, 321, '补读实时轮乙')
+  const liveCapped = await quipsOf(sessLive.id)
+  assert.equal(liveCapped.length, 4, 'readback: live pushes keep the cache at the limit')
+  assert.equal(sessionQueryReads, readsLive, 'readback: live pushes at the limit do not read the log')
+  config.historyPerSession = 10
+  const liveRefill = await quipsOf(sessLive.id)
+  assert.deepEqual(
+    liveRefill.map((entry) => entry.turn).sort((a, b) => a - b),
+    [301, 302, 303, 304, 305, 306, 320, 321],
+    'readback: the refill includes the live quips persisted into the log')
+  assert.equal(sessionQueryReads, readsLive + 1, 'readback: the live refill reads the log exactly once')
+
+  // 5b. pushQuip 自身的截断同样标记：经过补读的完整缓存（无标记）下实时追加超限 →
+  // 截断标记 → 调大上限后照样补读
+  config.historyPerSession = 4
+  await runTurnOn(sessLive, 322, '补读实时轮丙')
+  const liveCapped2 = await quipsOf(sessLive.id)
+  assert.equal(liveCapped2.length, 4, 'readback: the pushQuip-side truncation caps the cache')
+  assert.equal(sessionQueryReads, readsLive + 1, 'readback: capping after live pushes does not read the log')
+  config.historyPerSession = 9
+  const liveRefill2 = await quipsOf(sessLive.id)
+  assert.equal(liveRefill2.length, 9, 'readback: the pushQuip-side truncation marker also triggers a refill')
+  assert.equal(sessionQueryReads, readsLive + 2, 'readback: this refill reads the log exactly once more')
+
+  // 6. 会话关闭：截断标记随缓存一并清掉——重新冷读后若未再截断，调大上限不再补读
+  config.historyPerSession = 4
+  const sessBye = { id: 'session-keep-dispose', header: { origin: null, delegationDepth: 0 } }
+  const byeStart = await quipsOf(sessBye.id)
+  assert.equal(byeStart.length, 4, 'readback: the disposed session starts truncated from its log')
+  const readsBye = sessionQueryReads
+  disposeSession(sessBye)
+  config.historyPerSession = 6
+  const byeCold = await quipsOf(sessBye.id)
+  assert.equal(byeCold.length, 6, 'readback: after dispose the cache is gone, so the next read is a cold refill')
+  assert.equal(sessionQueryReads, readsBye + 1, 'readback: the post-dispose cold read reads the log exactly once')
+  config.historyPerSession = 100
+  await quipsOf(sessBye.id)
+  assert.equal(sessionQueryReads, readsBye + 1, 'readback: dispose cleared the truncated flag, so no refill happens')
+
+  // 7. 重启后的老会话没打开过就迎来生成：pushQuip 缓存 miss 新建空列表（被标记可能
+  // 不完整）→ 打开会话请求 /quips 时从日志补齐到全部条数（上限之内）
+  config.historyPerSession = 32
+  const sessRestart = { id: 'session-keep-restart', header: { origin: null, delegationDepth: 0 } }
+  // dispose 等价「重启清空内存」；此后不请求 /quips（不冷读），直接生成 1 轮
+  disposeSession(sessRestart)
+  await runTurnOn(sessRestart, 330, '重启后直接生成轮')
+  const readsRestart = sessionQueryReads
+  const restartList = await quipsOf(sessRestart.id)
+  assert.deepEqual(
+    restartList.map((entry) => entry.turn).sort((a, b) => a - b),
+    [301, 302, 303, 304, 305, 306, 330],
+    'readback: a cache built without a cold read gets refilled from the log')
+  assert.equal(sessionQueryReads, readsRestart + 1, 'readback: the refill after a restart-style append reads the log exactly once')
+  // 补齐后的缓存是完整的：再请求不读日志
+  await quipsOf(sessRestart.id)
+  assert.equal(sessionQueryReads, readsRestart + 1, 'readback: the refilled cache is complete and stops re-reading')
+
+  config.historyPerSession = 32
 }
 
 // ---- 批次 A：SSE 状态帧（generating / done） ----

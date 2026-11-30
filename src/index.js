@@ -838,6 +838,18 @@ function describeError(error) {
 export function apply(ctx, config) {
   /** @type {Map<string, Array<Record<string, unknown>>>} 每会话俏皮话（内存缓存；持久层真相源是会话日志 plugin record）。 */
   const quips = new Map()
+  /**
+   * @type {Set<string>} 内存缓存可能不完整的会话。上限管的是「展示多少条」、内存只是
+   * 缓存，会话日志里永远是全量——这个集合是「这份缓存可能缺条目」的标记，两种来源：
+   * 1. 截断实际发生（pushQuip 追加后、/quips 的冷读与命中裁剪）：丢掉的只是缓存里
+   *    最旧的条目，之后条数不足（典型是上限调大）时回日志补齐；
+   * 2. pushQuip 在缓存 miss 时新建空列表（插件重启后老会话没打开过就迎来了新一轮
+   *    生成）：这份缓存没经过冷读，可能缺历史上的全部条目。
+   * 清除：`/quips` 冷读完成且没有再截断（此刻缓存就是日志的全量或在上限内的完整投影）、
+   * 补读完成后没有再截断；`session/disposed` 与缓存一并清掉。从未被标记的会话条数
+   * 不足就是日志里本来就少，不为此重读日志。
+   */
+  const incompleteSessions = new Set()
   /** @type {Map<string, import('./quip-lib.js').TurnMaterial>} 进行中一轮的素材折叠器。 */
   const folding = new Map()
   /** @type {Map<string, Set<import('node:http').ServerResponse>>} 每会话 SSE 订阅者。 */
@@ -1018,7 +1030,24 @@ export function apply(ctx, config) {
   }
 
   /**
-   * 内存环形上限裁剪 + SSE 推送 + 写会话日志。
+   * 「每会话保留条数」的运行时取值：内存追加（pushQuip）与冷读恢复（/quips 缓存 miss）
+   * 共用这一个读法——配置缺省或不可解析时落回 32，下限 4。两种来源读到的列表长度
+   * 口径必须一致，否则重开一个会话看到的条数会随读写路径不同而跳动。
+   */
+  function historyLimit() {
+    return Math.max(4, Math.round(currentConfig(config).historyPerSession) || 32)
+  }
+
+  /**
+   * 追加进内存缓存、按保留上限裁剪展示条数，再 SSE 推送并写会话日志。
+   *
+   * 裁剪语义：上限（historyPerSession）管的是「展示多少条」，内存列表只是缓存——
+   * 超出上限时从开头丢最旧的条目，会话日志里的全量不受影响。截断实际发生就把会话
+   * 记进 incompleteSessions：之后 `/quips` 发现缓存条数少于上限（典型是用户调大了
+   * 上限）时，会回会话日志把这个会话补齐。此外，缓存 miss 时新建空列表也标记：
+   * 插件重启后老会话没打开过就迎来新一轮生成时，这份缓存只有新条目、没有经过冷读，
+   * 可能缺历史上的全部条目——同样靠 `/quips` 的补读补齐。pushQuip 每次都现取
+   * `quips.get` 再追加，不长期持有列表引用，`/quips` 补读时替换整个缓存数组是安全的。
    *
    * 两种形态：`record` 是写进会话日志的持久数据，不含时间——时间由 DSH 写在外层
    * `event.time` 上，再存一份就是冗余。`entry` 是内存/SSE 里的运行时对象，在 record
@@ -1041,12 +1070,19 @@ export function apply(ctx, config) {
     }
     let list = quips.get(sessionId)
     if (list === undefined) {
+      // 缓存 miss（重启后老会话没打开过就生成）：新建空列表——这份缓存没经过冷读，
+      // 只有本次与之后的条目，标记为可能不完整，等 `/quips` 打开会话时回日志补齐
       list = []
       quips.set(sessionId, list)
+      incompleteSessions.add(sessionId)
     }
     list.push(entry)
-    const limit = Math.max(4, Math.round(currentConfig(config).historyPerSession) || 32)
-    while (list.length > limit) list.shift()
+    const limit = historyLimit()
+    // 截断实际发生才标记：没截过就说明缓存从未缺过条目，补读没有依据也不必要
+    if (list.length > limit) {
+      while (list.length > limit) list.shift()
+      incompleteSessions.add(sessionId)
+    }
     broadcast(sessionId, entry)
     // 调用方 await 它拿到 seq 写进生成记录；内存与 SSE 已推送，不依赖写入成败
     const persisted = persistQuip(session, record, timing)
@@ -1808,6 +1844,8 @@ export function apply(ctx, config) {
     }
     folding.delete(sessionId)
     quips.delete(sessionId)
+    // 「缓存可能不完整」的标记跟着缓存一起清：会话重新冷读后重新判定
+    incompleteSessions.delete(sessionId)
     sessionModels.delete(sessionId)
     // 冷读判定的子代理标记一并清掉：会话关闭后下次查询重新冷读重新判定
     subagentBySession.delete(sessionId)
@@ -1873,9 +1911,20 @@ export function apply(ctx, config) {
     // GET /quips 响应契约（与 client 侧约定）：{ quips: [...] } 不变，外加 watch 概览——
     //   { enabled, subagent, includeInterrupted, generating }
     // enabled / includeInterrupted 是当前配置；subagent 是该会话是否子代理会话，判定
-    // 优先级为：活会话 header → 冷读判定表（缓存 miss 拿到快照 header 时写入，此后缓存
-    // 命中也保持判定稳定，不会在活会话离开后翻转成 false）→ false。绝不为判断子代理
-    // 额外读一次日志。generating 是此刻正在生成的 turn 列表（升序）。
+    // 优先级为：活会话 header → 冷读判定表（读到快照 header 时写入，此后保持判定稳定，
+    // 不会在活会话离开后翻转成 false）→ false。绝不为判断子代理额外读一次日志。
+    // generating 是此刻正在生成的 turn 列表（升序）。
+    //
+    // 列表的语义：上限（historyPerSession）管的是「展示多少条」，内存列表只是缓存，
+    // 可能不完整的缓存（incompleteSessions：被截断过，或重启后未经冷读就实时追加建起
+    // 来的）在条数不足时回日志补齐——
+    //   - 缓存 miss：冷读恢复，截到上限（截掉开头的旧条目），实际截掉了就标记；
+    //     冷读完成且没有再截断则清掉旧标记（此刻缓存就是日志在上限内的完整投影）；
+    //   - 命中且超出上限（上限调小、配置即时生效）：按新上限截掉并标记；
+    //   - 命中、条数不足且缓存可能不完整：重新冷读补齐，替换缓存、清掉标记（再截断就再标记）；
+    //   - 其余情况直接用缓存，不读日志——完整缓存的条数不足就是日志里本来就少。
+    // 补读拿到的是新数组，必须 set 回缓存替换旧数组：pushQuip 每次都现取 quips.get，
+    // 从不长期持有旧数组引用，替换是安全的。
     addRoute({
       kind: 'exact',
       path: `${API_PREFIX}/quips`,
@@ -1886,17 +1935,48 @@ export function apply(ctx, config) {
           return
         }
         const conf = currentConfig(config)
+        const limit = historyLimit()
         let list = quips.get(sessionId)
-        /** 冷读快照带回来的会话 header；只有缓存 miss 真读了日志时才有值。 */
+        /** 冷读快照带回来的会话 header；只有真读了日志时才有值。 */
         let coldHeader
         if (list === undefined) {
           // 内存缓存 miss：从会话日志的 plugin record 恢复（重启/冷会话）。
           const restored = await restoreFromLog(sessionId)
           list = restored.quips
           coldHeader = restored.header
+          // 截到展示上限（列表按事件顺序旧 → 新，截掉开头的旧条目）。实际截掉了才标记：
+          // 日志条数本来就在上限之内的会话没有被截断过，之后不该据此补读。
+          if (list.length > limit) {
+            while (list.length > limit) list.shift()
+            incompleteSessions.add(sessionId)
+          } else {
+            // 冷读完成且没有再截断：缓存就是日志在上限内的完整投影，旧标记不再成立
+            incompleteSessions.delete(sessionId)
+          }
           quips.set(sessionId, list)
           // 冷读拿到了 header 就把判定存进表里：这次请求之后缓存命中不再读快照，
           // 活会话也可能随时离开，没有这张表 subagent 会翻转为 false
+          if (coldHeader !== undefined) subagentBySession.set(sessionId, isSubagentHeader(coldHeader))
+        } else if (list.length > limit) {
+          // 命中但超出新上限（上限调小即时生效）：截掉并标记——丢过条目的会话之后
+          // 条数不足时要回日志补齐
+          while (list.length > limit) list.shift()
+          incompleteSessions.add(sessionId)
+        } else if (list.length < limit && incompleteSessions.has(sessionId)) {
+          // 命中、缓存可能不完整（被截断过，或重启后未经冷读就实时追加建起来）且条数
+          // 不足：重新冷读补齐。截断只丢过「开头最旧」的条目、新建的缓存缺历史，日志里
+          // 都有。完整的缓存条数再少也不进这个分支，不为此重读日志。
+          const restored = await restoreFromLog(sessionId)
+          list = restored.quips
+          coldHeader = restored.header
+          incompleteSessions.delete(sessionId)
+          // 补齐后仍按当前上限裁剪：上限在两次请求之间又调小的情况
+          if (list.length > limit) {
+            while (list.length > limit) list.shift()
+            incompleteSessions.add(sessionId)
+          }
+          // 补读拿到的是新数组：替换缓存里的旧数组（安全性见上方路由注释）
+          quips.set(sessionId, list)
           if (coldHeader !== undefined) subagentBySession.set(sessionId, isSubagentHeader(coldHeader))
         }
         const live = ctx.get('sessions')?.get(sessionId)
@@ -2009,10 +2089,23 @@ export function apply(ctx, config) {
           mkdirSync(GEN_DIR, { recursive: true })
           dataDir = realpathSync(GEN_DIR)
         } catch { /* 目录不可用：面板按钮禁用 */ }
+        /**
+         * 每个内置风格的完整系统提示词（key = 风格 id）。值与 generate() 的口径一致：
+         * `buildSystemPrompt(id, '', { maxChars: conf.maxChars })`——customPrompt 传空串
+         * 是因为内置风格不用它；maxChars 取当前生效配置，改配置后再次请求值即跟着变。
+         * 不含 custom：它的提示词就是用户在设置卡里编辑的 customPrompt 本身，没有预设可展示。
+         * 每次请求现算、不缓存：配置是 volatile 的，缓存会把旧的字数上限展示给用户。
+         * client 把它渲染成设置卡风格行正下方的只读文本块。
+         */
+        const stylePrompts = {}
+        for (const id of STYLE_IDS) {
+          stylePrompts[id] = buildSystemPrompt(id, '', { maxChars: conf.maxChars })
+        }
         sendJson(res, 200, {
           config: conf,
           providers,
           styles: STYLE_IDS.concat([CUSTOM_STYLE_ID]),
+          stylePrompts,
           sessions: quips.size,
           /** 已跟踪到模型选择的会话（followSessionModel 开启时，生成就用这里的模型）。 */
           sessionModels: Object.fromEntries(sessionModels),

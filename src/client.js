@@ -70,6 +70,8 @@ window.__ModuleLoader__.load({
         styles: { playful: '俏皮', hype: '夸夸', roast: '毒舌自嘲', calm: '冷静自评', custom: '自定义' },
         customPrompt: '自定义提示词',
         customPromptHint: '描述这句话的人设与语气，仅在风格为「自定义」时生效。',
+        stylePromptLabel: '{name} 的提示词',
+        stylePromptViewHint: '内置风格自带的完整提示词，只读；按已保存的「单句字数上限」渲染，草稿里改字数上限不会立即变，保存后更新。',
         includeReasoning: '素材带上思考过程',
         includeReasoningHint: '带上本轮第一个和最近一个思考（全文）；关闭可省输入 token。',
         redact: '素材脱敏',
@@ -154,7 +156,7 @@ window.__ModuleLoader__.load({
         advIncludeInterrupted: '中断的轮次也生成',
         advIncludeInterruptedHint: '被中断的轮次也尝试生成（素材为已输出的部分）。',
         advHistoryPerSession: '每会话保留条数',
-        advHistoryPerSessionHint: '每个会话在内存中保留的俏皮话条数。范围 4–512。',
+        advHistoryPerSessionHint: '每个会话只保留最近这么多条小字，超出的最早小字停止显示；会话日志与生成记录不受影响。调大后需重新打开会话才会读回更多。范围 4–512。',
       },
       en: {
         settingsNav: 'Quip footer',
@@ -165,6 +167,8 @@ window.__ModuleLoader__.load({
         styles: { playful: 'Playful', hype: 'Hyping', roast: 'Self-roasting', calm: 'Calm', custom: 'Custom' },
         customPrompt: 'Custom prompt',
         customPromptHint: 'Describe the persona and tone; used only when the style is Custom.',
+        stylePromptLabel: '{name} prompt',
+        stylePromptViewHint: 'The full prompt built into this style, read-only. Rendered with the saved max-characters setting; editing that setting in the draft does not change it here until you save.',
         includeReasoning: 'Include reasoning in material',
         includeReasoningHint: 'Include the first and the latest reasoning of the turn (full text); off saves input tokens.',
         redact: 'Redact secrets in material',
@@ -249,7 +253,7 @@ window.__ModuleLoader__.load({
         advIncludeInterrupted: 'Generate for interrupted turns',
         advIncludeInterruptedHint: 'Also try interrupted turns (the material is what was already output).',
         advHistoryPerSession: 'Kept per session',
-        advHistoryPerSessionHint: 'How many quips each session keeps in memory. Range 4–512.',
+        advHistoryPerSessionHint: 'Each session keeps only this many of its most recent quips in memory; older ones stop showing. Session logs and the generation log are unaffected. Raise it and reopen the session to read more back. Range 4–512.',
       },
     }
 
@@ -333,6 +337,11 @@ window.__ModuleLoader__.load({
       '.qp-area{box-sizing:border-box;width:100%;min-height:64px;padding:6px 8px;resize:vertical;',
       'border:0.5px solid var(--dsw-alias-border-l3);border-radius:var(--dsw-radius-sm);',
       'background:transparent;color:var(--dsw-alias-label-primary);font:inherit}',
+      // 内置风格提示词的只读展示块：视觉与 .qp-area 一致（同样的边框/内边距/继承字体），
+      // 但不可编辑；max-height + overflow 让长提示词在块内滚动，pre 保留提示词里的换行
+      '.qp-prompt-view{box-sizing:border-box;width:100%;max-height:280px;overflow:auto;margin:0;padding:6px 8px;',
+      'white-space:pre-wrap;overflow-wrap:anywhere;border:0.5px solid var(--dsw-alias-border-l3);border-radius:var(--dsw-radius-sm);',
+      'background:transparent;color:var(--dsw-alias-label-primary);font:inherit}',
       '.qp-actions{display:flex;justify-content:flex-end;align-items:center;gap:8px;flex:none;white-space:nowrap}',
       '.qp-btn{display:inline-flex;justify-content:center;align-items:center;box-sizing:border-box;',
       'height:28px;min-width:58px;padding:0 12px;border:0.5px solid var(--dsw-alias-border-l3);',
@@ -340,7 +349,7 @@ window.__ModuleLoader__.load({
       'font-size:12px;line-height:20px;white-space:nowrap;cursor:pointer}',
       '.qp-btn[disabled]{opacity:.55;cursor:default}',
       '@media (hover: hover){.qp-btn:hover:not([disabled]){background:var(--dsw-alias-interactive-bg-hover)}}',
-      '.qp-select:focus-visible,.qp-text:focus-visible,.qp-area:focus-visible,.qp-btn:focus-visible,.qp-gen-head:focus-visible,.qp-adv-head:focus-visible{',
+      '.qp-select:focus-visible,.qp-text:focus-visible,.qp-area:focus-visible,.qp-prompt-view:focus-visible,.qp-btn:focus-visible,.qp-gen-head:focus-visible,.qp-adv-head:focus-visible{',
       'outline:var(--dsw-focus-ring-width) solid var(--dsw-focus-ring-color,var(--dsw-alias-state-business-primary));',
       'outline-offset:2px}',
       '.qp-status{font-size:12px;line-height:18px;color:var(--dsw-alias-label-tertiary)}',
@@ -1276,6 +1285,27 @@ window.__ModuleLoader__.load({
             h('span', { className: 'qp-gen-chevron', 'data-open': open ? 'true' : undefined, 'aria-hidden': 'true' }, CHEVRON_ICON))),
         body === null && hint === null ? null : h('div', { className: 'qp-gen-body' }, body, hint))
     }
+    /**
+     * 内置风格的只读提示词块：标签「{风格名}的提示词」+ 说明文案 + 只读 pre。
+     * 文本取 /status 的 stylePrompts[style]（host 按已保存的字数上限现算）；
+     * 旧版 host 没带 stylePrompts、或没有当前风格的键时整块不渲染、不报错——
+     * 拿不到就少展示一块，不能让设置卡崩掉。
+     */
+    function builtinPromptNodes(draft, status) {
+      const stylePrompts = status?.stylePrompts
+      const promptText = stylePrompts !== null && typeof stylePrompts === 'object'
+        ? stylePrompts[draft.style]
+        : undefined
+      if (typeof promptText !== 'string') return []
+      return [
+        h('div', { key: 'qp-prompt-view' },
+          h('div', { className: 'qp-row-copy' },
+            h('span', null, tr('stylePromptLabel', { name: tr('styles')[draft.style] ?? draft.style })),
+            h('span', { className: 'qp-hint' }, tr('stylePromptViewHint'))),
+          h('pre', { className: 'qp-prompt-view', tabIndex: 0, 'aria-label': tr('stylePromptLabel', { name: tr('styles')[draft.style] ?? draft.style }) }, promptText)),
+      ]
+    }
+
     /** 设置卡组件。 */
     function QuipSettings(props) {
       const [status, setStatus] = React.useState(null)
@@ -1412,9 +1442,10 @@ window.__ModuleLoader__.load({
             ...selectedEfforts.map((effort) => h('option', { key: effort.id, value: effort.id }, effort.name ?? effort.id)),
           ]), tr('reasoning'))
         : null
-      const customRow = draft.style === 'custom'
+      // 提示词区：固定紧跟「风格」行（同一组，中间不加分隔线）。
+      // custom 风格在此编辑自定义提示词（行为不变）；内置风格改为只读展示完整提示词
+      const promptSection = draft.style === 'custom'
         ? [
-            h('div', { className: 'qp-divider', key: 'qp-custom-divider' }),
             h('div', { className: 'qp-row', key: 'qp-custom-row' },
               h('div', { className: 'qp-row-copy' },
                 h('label', { htmlFor: 'qp-custom-prompt' }, tr('customPrompt')),
@@ -1425,7 +1456,7 @@ window.__ModuleLoader__.load({
                 onChange: (event) => patch({ customPrompt: event.target.value }),
               })),
           ]
-        : []
+        : builtinPromptNodes(draft, status)
 
       const saveButton = h('button', {
         type: 'button', className: 'qp-btn', disabled: saving, onClick: onSave,
@@ -1518,6 +1549,8 @@ window.__ModuleLoader__.load({
             })),
           h('div', { className: 'qp-divider' }),
           h('div', { className: 'qp-row' }, h('span', null, tr('style')), styleSelect),
+          // 提示词区固定在风格正下方：custom 在此编辑，内置风格只读展示完整提示词
+          ...promptSection,
           // 跟随会话模型（默认）：用会话当前选中的模型生成，口径与用户看到的一致
           h('div', { className: 'qp-row' },
             h('div', { className: 'qp-row-copy' },
@@ -1572,7 +1605,6 @@ window.__ModuleLoader__.load({
               // 清空输入时保留空串（Number('') 是 0，会把框顶成 0、出现「05」这类中间态）
               onChange: (event) => patch({ timeoutSeconds: event.target.value === '' ? '' : Number(event.target.value) }),
             })),
-          ...customRow,
           h('div', { className: 'qp-divider' }),
           ...advancedNodes,
           h('div', { className: 'qp-divider' }),
