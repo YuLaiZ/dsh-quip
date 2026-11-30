@@ -76,9 +76,9 @@ Web 版与桌面版各自独立安装，profile 互不相通。本插件目前�
 
 上表全部配置项都在设置卡上可改，其中 `maxChars` / `temperature` / `fallback` / `includeInterrupted` / `historyPerSession` 收在卡片底部默认折叠的「高级选项」里。
 
-「风格」下拉的正下方固定展示当前风格的完整提示词：内置风格（playful / hype / roast / calm）只读展示其系统提示词，按已保存的「单句字数上限」渲染、保存后更新；选「custom 自定义」时同一位置变为可编辑的自定义提示词输入框。
+「风格」下拉的正下方固定展示当前风格的提示词区，两种风格同一款布局（标签在上、说明在中、通栏内容块在下）：内置风格（playful / hype / roast / calm）只读展示其系统提示词，按已保存的「单句字数上限」渲染、保存后更新；选「custom 自定义」时同一位置变为可编辑的自定义提示词输入框（初始 8 行，可拖拽调整）。
 
-修改后点保存即时生效。
+修改后点保存即时生效。保存按钮旁的「恢复默认」把整张卡的全部配置重置为默认值，只改草稿、需再点保存才生效。
 
 ### 生成记录
 
@@ -116,7 +116,7 @@ Web 版与桌面版各自独立安装，profile 互不相通。本插件目前�
 | 端点 | 认证 | 用途 |
 |------|------|------|
 | `GET /api/quip/v1/health` | 匿名 | 版本、持久化诊断（写入器来源、实例比对、宿主/写入器 URL、成功/失败计数、最近错误） |
-| `GET /api/quip/v1/status` | 匿名 | 当前配置 + provider/model 目录 + 各内置风格的完整提示词（`stylePrompts`，每次请求现算） + 记录目录真实路径（`dataDir`） |
+| `GET /api/quip/v1/status` | 匿名 | 当前配置 + provider/model 目录 + 各内置风格的完整提示词（`stylePrompts`，每次请求现算） + 全部配置字段的默认值（`defaults`，直接来自配置 schema） + 记录目录真实路径（`dataDir`） |
 | `GET /api/quip/v1/quips?session=<id>` | 需认证 | 某会话全部俏皮话（内存 miss 时从会话日志冷读），响应 `{ quips, watch: { enabled, subagent, includeInterrupted, generating } }` |
 | `GET /api/quip/v1/watch?session=<id>` | 需认证 | SSE 增量推送；帧分两种——俏皮话帧 `{ turn, text, time, source, … }` 与状态帧 `{ state: 'generating' \| 'done', turn }` |
 | `GET /api/quip/v1/generations?limit=` | 需认证 | 最近生成过程记录的列表（上限 500；不带素材等大字段，改带字数；每次先比对记录目录）。带 `session` 与 `ts` 时返回该条完整记录 |

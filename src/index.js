@@ -532,6 +532,25 @@ function currentConfig(config) {
 }
 
 /**
+ * 全部配置字段的默认值（/status 的 defaults 字段，设置卡「恢复默认」用）。
+ * 来源必须是 Schema 本身：Config({}) 按定义返回各字段，volatile 字段是带
+ * get() 的盒子，解出即为 Schema 里 .default(...) 写的值——不在前端或 host
+ * 另抄一份常量表，Schema 改默认值时接口自动跟上、不会漂移。
+ * 模块加载时算一次即可：默认值不随运行时配置变化。
+ * 无 schema 环境下为 undefined，JSON 序列化后响应自然不带该字段，
+ * client 据此不渲染「恢复默认」按钮。
+ */
+const CONFIG_DEFAULTS = Config === undefined ? undefined : (() => {
+  const raw = Config({})
+  const defaults = {}
+  for (const key of Object.keys(raw)) {
+    const box = raw[key]
+    defaults[key] = box !== null && typeof box === 'object' && typeof box.get === 'function' ? box.get() : box
+  }
+  return defaults
+})()
+
+/**
  * header 形态的子代理判定：看 `origin === 'subagent'` 或 `delegationDepth > 0`
  * （header 形态随版本演进，识别不出就不过滤）。
  * 独立成函数是因为活会话（`session.header`）与冷读快照（`SessionLogSnapshot.session`
@@ -2106,6 +2125,9 @@ export function apply(ctx, config) {
           providers,
           styles: STYLE_IDS.concat([CUSTOM_STYLE_ID]),
           stylePrompts,
+          // 全部配置字段的默认值（CONFIG_DEFAULTS，见其注释）：设置卡「恢复默认」
+          // 一键把草稿重置成这份数据，只改草稿不写回
+          defaults: CONFIG_DEFAULTS,
           sessions: quips.size,
           /** 已跟踪到模型选择的会话（followSessionModel 开启时，生成就用这里的模型）。 */
           sessionModels: Object.fromEntries(sessionModels),

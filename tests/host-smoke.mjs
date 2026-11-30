@@ -15,7 +15,7 @@ import { existsSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, realpath
 import { tmpdir } from 'node:os'
 import { join, dirname } from 'node:path'
 import { pathToFileURL } from 'node:url'
-import { apply, pluginRecordOf, isCurrentQuipRecord, textOfRecord, PURGED_RECORD_TYPE, candidateSessionModules, probeHostSessionUrl } from '../src/index.js'
+import { apply, pluginRecordOf, isCurrentQuipRecord, textOfRecord, PURGED_RECORD_TYPE, candidateSessionModules, probeHostSessionUrl, Config } from '../src/index.js'
 import { SKIP_SENTINEL, STYLE_IDS, buildSystemPrompt } from '../src/styles.js'
 
 // ---- 临时目录：假 dsh-session 包 + 生成记录目录 ----
@@ -714,6 +714,26 @@ assert.deepEqual(fakeSession.calls[0].data.usage, { inputTokens: 321, outputToke
 
 // status 匿名；返回配置 + 每个模型的思考等级元数据（设置卡下拉用）
 assert.equal(routes.get('/api/quip/v1/status').auth, 'anonymous')
+// defaults 的测试基准：Schema 里每个字段的 .default(...) 值（与 currentConfig
+// 的兜底值一一对应）。host 不另抄常量表，接口数据直接来自 Config({})；
+// 这里先锁死 Config({}) 的行为本身，再断言接口字段
+const schemaDefaults = {
+  enabled: true, style: 'playful', customPrompt: '', followSessionModel: true,
+  provider: 'auto', model: 'auto', reasoningEffort: 'auto',
+  maxChars: 64, temperature: 1.2, timeoutSeconds: 120,
+  includeInterrupted: false, includeReasoning: true, redact: true,
+  fallback: true, historyPerSession: 32,
+}
+{
+  const raw = Config({})
+  assert.ok(raw !== null && typeof raw === 'object', 'Config({}) returns the per-field default object')
+  assert.deepEqual(Object.keys(raw).sort(), Object.keys(schemaDefaults).sort(), 'Config({}) exposes every schema field (no extra, none missing)')
+  for (const [key, want] of Object.entries(schemaDefaults)) {
+    const box = raw[key]
+    const got = box !== null && typeof box === 'object' && typeof box.get === 'function' ? box.get() : box
+    assert.equal(got, want, `Config({}).${key} resolves to the schema default (${JSON.stringify(want)})`)
+  }
+}
 {
   const res = makeRes()
   await routes.get('/api/quip/v1/status').handler({}, res)
@@ -725,6 +745,10 @@ assert.equal(routes.get('/api/quip/v1/status').auth, 'anonymous')
   assert.equal(body.providers[0].models[1].defaultEffort, 'max')
   assert.equal(body.config.style, 'playful')
   assert.equal(body.config.reasoningEffort, 'auto')
+  // defaults：全部配置字段的默认值，设置卡「恢复默认」的数据来源
+  // 存在性断言先行：字段缺失时让消息可见，而不是在 undefined 上抛 TypeError
+  assert.ok(body.defaults !== null && typeof body.defaults === 'object', 'status carries defaults for the restore action')
+  assert.deepEqual(body.defaults, schemaDefaults, 'status defaults equal the schema defaults field by field')
   // stylePrompts：恰好 4 个内置风格、不含 custom，值与 generate() 的系统提示词同口径
   // 存在性断言先行：字段缺失时让消息可见，而不是在 Object.keys(undefined) 上抛 TypeError
   assert.ok(body.stylePrompts !== null && typeof body.stylePrompts === 'object', 'status carries stylePrompts')
@@ -751,7 +775,19 @@ assert.equal(routes.get('/api/quip/v1/status').auth, 'anonymous')
     await routes.get('/api/quip/v1/status').handler({}, res72)
     const body72 = JSON.parse(res72.body)
     assert.equal(body72.stylePrompts.playful, buildSystemPrompt('playful', '', { maxChars: 72 }), 'stylePrompts recompute against the new maxChars on the next request')
+    // defaults 与当前配置无关：config.maxChars 已改成 72，defaults 仍是 schema 的 64
+    assert.deepEqual(body72.defaults, schemaDefaults, 'defaults stay at the schema defaults while the config changes')
   }
+  // 换一个字段再验一遍：timeoutSeconds 改过之后 defaults.timeoutSeconds 仍为 schema 默认
+  config.timeoutSeconds = 300
+  {
+    const resTimeout = makeRes()
+    await routes.get('/api/quip/v1/status').handler({}, resTimeout)
+    const bodyTimeout = JSON.parse(resTimeout.body)
+    assert.equal(bodyTimeout.config.timeoutSeconds, 300, 'the changed timeout is visible in status config')
+    assert.equal(bodyTimeout.defaults.timeoutSeconds, 120, 'defaults.timeoutSeconds stays at the schema default after the config change')
+  }
+  delete config.timeoutSeconds
   config.maxChars = 40
 }
 

@@ -89,6 +89,15 @@ let stylePromptsMock = {
   roast: 'roast 风格的完整提示词（mock）',
   calm: 'calm 风格的完整提示词（mock）',
 }
+// /status 的 defaults：host 从 schema 现算的全量默认值，「恢复默认」按钮的数据来源；
+// 整体置 null 可模拟旧版 host（响应不带该字段），用完恢复
+let defaultsMock = {
+  enabled: true, style: 'playful', customPrompt: '', followSessionModel: true,
+  provider: 'auto', model: 'auto', reasoningEffort: 'auto',
+  maxChars: 64, temperature: 1.2, timeoutSeconds: 120,
+  includeInterrupted: false, includeReasoning: true, redact: true,
+  fallback: true, historyPerSession: 32,
+}
 // 状态驱动等待态的 watch 夹具：按 session 前缀 s-(gen|sub|…) 的 /quips 响应返回它
 let watchFixture = { enabled: true, subagent: false, includeInterrupted: true, generating: [] }
 
@@ -112,6 +121,8 @@ globalThis.fetch = dom.window.fetch = async (url, init) => {
         styles: ['playful', 'hype', 'roast', 'calm', 'custom'],
         // 每个内置风格的完整提示词（旧版 host 场景由 stylePromptsMock = null 模拟）
         stylePrompts: stylePromptsMock,
+        // 全部配置字段的默认值（旧版 host 场景由 defaultsMock = null 模拟）
+        defaults: defaultsMock,
         // 记录目录的真实路径：面板「打开记录文件夹」把它交给宿主
         dataDir: '/tmp/dsh-quip-test/generations',
       }),
@@ -1071,7 +1082,7 @@ assert.notEqual(tailEntry.options.id, settingsEntry.options.id, 'tail and settin
     // 只读 pre 是文本容器、无内部文本节点语义：可编程关联的名称挂 aria-label（与可见标签同文本）
     assert.equal(promptBlock.querySelector('.qp-prompt-view').getAttribute('aria-label'), '俏皮 的提示词', 'the read-only pre carries an accessible name for the style prompt')
 
-    // 切到 custom：textarea 紧跟风格行（原卡片底部的行整体上移），只读块消失且全卡恰好一处
+    // 切到 custom：textarea 紧跟风格行，只读块消失且全卡恰好一处
     const selectSetter = Object.getOwnPropertyDescriptor(dom.window.HTMLSelectElement.prototype, 'value').set
     await actFn(async () => {
       selectSetter.call(styleSelect, 'custom')
@@ -1082,6 +1093,13 @@ assert.notEqual(tailEntry.options.id, settingsEntry.options.id, 'tail and settin
     assert.ok(promptBlock !== null && promptBlock.querySelector('#qp-custom-prompt') !== null, 'the custom prompt sits directly below the style row')
     assert.equal(container.querySelectorAll('#qp-custom-prompt').length, 1, 'the custom prompt appears exactly once (no longer at the card bottom)')
     assert.equal(container.querySelector('.qp-prompt-view'), null, 'the read-only view is gone for the custom style')
+    // 与内置风格同款布局：整块不是 qp-row 左右两栏——标签在上、说明在中、编辑框通栏占满整行
+    assert.ok(!promptBlock.classList.contains('qp-row'), 'the custom prompt block is not a two-column qp-row (same layout as the built-in view)')
+    const customTextarea = Array.from(promptBlock.children).find((child) => child.tagName === 'TEXTAREA') ?? null
+    assert.ok(customTextarea !== null && customTextarea.id === 'qp-custom-prompt', 'the textarea is a direct child of the prompt block, full-width like the read-only pre')
+    assert.equal(customTextarea.getAttribute('rows'), '8', 'the custom textarea starts at 8 rows (near the read-only view height)')
+    const customLabel = promptBlock.querySelector('label[for="qp-custom-prompt"]')
+    assert.ok(customLabel !== null && customLabel.textContent.includes('自定义提示词'), 'the label keeps pointing at the textarea via htmlFor')
 
     // 切回内置风格：只读块回来且文本跟着换，textarea 消失
     await actFn(async () => {
@@ -1113,6 +1131,159 @@ assert.notEqual(tailEntry.options.id, settingsEntry.options.id, 'tail and settin
     root.unmount()
   } finally {
     stylePromptsMock = saved
+  }
+}
+
+// ---- 「恢复默认」：只重置草稿、不发保存请求；再点保存才写入 defaults ----
+{
+  postBodies.length = 0
+  const container = document.createElement('div')
+  document.body.appendChild(container)
+  const root = createRoot(container)
+  try {
+    await actFn(async () => { root.render(React.createElement(settingsEntry.component, {})) })
+    await settle(2)
+    const restoreBtn = [...container.querySelectorAll('.qp-actions button')].find((b) => /恢复默认|Restore defaults/.test(b.textContent))
+    assert.ok(restoreBtn !== undefined, 'restore-defaults button rendered when /status carries defaults')
+    const actionButtons = [...restoreBtn.closest('.qp-actions').querySelectorAll('button')]
+    const saveBtnInitial = actionButtons.find((b) => b.textContent === '保存')
+    assert.ok(saveBtnInitial !== undefined, 'save button sits in the same actions row')
+    assert.ok(actionButtons.indexOf(restoreBtn) < actionButtons.indexOf(saveBtnInitial), 'restore-defaults sits to the left of save and uses the secondary button row')
+
+    // 把若干字段改成非默认值：风格 → custom + 自定义提示词、超时 300、高级选项里 maxChars 100 与 fallback 关闭
+    const selectSetter = Object.getOwnPropertyDescriptor(dom.window.HTMLSelectElement.prototype, 'value').set
+    const styleSelect = container.querySelector('.qp-select[aria-label="风格"]')
+    await actFn(async () => {
+      selectSetter.call(styleSelect, 'custom')
+      styleSelect.dispatchEvent(new dom.window.Event('change', { bubbles: true }))
+    })
+    await settle(1)
+    const customTextarea = container.querySelector('#qp-custom-prompt')
+    assert.ok(customTextarea !== null, 'custom textarea rendered for editing')
+    const reactProps = (node) => {
+      const key = Object.keys(node).find((k) => k.startsWith('__reactProps$'))
+      assert.ok(key !== undefined, 'react props bound to the control')
+      return node[key]
+    }
+    await actFn(async () => { reactProps(customTextarea).onChange({ target: { value: '我自己的提示词XYZ' } }) })
+    const timeoutInput = container.querySelector('input[type="number"][aria-label="生成超时（秒）"]')
+    await actFn(async () => { reactProps(timeoutInput).onChange({ target: { value: '300' } }) })
+    // 展开高级选项并改两项（展开状态后面要核对「恢复默认」不动它）
+    await actFn(async () => { container.querySelector('.qp-adv-head').dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true })) })
+    await settle(1)
+    const maxCharsInput = container.querySelector('input[type="number"][aria-label="单句字数上限"]')
+    const fallbackToggle = container.querySelector('input[type="checkbox"][aria-label="失败时用兜底句"]')
+    await actFn(async () => { reactProps(maxCharsInput).onChange({ target: { value: '100' } }) })
+    await actFn(async () => { fallbackToggle.dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true })) })
+    await settle(1)
+    // 前置确认：草稿确实已是非默认值
+    assert.equal(styleSelect.value, 'custom', 'style draft was changed to custom')
+    assert.equal(timeoutInput.value, '300', 'timeout draft was changed away from the default')
+    assert.equal(maxCharsInput.value, '100', 'maxChars draft was changed away from the default')
+    assert.equal(fallbackToggle.checked, false, 'fallback draft was toggled off')
+
+    // 点「恢复默认」：不发请求、提示出现、控件回到 defaults
+    const postsBefore = postBodies.length
+    await actFn(async () => { restoreBtn.dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true })) })
+    await settle(1)
+    assert.equal(postBodies.length, postsBefore, 'restoring defaults sends no save request')
+    const note = container.querySelector('.qp-status')
+    assert.ok(note !== null && note.textContent.includes('已恢复默认值'), 'the restored-defaults note shows in the save status slot')
+    assert.equal(container.querySelector('.qp-select[aria-label="风格"]').value, 'playful', 'style resets to the default')
+    assert.equal(container.querySelector('input[type="number"][aria-label="生成超时（秒）"]').value, '120', 'timeout resets to the default')
+    assert.equal(container.querySelector('input[type="number"][aria-label="单句字数上限"]').value, '64', 'maxChars resets to the default')
+    assert.equal(container.querySelector('input[type="checkbox"][aria-label="失败时用兜底句"]').checked, true, 'fallback resets to the default')
+    // 只重置草稿值：高级选项仍保持展开
+    assert.equal(container.querySelector('.qp-adv-head').getAttribute('aria-expanded'), 'true', 'restore keeps the advanced section expanded (draft values only)')
+
+    // 再点保存才发请求，payload 逐字段等于 defaults（customPrompt 的重置由这里核对）
+    const saveBtn = [...container.querySelectorAll('button')].find((b) => b.textContent === '保存')
+    await actFn(async () => { saveBtn.dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true })) })
+    await settle(2)
+    assert.equal(postBodies.length, postsBefore + 1, 'only the explicit save after restore sends a request')
+    assert.deepEqual(postBodies[postBodies.length - 1]?.body?.config, defaultsMock, 'the save after restore sends exactly the defaults as the payload')
+  } finally {
+    root.unmount()
+  }
+}
+
+// ---- draftFrom 的布尔兜底：config 与 defaults 都缺布尔字段时按既有规则回填 ----
+// 现有夹具把布尔字段全给了值，`!== false` 与 `=== true` 两种写法结果相同、
+// 变异检不出来；这里把布尔字段全部拿掉（缺省回正：启用 / 跟随会话 / 思考过程 /
+// 脱敏 / 兜底；「被中断的轮次也生成」回负），规则写错立即红。defaults 路径走
+// 同一个 draftFrom，缺字段形态同样要安全。
+{
+  const savedConfig = { ...statusConfig }
+  const savedDefaults = defaultsMock
+  // config 只带非布尔字段：给非默认值，同时确认这些仍被正确回填
+  for (const key of Object.keys(statusConfig)) delete statusConfig[key]
+  Object.assign(statusConfig, { style: 'hype', customPrompt: '非默认提示词', timeoutSeconds: 300, maxChars: 100, temperature: 1.5, historyPerSession: 16 })
+  // defaults 同样缺全部布尔字段
+  defaultsMock = { style: 'roast', customPrompt: '', timeoutSeconds: 240, maxChars: 48, temperature: 0.5, historyPerSession: 8, provider: 'auto', model: 'auto', reasoningEffort: 'auto' }
+  postBodies.length = 0
+  const container = document.createElement('div')
+  document.body.appendChild(container)
+  const root = createRoot(container)
+  try {
+    await actFn(async () => { root.render(React.createElement(settingsEntry.component, {})) })
+    await settle(2)
+    // 非布尔字段仍按 config 回填（顺手锁住回填路径没有被布尔兜底改动波及）
+    assert.equal(container.querySelector('.qp-select[aria-label="风格"]').value, 'hype', 'config non-boolean fields still fill the draft (style)')
+    assert.equal(container.querySelector('input[type="number"][aria-label="生成超时（秒）"]').value, '300', 'config non-boolean fields still fill the draft (timeout)')
+    // 「失败时用兜底句」在高级选项里：先展开再断言
+    await actFn(async () => { container.querySelector('.qp-adv-head').dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true })) })
+    await settle(1)
+    assert.equal(container.querySelector('input[type="number"][aria-label="单句字数上限"]').value, '100', 'config non-boolean fields still fill the draft (maxChars)')
+    const booleanOnLabels = ['启用俏皮话', '跟随会话模型', '素材带上思考过程', '素材脱敏', '失败时用兜底句']
+    for (const label of booleanOnLabels) {
+      const box = container.querySelector(`input[type="checkbox"][aria-label="${label}"]`)
+      assert.ok(box !== null, `boolean checkbox rendered for ${label}`)
+      assert.equal(box.checked, true, `config missing boolean fields falls back to on (${label})`)
+    }
+    const interruptedBox = container.querySelector('input[type="checkbox"][aria-label="中断的轮次也生成"]')
+    assert.ok(interruptedBox !== null, 'includeInterrupted checkbox rendered')
+    assert.equal(interruptedBox.checked, false, 'config missing boolean fields falls back to off (includeInterrupted)')
+
+    // 恢复默认路径：defaults 缺布尔字段同样安全（两条路径共用 draftFrom，只验一处来源也各自锁一遍）
+    const restoreBtn = [...container.querySelectorAll('.qp-actions button')].find((b) => /恢复默认|Restore defaults/.test(b.textContent))
+    assert.ok(restoreBtn !== undefined, 'restore-defaults button rendered for a boolean-less defaults object')
+    await actFn(async () => { restoreBtn.dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true })) })
+    await settle(1)
+    assert.equal(container.querySelector('.qp-select[aria-label="风格"]').value, 'roast', 'restore applies the boolean-less defaults (style)')
+    assert.equal(container.querySelector('input[type="number"][aria-label="生成超时（秒）"]').value, '240', 'restore applies the boolean-less defaults (timeout)')
+    assert.equal(container.querySelector('input[type="number"][aria-label="单句字数上限"]').value, '48', 'restore applies the boolean-less defaults (maxChars)')
+    for (const label of booleanOnLabels) {
+      assert.equal(container.querySelector(`input[type="checkbox"][aria-label="${label}"]`).checked, true, `defaults missing boolean fields falls back to on (${label})`)
+    }
+    assert.equal(container.querySelector('input[type="checkbox"][aria-label="中断的轮次也生成"]').checked, false, 'defaults missing boolean fields falls back to off (includeInterrupted)')
+    assert.equal(postBodies.length, 0, 'restore of a boolean-less defaults still sends no save request')
+  } finally {
+    root.unmount()
+    for (const key of Object.keys(statusConfig)) delete statusConfig[key]
+    Object.assign(statusConfig, savedConfig)
+    defaultsMock = savedDefaults
+  }
+}
+
+// ---- 旧版 host：/status 不带 defaults 时不渲染「恢复默认」、也不报错 ----
+{
+  const saved = defaultsMock
+  defaultsMock = null
+  try {
+    const container = document.createElement('div')
+    document.body.appendChild(container)
+    const root = createRoot(container)
+    await actFn(async () => { root.render(React.createElement(settingsEntry.component, {})) })
+    await settle(2)
+    assert.ok(container.querySelector('.qp-settings') !== null, 'the settings card still renders without defaults')
+    assert.equal(
+      [...container.querySelectorAll('button')].some((b) => /恢复默认|Restore defaults/.test(b.textContent)),
+      false,
+      'no restore-defaults button without defaults',
+    )
+    root.unmount()
+  } finally {
+    defaultsMock = saved
   }
 }
 

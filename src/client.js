@@ -90,6 +90,8 @@ window.__ModuleLoader__.load({
         save: '保存',
         saved: '已保存',
         saveFailed: '保存失败：{msg}',
+        restoreDefaults: '恢复默认',
+        defaultsRestored: '已恢复默认值，点「保存」后生效',
         loading: '读取中…',
         loadFailed: '读取失败，稍后重试',
         noProviders: '没有已注册的模型 provider',
@@ -187,6 +189,8 @@ window.__ModuleLoader__.load({
         save: 'Save',
         saved: 'Saved',
         saveFailed: 'Save failed: {msg}',
+        restoreDefaults: 'Restore defaults',
+        defaultsRestored: 'Defaults restored — click Save to apply',
         loading: 'Loading…',
         loadFailed: 'Load failed; retrying later',
         noProviders: 'No registered model provider',
@@ -802,6 +806,35 @@ window.__ModuleLoader__.load({
       return Number.isFinite(value) ? value : fallback
     }
 
+    /**
+     * /status 的 config（或 defaults）→ 设置卡草稿。两种来源共用这一份
+     * 形态转换：布尔缺省回正（`!== false`）或回负（`=== true`）、数字给
+     * 兜底、provider/model 组合成下拉用的 `provider/model` 字符串或 'auto'。
+     * 「恢复默认」把 defaults 喂进来即可得到合法草稿——每个字段都是控件
+     * 能直接显示的值，不存在空串等输入中间态。
+     */
+    function draftFrom(source) {
+      return {
+        enabled: source?.enabled !== false,
+        style: source?.style ?? 'playful',
+        customPrompt: source?.customPrompt ?? '',
+        model: source?.provider === 'auto' && source?.model === 'auto'
+          ? 'auto'
+          : `${source?.provider ?? ''}/${source?.model ?? ''}`.replace(/\/$/, ''),
+        reasoningEffort: source?.reasoningEffort ?? 'auto',
+        includeReasoning: source?.includeReasoning !== false,
+        followSessionModel: source?.followSessionModel !== false,
+        timeoutSeconds: source?.timeoutSeconds ?? 120,
+        redact: source?.redact !== false,
+        // 高级选项：缺省用各自默认
+        maxChars: source?.maxChars ?? 64,
+        temperature: source?.temperature ?? 1.2,
+        fallback: source?.fallback !== false,
+        includeInterrupted: source?.includeInterrupted === true,
+        historyPerSession: source?.historyPerSession ?? 32,
+      }
+    }
+
     /** HH:MM 时间格式。 */
     function clockOf(ts) {
       const date = new Date(ts)
@@ -1286,22 +1319,38 @@ window.__ModuleLoader__.load({
         body === null && hint === null ? null : h('div', { className: 'qp-gen-body' }, body, hint))
     }
     /**
-     * 内置风格的只读提示词块：标签「{风格名}的提示词」+ 说明文案 + 只读 pre。
-     * 文本取 /status 的 stylePrompts[style]（host 按已保存的字数上限现算）；
-     * 旧版 host 没带 stylePrompts、或没有当前风格的键时整块不渲染、不报错——
-     * 拿不到就少展示一块，不能让设置卡崩掉。
+     * 「风格」行正下方的提示词区：两种风格共用同一款容器——外层 div →
+     * 标签 + 说明 → 通栏内容块，只是内容块分别是可编辑 textarea（custom，
+     * 即用户在草稿里编辑的自定义提示词）或只读 pre（内置风格，展示完整
+     * 系统提示词）。同一款布局避免一个左栏一个通栏两副长相；内置风格拿
+     * 不到 stylePrompts 时整块不渲染——少展示一块，不能让设置卡崩掉。
      */
-    function builtinPromptNodes(draft, status) {
+    function promptSectionNodes(draft, status, patch) {
+      if (draft.style === 'custom') {
+        return [
+          h('div', { key: 'qp-prompt-section' },
+            h('div', { className: 'qp-row-copy' },
+              h('label', { htmlFor: 'qp-custom-prompt' }, tr('customPrompt')),
+              h('span', { className: 'qp-hint' }, tr('customPromptHint'))),
+            // rows 取 8：初始观感接近只读块的常用高度；.qp-area 已有 resize:vertical 可拖拽调整
+            h('textarea', {
+              id: 'qp-custom-prompt', className: 'qp-area', rows: 8,
+              value: draft.customPrompt,
+              onChange: (event) => patch({ customPrompt: event.target.value }),
+            })),
+        ]
+      }
       const stylePrompts = status?.stylePrompts
       const promptText = stylePrompts !== null && typeof stylePrompts === 'object'
         ? stylePrompts[draft.style]
         : undefined
       if (typeof promptText !== 'string') return []
       return [
-        h('div', { key: 'qp-prompt-view' },
+        h('div', { key: 'qp-prompt-section' },
           h('div', { className: 'qp-row-copy' },
             h('span', null, tr('stylePromptLabel', { name: tr('styles')[draft.style] ?? draft.style })),
             h('span', { className: 'qp-hint' }, tr('stylePromptViewHint'))),
+          // 只读 pre 是文本容器、无内部文本节点语义：可编程关联的名称挂 aria-label
           h('pre', { className: 'qp-prompt-view', tabIndex: 0, 'aria-label': tr('stylePromptLabel', { name: tr('styles')[draft.style] ?? draft.style }) }, promptText)),
       ]
     }
@@ -1320,25 +1369,7 @@ window.__ModuleLoader__.load({
         setFailed(false)
         loadStatus().then((data) => {
           setStatus(data)
-          setDraft({
-            enabled: data?.config?.enabled !== false,
-            style: data?.config?.style ?? 'playful',
-            customPrompt: data?.config?.customPrompt ?? '',
-            model: data?.config?.provider === 'auto' && data?.config?.model === 'auto'
-              ? 'auto'
-              : `${data?.config?.provider ?? ''}/${data?.config?.model ?? ''}`.replace(/\/$/, ''),
-            reasoningEffort: data?.config?.reasoningEffort ?? 'auto',
-            includeReasoning: data?.config?.includeReasoning !== false,
-            followSessionModel: data?.config?.followSessionModel !== false,
-            timeoutSeconds: data?.config?.timeoutSeconds ?? 120,
-            redact: data?.config?.redact !== false,
-            // 高级选项：/status 读到的 config 回填初值，缺省用各自默认
-            maxChars: data?.config?.maxChars ?? 64,
-            temperature: data?.config?.temperature ?? 1.2,
-            fallback: data?.config?.fallback !== false,
-            includeInterrupted: data?.config?.includeInterrupted === true,
-            historyPerSession: data?.config?.historyPerSession ?? 32,
-          })
+          setDraft(draftFrom(data?.config))
         }).catch(() => setFailed(true))
       }, [])
       React.useEffect(reload, [reload])
@@ -1410,6 +1441,22 @@ window.__ModuleLoader__.load({
         }).finally(() => setSaving(false))
       }
 
+      /**
+       * 「恢复默认」：把整张卡的草稿重置成 /status 的 defaults（来源是
+       * host 的 schema 本身），只改草稿、不发保存请求——用户需要再点
+       * 「保存」才写入。展开 / 收起等 UI 状态不动，只重置草稿值。
+       */
+      const onResetDefaults = () => {
+        const defaults = status?.defaults
+        if (defaults === null || typeof defaults !== 'object') return
+        setDraft(draftFrom(defaults))
+        setSaveNote(tr('defaultsRestored'))
+      }
+      // 旧版 host 的 /status 不带 defaults：不渲染按钮、不报错
+      const restoreButton = status?.defaults !== null && typeof status?.defaults === 'object'
+        ? makeButton({ onClick: onResetDefaults, 'aria-label': tr('restoreDefaults') }, tr('restoreDefaults'))
+        : null
+
       const styleIds = Array.isArray(status?.styles) ? status.styles : ['playful', 'hype', 'roast', 'calm', 'custom']
       const styleSelect = h('select', {
         className: 'qp-select', value: draft.style, 'aria-label': tr('style'),
@@ -1443,20 +1490,9 @@ window.__ModuleLoader__.load({
           ]), tr('reasoning'))
         : null
       // 提示词区：固定紧跟「风格」行（同一组，中间不加分隔线）。
-      // custom 风格在此编辑自定义提示词（行为不变）；内置风格改为只读展示完整提示词
-      const promptSection = draft.style === 'custom'
-        ? [
-            h('div', { className: 'qp-row', key: 'qp-custom-row' },
-              h('div', { className: 'qp-row-copy' },
-                h('label', { htmlFor: 'qp-custom-prompt' }, tr('customPrompt')),
-                h('span', { className: 'qp-hint' }, tr('customPromptHint'))),
-              h('textarea', {
-                id: 'qp-custom-prompt', className: 'qp-area', rows: 3,
-                value: draft.customPrompt,
-                onChange: (event) => patch({ customPrompt: event.target.value }),
-              })),
-          ]
-        : builtinPromptNodes(draft, status)
+      // 两种风格同一款布局：custom 在此编辑自定义提示词（通栏 textarea），
+      // 内置风格只读展示完整提示词（通栏 pre）
+      const promptSection = promptSectionNodes(draft, status, patch)
 
       const saveButton = h('button', {
         type: 'button', className: 'qp-btn', disabled: saving, onClick: onSave,
@@ -1610,6 +1646,7 @@ window.__ModuleLoader__.load({
           h('div', { className: 'qp-divider' }),
           h('div', { className: 'qp-actions' },
             saveNote !== '' ? h('span', { className: 'qp-status', role: 'status' }, saveNote) : null,
+            restoreButton,
             saveButton)),
         // 必须作为元素渲染而不是直接调用：GenLogPanel 自带 hooks，直接调用
         // 会让它的 hooks 挂进 QuipSettings 的渲染，loading 态提前 return 时
