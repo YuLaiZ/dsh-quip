@@ -279,6 +279,14 @@ assert.notEqual(tailEntry.options.id, settingsEntry.options.id, 'tail and settin
   const html = container.innerHTML
   assert.ok(html.includes('qp-settings'), 'settings root rendered')
   assert.ok(html.includes('qp-card'), 'settings card rendered')
+
+  // 设置卡内联样式表：变量必须都带 --dsw- 前缀（宿主设计系统没有 --dsh-alias-*），
+  // 详情代码块的灰底声明要指向真实存在的变量，否则整条 background 失效
+  const sectionCss = container.querySelector('.qp-settings style').textContent
+  assert.ok(!sectionCss.includes('--dsh-alias-'), 'section css never references the nonexistent --dsh-alias-* variables')
+  const preRule = sectionCss.slice(sectionCss.indexOf('.qp-gen-detail pre{'))
+  assert.ok(/\.qp-gen-detail pre\{[^}]*background:var\(--dsw-alias-interactive-bg-hover\)/.test(preRule), 'the detail pre rule backgrounds on --dsw-alias-interactive-bg-hover')
+
   // 控件态：风格下拉 + 风格标签
   assert.ok(html.includes('qp-select'), 'selects rendered')
   assert.ok(html.includes('俏皮'), 'style labels rendered')

@@ -1025,7 +1025,8 @@ export function apply(ctx, config) {
     broadcast(sessionId, entry)
     // 调用方 await 它拿到 seq 写进生成记录；内存与 SSE 已推送，不依赖写入成败
     const persisted = persistQuip(session, record, timing)
-    ctx.logger.debug(`${PLUGIN_TAG}: session %s turn %s quip "%s"`, sessionId, record.turn, record.text)
+    // record 是落盘形状（无 text 字段），日志文本走 textOfRecord 现取
+    ctx.logger.debug(`${PLUGIN_TAG}: session %s turn %s quip "%s"`, sessionId, record.turn, textOfRecord(record))
     return persisted
   }
   /**
@@ -1545,8 +1546,18 @@ export function apply(ctx, config) {
   }
 
   /**
-   * 从会话日志补折一轮素材：找到本轮的 turn/start，把它之后（含本轮 turn/end，若已持久化）
-   * 的事件重新 foldEvent 一遍。上一轮的 quip record 等 plugin 事件会被 foldEvent 忽略。
+   * 从会话日志补折一轮素材：找到本轮的 turn/start，把本轮范围内（本轮 turn/start 之后、
+   * 下一个 turn/start 之前）的事件重新 foldEvent 一遍。上一轮的 quip record 等 plugin
+   * 事件会被 foldEvent 忽略。
+   *
+   * 范围右边界用「下一个 turn/start」而不是本轮的 turn/end：这个范围天然含本轮的
+   * turn/end（若已持久化），且不依赖它先落盘。读会话日志与下一轮开始之间存在竞态，
+   * 快照里可能已经有下一轮的事件，折过边界会让下一轮的 turn/start 覆盖
+   * material.turn 与 startedAt、下一轮的发言与回复折进本轮素材、下一轮的 turn/end
+   * 覆盖结束原因与 turnEndSeq——生成记录与写进会话日志的 record 就指错了轮。
+   * turn/end 之后、下一个 turn/start 之前只有 foldEvent 会忽略的事件（plugin
+   * record 等），所以停在这里与「折到本轮 turn/end」等价；本轮 turn/end 尚未
+   * 持久化时，结束原因与 turnEndSeq 由调用方 finishTurn 用实时的 turn/end 事件补上。
    * @param {object} session - 宿主 Session 实例。
    * @param {unknown} turn - 本轮轮次号。
    * @returns {Promise<import('./quip-lib.js').TurnMaterial | null>} 补折后的素材；日志不可读或找不到本轮时为 null。
@@ -1565,10 +1576,20 @@ export function apply(ctx, config) {
       }
       if (start < 0) return null
       const material = freshTurnMaterial()
-      for (let i = start; i < events.length; i++) foldEvent(material, events[i], { redact: currentConfig(config).redact })
+      // 实际折进素材的事件数：边界提前跳出后与「start 到末尾」的长度不再相等，日志要记真实的
+      let folded = 0
+      for (let i = start; i < events.length; i++) {
+        const event = events[i]
+        // 右边界拦在折叠之前：越界的 turn/start（下一轮已开始）不能折进素材——
+        // foldEvent 会用它覆盖 material.turn 与 startedAt，折完再停也拦不住轮次号
+        // 已经指到下一轮
+        if (i > start && event?.type === 'turn/start') break
+        foldEvent(material, event, { redact: currentConfig(config).redact })
+        folded += 1
+      }
       // 读会话日志的耗时挂在素材上，带进生成记录的 timing.rebuildMs（实时折叠的素材没有这个属性）
       material.rebuildMs = Date.now() - rebuildStartedAt
-      ctx.logger.info(`${PLUGIN_TAG}: material for turn ${turn} rebuilt from session log (${events.length - start} events)`)
+      ctx.logger.info(`${PLUGIN_TAG}: material for turn ${turn} rebuilt from session log (${folded} events)`)
       return material
     } catch (error) {
       ctx.logger.warn(`${PLUGIN_TAG}: material rebuild for turn ${turn} failed (%s): %s`,

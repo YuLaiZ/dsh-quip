@@ -197,7 +197,7 @@ const ctx = {
     }
     if (name === 'sessionQuery') {
       // 冷读与「轮次中途重载后的素材补折」共用：按会话 id 给不同夹具
-      return { readSession: async (id) => ({ events: id === 'session-rebuild' ? rebuildEvents : id === 'session-rebuild2' ? rebuildEvents2 : coldLogEvents }) }
+      return { readSession: async (id) => ({ events: id === 'session-rebuild' ? rebuildEvents : id === 'session-rebuild2' ? rebuildEvents2 : id === 'session-rebuild3' ? rebuildEvents3 : id === 'session-rebuild4' ? rebuildEvents4 : coldLogEvents }) }
     }
     if (name === 'configEditor') {
       // /config 写回：edit 收到 entry 与 fn(current)，fn 的返回值就是新配置
@@ -251,6 +251,33 @@ const rebuildEvents2 = [
   { type: 'tool/call', seq: 302, time: Date.now() - 1200, data: { name: 'grep' } },
   { type: 'assistant/message', seq: 303, time: Date.now() - 1000, data: { turn: 80, step: 2, message: { id: 'asst-rebuild2-b', source: { kind: 'model', provider: 'deepseek', model: 'deepseek-chat' }, content: [{ type: 'reasoning', text: '补折2第二步的思考' }, { type: 'text', text: '补折2第二步的正文' }] } } },
   { type: 'step/end', seq: 304, time: Date.now() - 900, data: { turn: 80, step: 2 } },
+]
+
+// 流程 9b 补折封顶场景的夹具：目标轮（turn 7）带完整 turn/end，其后紧跟已经开跑的
+// 下一轮（turn 8）——模拟快照读取与下一轮开始之间的竞态。补折必须停在目标轮的
+// turn/end，把下一轮的发言与回复挡在素材外。
+const rebuildEvents3 = [
+  { type: 'turn/start', seq: 401, time: Date.now() - 2000, data: { turn: 7 } },
+  { type: 'user/message', seq: 402, time: Date.now() - 1800, data: { source: { kind: 'user' }, content: [{ type: 'text', text: '目标轮发言' }] } },
+  { type: 'assistant/message', seq: 403, time: Date.now() - 1500, data: { turn: 7, step: 1, message: { id: 'asst-target', source: { kind: 'model', provider: 'deepseek', model: 'deepseek-chat' }, content: [{ type: 'text', text: '目标轮回复' }] } } },
+  { type: 'turn/end', seq: 404, time: Date.now() - 1200, data: { turn: 7, reason: { kind: 'completed' } } },
+  { type: 'turn/start', seq: 405, time: Date.now() - 900, data: { turn: 8 } },
+  { type: 'user/message', seq: 406, time: Date.now() - 700, data: { source: { kind: 'user' }, content: [{ type: 'text', text: '下一轮发言' }] } },
+  { type: 'assistant/message', seq: 407, time: Date.now() - 500, data: { turn: 8, step: 1, message: { id: 'asst-next', source: { kind: 'model', provider: 'deepseek', model: 'deepseek-chat' }, content: [{ type: 'text', text: '下一轮回复' }] } } },
+  { type: 'turn/end', seq: 408, time: Date.now() - 300, data: { turn: 8, reason: { kind: 'completed' } } },
+]
+
+// 流程 9c 补折封顶场景的夹具：目标轮（turn 7）的 turn/end 尚未持久化（模拟快照窗口），
+// 其后已经紧跟下一轮（turn 8）。两个封顶条件各挡一段：turn/end 条件在 9b 生效，
+// turn/start 防御条件在这里生效——没有本轮 turn/end 可停时，见到下一轮 turn/start 就停。
+const rebuildEvents4 = [
+  { type: 'turn/start', seq: 501, time: Date.now() - 2000, data: { turn: 7 } },
+  { type: 'user/message', seq: 502, time: Date.now() - 1800, data: { source: { kind: 'user' }, content: [{ type: 'text', text: '未结束轮发言' }] } },
+  { type: 'assistant/message', seq: 503, time: Date.now() - 1500, data: { turn: 7, step: 1, message: { id: 'asst-open', source: { kind: 'model', provider: 'deepseek', model: 'deepseek-chat' }, content: [{ type: 'text', text: '未结束轮回复' }] } } },
+  { type: 'turn/start', seq: 504, time: Date.now() - 900, data: { turn: 8 } },
+  { type: 'user/message', seq: 505, time: Date.now() - 700, data: { source: { kind: 'user' }, content: [{ type: 'text', text: '越界轮发言' }] } },
+  { type: 'assistant/message', seq: 506, time: Date.now() - 500, data: { turn: 8, step: 1, message: { id: 'asst-over', source: { kind: 'model', provider: 'deepseek', model: 'deepseek-chat' }, content: [{ type: 'text', text: '越界轮回复' }] } } },
+  { type: 'turn/end', seq: 508, time: Date.now() - 300, data: { turn: 8, reason: { kind: 'completed' } } },
 ]
 
 const config = {
@@ -1069,6 +1096,55 @@ await wait(500) // > QUIP_TIMEOUT_MS(150) + 余量
   assert.ok(typeof tR2.timing.rebuildMs === 'number', 'rebuild2: rebuildMs is a number on the rebuilt path')
 }
 
+// ---- 流程 9b：补折在目标轮的 turn/end 封顶——日志快照里混进下一轮时不折错轮 ----
+{
+  // 读会话日志与下一轮开始之间存在竞态：readSession 的快照里可能已经有下一轮的事件。
+  // 补折停在目标轮的 turn/end，下一轮的发言、回复与其 turn/end 都不能折进本轮素材，
+  // 否则生成记录与写进会话日志的 record 就指到下一轮去了
+  const sess = { id: 'session-rebuild3', header: { origin: null, delegationDepth: 0 } }
+  const before = generatedCalls.length
+  // 只发目标轮的实时 turn/end（seq 404 与夹具一致，最终 turnEndSeq 取实时事件的 seq）
+  emit({ type: 'turn/end', time: Date.now(), data: { turn: 7, reason: { kind: 'completed' } }, seq: 404 }, sess)
+  await wait(150)
+  assert.equal(generatedCalls.length, before + 1, 'rebuild3: the capped rebuild still generates for the target turn')
+  const material = generatedCalls.at(-1).messages[0].content[0].text
+  assert.ok(material.includes('目标轮发言') && material.includes('目标轮回复'), 'rebuild3: material carries the target turn texts')
+  assert.ok(!material.includes('下一轮发言') && !material.includes('下一轮回复'), 'rebuild3: material stops at the target turn end, before the next turn')
+  const rec = fakeSession.calls.at(-1).data
+  assert.equal(rec.turn, 7, 'rebuild3: the session-log record pins to the target turn')
+  const t7 = await fullTraceOf(7, 'session-rebuild3')
+  assert.ok(t7, 'rebuild3: traced')
+  assert.equal(t7.turn, 7)
+  assert.equal(t7.afterSeq, 403, 'rebuild3: afterSeq is the target turn\'s last assistant message')
+  assert.equal(t7.turnEndSeq, 404, 'rebuild3: turnEndSeq is the target turn\'s own end seq')
+  assert.ok(t7.messageId.startsWith('quip-') && t7.messageId.includes('-7-'), 'rebuild3: messageId pins the record to turn 7: ' + t7.messageId)
+  assert.ok(Number.isFinite(t7.step), 'rebuild3: step is a finite number')
+  assert.ok(typeof t7.timing.rebuildMs === 'number' && t7.timing.rebuildMs >= 0, 'rebuild3: rebuildMs is a non-negative number on the rebuilt path')
+}
+
+// ---- 流程 9c：目标轮 turn/end 未持久化时补折由 turn/start 防御封顶——下一轮仍不能折进来 ----
+{
+  // 本轮 turn/end 还没落进日志、下一轮已经开跑：turn/end 封顶条件不会命中，
+  // 防御条件见到下一轮 turn/start 就停。本轮的结束原因与 turnEndSeq 照旧由
+  // 实时的 turn/end 事件补上
+  const sess = { id: 'session-rebuild4', header: { origin: null, delegationDepth: 0 } }
+  const before = generatedCalls.length
+  // 实时 turn/end 的 seq 507：夹具里下一轮 turn/end 用 508，两者不重叠
+  emit({ type: 'turn/end', time: Date.now(), data: { turn: 7, reason: { kind: 'completed' } }, seq: 507 }, sess)
+  await wait(150)
+  assert.equal(generatedCalls.length, before + 1, 'rebuild4: the guard-capped rebuild still generates for the open turn')
+  const material = generatedCalls.at(-1).messages[0].content[0].text
+  assert.ok(material.includes('未结束轮发言') && material.includes('未结束轮回复'), 'rebuild4: material carries the open turn texts')
+  assert.ok(!material.includes('越界轮发言') && !material.includes('越界轮回复'), 'rebuild4: material stops before the next turn that started without an end')
+  const rec = fakeSession.calls.at(-1).data
+  assert.equal(rec.turn, 7, 'rebuild4: the session-log record pins to the target turn')
+  const t7 = await fullTraceOf(7, 'session-rebuild4')
+  assert.ok(t7, 'rebuild4: traced')
+  assert.equal(t7.turn, 7)
+  assert.equal(t7.afterSeq, 503, 'rebuild4: afterSeq is the open turn\'s last assistant message')
+  assert.equal(t7.turnEndSeq, 507, 'rebuild4: turnEndSeq comes from the live turn/end event')
+}
+
 // ---- 流程 6c：结束形态按宿主协议判定 ----
 {
   let seq = 64
@@ -1300,11 +1376,11 @@ await wait(500) // > QUIP_TIMEOUT_MS(150) + 余量
   assert.match(freshName, /^generations-\d{8}-\d{6}\.jsonl$/, 'file name is the first record\'s local time')
   const lines = readFileSync(join(dir, freshName), 'utf8').split('\n').filter(Boolean)
   // 触发生成的轮次：1 2(brand-fail) 3(sse) 6(llm-fail) 7(timeout) 8 9 10 11(empty) 12(finish-error)
-  // 13 14 15(跟随/固定路由) 20(step+1) 21(quoted) 5(rebuild) = 16 条；
+  // 13 14 15(跟随/固定路由) 20(step+1) 21(quoted) 5(rebuild) 7(rebuild3/4 封顶补折) = 18 条；
   // 30–40(流程 6c 结束形态，error/aborted/skip/empty/ok/timeout 等每次尝试都记) = 11 条；
   // 50 51(超时配置) 52(无兜底失败) = 3 条；
-  // 60 61 62 63 64 65 66(流程 10 素材逐字/思考首尾/百步/脱敏开关) + 80(session-rebuild2 补折) = 8 条，共 38 条
-  assert.equal(lines.length, 38, 'one generation record per attempted turn, all in the fresh file')
+  // 60 61 62 63 64 65 66(流程 10 素材逐字/思考首尾/百步/脱敏开关) + 80(session-rebuild2 补折) = 8 条，共 40 条
+  assert.equal(lines.length, 40, 'one generation record per attempted turn, all in the fresh file')
   const traces = lines.map((line) => JSON.parse(line))
   // 文件按追加顺序，第一条是 turn 1
   const first = traces[0]
@@ -1354,7 +1430,7 @@ await wait(500) // > QUIP_TIMEOUT_MS(150) + 余量
   await routes.get('/api/quip/v1/generations').handler({ url: '/api/quip/v1/generations?limit=500' }, after)
   const afterList = JSON.parse(after.body).generations
   assert.equal(afterList.some((entry) => entry.session === 'session-prefill'), false, 'deleted file drops out without a restart')
-  assert.equal(afterList.length, 39, '38 fresh + 1 migrated legacy record')
+  assert.equal(afterList.length, 41, '40 fresh + 1 migrated legacy record')
   const legacy = afterList.find((entry) => entry.session === 'session-legacy')
   assert.equal(legacy.text, '旧格式的最终文本', 'legacy cleaned field is normalised into text on load')
   assert.equal('raw' in legacy, false, 'legacy raw is dropped on load')
@@ -1363,7 +1439,7 @@ await wait(500) // > QUIP_TIMEOUT_MS(150) + 余量
   // limit 上限 500：请求 1000 也只给 500
   const capped = makeRes()
   await routes.get('/api/quip/v1/generations').handler({ url: '/api/quip/v1/generations?limit=1000' }, capped)
-  assert.equal(JSON.parse(capped.body).generations.length, 39)
+  assert.equal(JSON.parse(capped.body).generations.length, 41)
 }
 
 // ---- status：暴露记录目录的真实路径（面板「打开记录文件夹」用） ----

@@ -368,7 +368,7 @@ window.__ModuleLoader__.load({
       '.qp-gen-block-label{font-size:11px;line-height:16px;color:var(--dsw-alias-label-tertiary);margin-bottom:3px}',
       '.qp-gen-main{font-size:13px;line-height:20px;color:var(--dsw-alias-label-primary);overflow-wrap:anywhere}',
       '.qp-gen-detail pre{margin:0;padding:8px 10px;border-radius:var(--dsw-radius-sm);',
-      'background:var(--dsh-alias-interactive-bg-hover);color:var(--dsw-alias-label-primary);',
+      'background:var(--dsw-alias-interactive-bg-hover);color:var(--dsw-alias-label-primary);',
       'font-size:12px;line-height:18px;white-space:pre-wrap;overflow-wrap:anywhere;max-height:180px;overflow:auto}',
       '.qp-gen-more{display:flex;justify-content:center;padding:6px 0 8px}',
       '.qp-gen-locate{display:flex;align-items:center;gap:8px;flex-wrap:wrap}',
