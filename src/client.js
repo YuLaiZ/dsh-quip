@@ -1,7 +1,7 @@
 /**
  * dsh-quip（俏皮话）Client 半边。
  *
- * 两个注册点：
+ * 注册点：
  * 1. `conversation.chat.turnTail`（list 槽，replaceRisk none）：每个完成的
  *    Turn 末尾渲染一句俏皮话小字。组件收 session 作用域标准 prop
  *    `sessionId` 与 owner props `{ turn, seq }`。
@@ -11,6 +11,7 @@
  *    面板：紧凑列表（时间 / 所属文件 / 模型 / 来源 / 文本 / 用量），展开看
  *    定位坐标与素材；「打开记录文件夹」经宿主的 session Remote 在系统文件
  *    管理器里打开记录目录（省略 action = 直接进入目录，不是在父目录选中）。
+ * 3. `conversation.input.dock` 提前订阅会话，在第一轮完成前向宿主提供界面语言。
  *
  * 数据层：每会话一份 store——首挂 fetch 全量，EventSource 订阅增量；
  * SSE 因认证或网络失败进入 CLOSED 时降级为 8s 轮询。连接与订阅随引用
@@ -68,17 +69,22 @@ window.__ModuleLoader__.load({
         enabled: '启用俏皮话',
         style: '风格',
         styles: { playful: '俏皮弹幕', roast: '毒舌自嘲', narrator: '旁白解说', calm: '冷静复盘', custom: '自定义' },
+        outputLanguage: '输出语言',
+        outputLanguageHint: '控制俏皮话与兜底句使用的语言；自定义风格选「自动」时尊重提示词自身语言。插件界面文字仍跟随宿主语言。',
+        outputLanguages: { auto: '自动（跟随 DSH 界面语言）', zh: '中文', en: 'English' },
         customPrompt: '自定义提示词',
         customPromptHint: '描述人设、视角与语气（无需写字数上限、禁换行等格式规则，系统会自动附加在末尾）。',
         customRulesLabel: '自动附加的输出规则',
-        customRulesHint: '保存后系统会自动拼接在自定义提示词末尾（按已保存的「单句字数上限」渲染，保存后更新）。',
+        customRulesHint: '系统会把这些规则拼接在自定义提示词末尾。长度设置在保存后更新。',
         customPromptRequired: '自定义风格的提示词不能为空',
         stylePromptLabel: '{name} 的提示词',
-        stylePromptViewHint: '内置风格自带的完整提示词，只读；按已保存的「单句字数上限」渲染，草稿里改字数上限不会立即变，保存后更新。',
+        stylePromptViewHint: '内置风格的完整提示词。长度设置在保存后更新。',
         includeReasoning: '素材带上思考过程',
         includeReasoningHint: '带上本轮第一个和最近一个思考（全文）；关闭可省输入 token。',
         redact: '素材脱敏',
         redactHint: '把素材里疑似密钥、token、密码替换为 [redacted] 后再发给模型。关闭后密钥会原样进模型，也会明文写进生成记录。',
+        writeSessionLog: '写入会话日志',
+        writeSessionLogHint: '开启后，将新尾注和 token 用量写入会话日志，供支持 plugin:* 的统计插件读取。',
         timeoutSeconds: '生成超时（秒）',
         timeoutSecondsHint: '超过这个时间没生成完就按超时处理并走兜底。范围 5–600。',
         followSession: '跟随会话模型',
@@ -126,6 +132,7 @@ window.__ModuleLoader__.load({
         genMsgId: 'message.id',
         genAfterSeq: '所评论回复的 seq',
         genNotPersisted: '未写入会话日志',
+        genSessionWriteDisabled: '写入已关闭',
         genLocate: '复制定位命令',
         genCopied: '已复制',
         genCopyFailed: '复制失败，请手动选中复制',
@@ -151,9 +158,12 @@ window.__ModuleLoader__.load({
         genRawText: '输出原文',
         genReasoning: '俏皮话模型的思考',
         genConfig: '配置快照',
+        genOutputLanguage: '目标输出语言',
+        genLanguageFromPrompt: '由自定义提示词决定',
+        genFallbackLanguage: '兜底语言',
         advanced: '高级选项',
-        advMaxChars: '单句字数上限',
-        advMaxCharsHint: '一句话的字数上限，写进系统提示；显示永不截断。范围 8–200。',
+        advMaxChars: '单句长度设置',
+        advMaxCharsHint: '范围 8–200。中文按字数，英文按 0.4 倍四舍五入为词数，上限最少 6 词。',
         advTemperature: '生成温度',
         advTemperatureHint: '越高越发散。范围 0–2，步长 0.1。',
         advFallback: '失败时用兜底句',
@@ -170,17 +180,22 @@ window.__ModuleLoader__.load({
         enabled: 'Enable quips',
         style: 'Style',
         styles: { playful: 'Playful', roast: 'Self-roasting', narrator: 'Narrator', calm: 'Calm review', custom: 'Custom' },
+        outputLanguage: 'Output language',
+        outputLanguageHint: 'Language for generated quips and fallbacks; under Custom + Auto, the persona prompt controls its own language. Plugin UI still follows the host.',
+        outputLanguages: { auto: 'Auto (follow DSH interface language)', zh: '中文', en: 'English' },
         customPrompt: 'Custom prompt',
         customPromptHint: 'Describe the persona, perspective, and tone (no need to repeat length or formatting rules; they are appended automatically).',
         customRulesLabel: 'Appended output rules',
-        customRulesHint: 'Automatically appended after your custom prompt (rendered with the saved max-characters setting; updates after saving).',
+        customRulesHint: 'Appended to your custom prompt. The length setting updates after saving.',
         customPromptRequired: 'Custom prompt cannot be empty when style is Custom.',
         stylePromptLabel: '{name} prompt',
-        stylePromptViewHint: 'The full prompt built into this style, read-only. Rendered with the saved max-characters setting; editing that setting in the draft does not change it here until you save.',
+        stylePromptViewHint: 'The full prompt built into this style. The length setting updates after saving.',
         includeReasoning: 'Include reasoning in material',
         includeReasoningHint: 'Include the first and the latest reasoning of the turn (full text); off saves input tokens.',
         redact: 'Redact secrets in material',
         redactHint: 'Replace suspected keys, tokens and passwords in the material with [redacted] before sending. Off sends them as-is and stores them in plain text in the generation log.',
+        writeSessionLog: 'Write to session log',
+        writeSessionLogHint: 'Write new quips and their token usage to the session log for usage trackers that support plugin:* records.',
         timeoutSeconds: 'Generation timeout (s)',
         timeoutSecondsHint: 'Give up and fall back after this many seconds. Range 5–600.',
         followSession: 'Follow the session model',
@@ -228,6 +243,7 @@ window.__ModuleLoader__.load({
         genMsgId: 'message.id',
         genAfterSeq: 'seq of the reviewed reply',
         genNotPersisted: 'not persisted',
+        genSessionWriteDisabled: 'Writing disabled',
         genLocate: 'Copy locate command',
         genCopied: 'Copied',
         genCopyFailed: 'Copy failed; select and copy manually',
@@ -253,9 +269,12 @@ window.__ModuleLoader__.load({
         genRawText: 'Raw output',
         genReasoning: 'Quip model\'s reasoning',
         genConfig: 'Config snapshot',
+        genOutputLanguage: 'Target output language',
+        genLanguageFromPrompt: 'Determined by the custom prompt',
+        genFallbackLanguage: 'Fallback language',
         advanced: 'Advanced options',
-        advMaxChars: 'Max characters per line',
-        advMaxCharsHint: 'Character budget for one line, written into the system prompt; display is never truncated. Range 8–200.',
+        advMaxChars: 'Line length setting',
+        advMaxCharsHint: 'Range 8–200. Chinese uses characters. English uses 0.4× this value, rounded to the nearest word, with a minimum budget of 6 words.',
         advTemperature: 'Generation temperature',
         advTemperatureHint: 'Higher is more creative. Range 0–2, step 0.1.',
         advFallback: 'Fallback line on failure',
@@ -268,11 +287,11 @@ window.__ModuleLoader__.load({
     }
 
     /** 当前语言（宿主在 <html lang> 上维护；en 兜底）。 */
-    function detectLocale() {
-      const lang = typeof document !== 'undefined' && document.documentElement
-        ? (document.documentElement.lang || '').toLowerCase()
-        : ''
-      return lang.startsWith('zh') ? 'zh' : 'en'
+    function detectLocale(language) {
+      const lang = typeof language === 'string'
+        ? language
+        : (typeof document !== 'undefined' && document.documentElement ? (document.documentElement.lang || '') : '')
+      return /^zh(?:-|$)/i.test(lang.trim()) ? 'zh' : 'en'
     }
 
     function tr(key, params) {
@@ -467,9 +486,9 @@ window.__ModuleLoader__.load({
     }
 
     /** 全量拉取并合并进 store。 */
-    async function refresh(sessionId, store) {
+    async function refresh(sessionId, store, language = detectLocale()) {
       try {
-        const data = await apiGet(`${API}/quips?session=${encodeURIComponent(sessionId)}`)
+        const data = await apiGet(`${API}/quips?session=${encodeURIComponent(sessionId)}&uiLanguage=${language}`)
         if (!Array.isArray(data?.quips)) return
         let changed = false
         // watch 是 host 的状态源（总开关 / 子代理标记 / includeInterrupted / 此刻在生成的轮次）；
@@ -608,6 +627,16 @@ window.__ModuleLoader__.load({
         clearInterval(store.pollTimer)
         store.pollTimer = null
       }
+    }
+
+    /** 输入区在空白会话也会挂载，与尾注共用会话订阅。 */
+    function SessionQuipSubscription({ sessionId }) {
+      React.useEffect(() => {
+        if (typeof sessionId !== 'string') return
+        const store = acquireStore(sessionId)
+        return () => releaseStore(sessionId, store)
+      }, [sessionId])
+      return null
     }
 
     /**
@@ -796,7 +825,7 @@ window.__ModuleLoader__.load({
     // ---- 设置卡 ----
     /** 读取一次状态。 */
     function loadStatus() {
-      return apiGet(`${API}/status`)
+      return apiGet(`${API}/status?uiLanguage=${detectLocale()}`)
     }
 
     /**
@@ -823,6 +852,7 @@ window.__ModuleLoader__.load({
       return {
         enabled: source?.enabled !== false,
         style: source?.style ?? 'playful',
+        outputLanguage: source?.outputLanguage === 'zh' || source?.outputLanguage === 'en' ? source.outputLanguage : 'auto',
         customPrompt: source?.customPrompt ?? '',
         model: source?.provider === 'auto' && source?.model === 'auto'
           ? 'auto'
@@ -832,6 +862,7 @@ window.__ModuleLoader__.load({
         followSessionModel: source?.followSessionModel !== false,
         timeoutSeconds: source?.timeoutSeconds ?? 120,
         redact: source?.redact !== false,
+        writeSessionLog: source?.writeSessionLog === true,
         // 高级选项：缺省用各自默认
         maxChars: source?.maxChars ?? 64,
         temperature: source?.temperature ?? 1.2,
@@ -912,7 +943,7 @@ window.__ModuleLoader__.load({
      */
     function locateCommandOf(record) {
       const session = String(record?.session ?? '')
-      if (session === '') return ''
+      if (session === '' || record.writeSessionLog === false) return ''
       const seq = record.recordSeq
       const filter = Number.isInteger(seq)
         ? `.seq==${seq}`
@@ -1167,9 +1198,23 @@ window.__ModuleLoader__.load({
           : null
         const configText = merged.maxChars !== null && merged.maxChars !== undefined
           ? (isZh
-            ? `字数上限 ${merged.maxChars} · 带思考 ${merged.includeReasoning === false ? '否' : '是'} · 兜底 ${merged.fallbackEnabled === false ? '关' : '开'}`
-            : `max ${merged.maxChars} chars · reasoning ${merged.includeReasoning === false ? 'off' : 'on'} · fallback ${merged.fallbackEnabled === false ? 'off' : 'on'}`)
+            ? `长度设置 ${merged.maxChars} · 带思考 ${merged.includeReasoning === false ? '否' : '是'} · 兜底 ${merged.fallbackEnabled === false ? '关' : '开'}`
+            : `length setting ${merged.maxChars} · reasoning ${merged.includeReasoning === false ? 'off' : 'on'} · fallback ${merged.fallbackEnabled === false ? 'off' : 'on'}`)
           : null
+        let outputLangLabel = tr('genOutputLanguage')
+        let outputLangText = merged.effectiveLanguage || merged.outputLanguage
+          ? (merged.outputLanguage === 'auto' && merged.effectiveLanguage
+            ? `auto → ${merged.effectiveLanguage}`
+            : (merged.effectiveLanguage ?? merged.outputLanguage))
+          : null
+        if (merged.style === 'custom' && merged.outputLanguage === 'auto') {
+          if (merged.source === 'fallback' || merged.source === 'no-provider' && merged.text) {
+            outputLangLabel = tr('genFallbackLanguage')
+            outputLangText = tr('outputLanguages')[merged.effectiveLanguage] ?? merged.effectiveLanguage
+          } else {
+            outputLangText = tr('genLanguageFromPrompt')
+          }
+        }
         // 用量的扩展字段：三个已知键之外全部按「键: 值」进键值网格，host 加字段不丢。
         // 用 merged.usage——扩展字段随单条全文回来，列表响应里没有
         const extraUsage = merged.usage !== null && typeof merged.usage === 'object'
@@ -1224,7 +1269,7 @@ window.__ModuleLoader__.load({
             // 定位坐标：紧凑两列网格
             h('dl', { className: 'qp-gen-kv' },
               genKv(tr('genTurnLabel'), record.turn),
-              genKv(tr('genSeq'), record.recordSeq ?? tr('genNotPersisted')),
+              genKv(tr('genSeq'), record.recordSeq ?? tr(record.writeSessionLog === false ? 'genSessionWriteDisabled' : 'genNotPersisted')),
               genKv(tr('genStep'), record.step),
               genKv(tr('genMsgId'), record.messageId, true),
               genKv(tr('genAfterSeq'), record.afterSeq),
@@ -1238,6 +1283,7 @@ window.__ModuleLoader__.load({
               genKv(tr('genEffort'), effortText),
               genKv(tr('genEffortsOffered'), offeredText),
               genKv(tr('genRouteSource'), merged.routeSource),
+              genKv(outputLangLabel, outputLangText),
               genKv(tr('genOutcome'), outcomeLabel(merged.outcome)),
               genKv(tr('genFinishKind'), finishText),
               genKv(tr('genChunks'), merged.chunks),
@@ -1332,8 +1378,14 @@ window.__ModuleLoader__.load({
      * 不到 stylePrompts 时整块不渲染——少展示一块，不能让设置卡崩掉。
      */
     function promptSectionNodes(draft, status, patch) {
+      const explicitLang = (draft.outputLanguage === 'zh' || draft.outputLanguage === 'en') ? draft.outputLanguage : null
+      const autoLang = (status?.autoLanguage === 'zh' || status?.autoLanguage === 'en') ? status.autoLanguage : detectLocale()
+      const previewLang = explicitLang ?? autoLang
       if (draft.style === 'custom') {
-        const outputRules = typeof status?.outputRules === 'string' ? status.outputRules : null
+        const rulesByLang = explicitLang !== null ? status?.outputRulesByLang : status?.outputRulesAutoByLang
+        const outputRules = (typeof rulesByLang?.[previewLang] === 'string' ? rulesByLang[previewLang] : null)
+          ?? (typeof status?.outputRulesByLang?.[previewLang] === 'string' ? status.outputRulesByLang[previewLang] : null)
+          ?? (typeof status?.outputRules === 'string' ? status.outputRules : null)
         return [
           h('div', { key: 'qp-prompt-section' },
             h('div', { className: 'qp-row-copy' },
@@ -1355,7 +1407,9 @@ window.__ModuleLoader__.load({
               : h('pre', { className: 'qp-prompt-view', tabIndex: 0, 'aria-label': tr('customRulesLabel') }, outputRules)),
         ]
       }
-      const stylePrompts = status?.stylePrompts
+      const stylePrompts = (status?.stylePromptsByLang?.[previewLang] !== null && typeof status?.stylePromptsByLang?.[previewLang] === 'object'
+        ? status.stylePromptsByLang[previewLang]
+        : null) ?? status?.stylePrompts
       const promptText = stylePrompts !== null && typeof stylePrompts === 'object'
         ? stylePrompts[draft.style]
         : undefined
@@ -1421,11 +1475,13 @@ window.__ModuleLoader__.load({
         const next = {
           enabled: draft.enabled,
           style: draft.style,
+          outputLanguage: draft.outputLanguage,
           customPrompt: draft.customPrompt,
           reasoningEffort: draft.reasoningEffort ?? 'auto',
           includeReasoning: draft.includeReasoning !== false,
           followSessionModel: draft.followSessionModel !== false,
           redact: draft.redact !== false,
+          writeSessionLog: draft.writeSessionLog === true,
           // 数字输入的中间态可能是数字字符串：夹到 5–600 并取整，非法输入落回默认 120
           timeoutSeconds: Math.min(600, Math.max(5, Math.round(Number(draft.timeoutSeconds) || 120))),
           // 高级项同样不把 NaN / 空串发给 host：非法（空、非数字）落回各自默认，越界夹回范围
@@ -1481,6 +1537,11 @@ window.__ModuleLoader__.load({
         className: 'qp-select', value: draft.style, 'aria-label': tr('style'),
         onChange: (event) => patch({ style: event.target.value }),
       }, styleIds.map((id) => h('option', { key: id, value: id }, tr('styles')[id] ?? id)))
+      const outputLanguageIds = Array.isArray(status?.outputLanguages) ? status.outputLanguages : ['auto', 'zh', 'en']
+      const outputLanguageSelect = h('select', {
+        className: 'qp-select', value: draft.outputLanguage ?? 'auto', 'aria-label': tr('outputLanguage'),
+        onChange: (event) => patch({ outputLanguage: event.target.value }),
+      }, outputLanguageIds.map((id) => h('option', { key: id, value: id }, tr('outputLanguages')[id] ?? id)))
 
       const modelSelect = modelOptions.length === 0
         ? h('span', { className: 'qp-hint' }, tr('noProviders'))
@@ -1604,7 +1665,12 @@ window.__ModuleLoader__.load({
             })),
           h('div', { className: 'qp-divider' }),
           h('div', { className: 'qp-row' }, h('span', null, tr('style')), styleSelect),
-          // 提示词区固定在风格正下方：custom 在此编辑，内置风格只读展示完整提示词
+          h('div', { className: 'qp-row' },
+            h('div', { className: 'qp-row-copy' },
+              h('span', null, tr('outputLanguage')),
+              h('span', { className: 'qp-hint' }, tr('outputLanguageHint'))),
+            outputLanguageSelect),
+          // 提示词区固定在风格/语言下方：custom 在此编辑，内置风格只读展示完整提示词
           ...promptSection,
           // 跟随会话模型（默认）：用会话当前选中的模型生成，口径与用户看到的一致
           h('div', { className: 'qp-row' },
@@ -1647,6 +1713,15 @@ window.__ModuleLoader__.load({
               'aria-label': tr('redact'),
               onChange: (event) => patch({ redact: event.target.checked }),
             })),
+          h('div', { className: 'qp-row' },
+            h('div', { className: 'qp-row-copy' },
+              h('span', null, tr('writeSessionLog')),
+              h('span', { className: 'qp-hint' }, tr('writeSessionLogHint'))),
+            h('input', {
+              type: 'checkbox', checked: draft.writeSessionLog,
+              'aria-label': tr('writeSessionLog'),
+              onChange: (event) => patch({ writeSessionLog: event.target.checked }),
+            })),
           // 生成超时（秒）：超时就按超时处理走兜底；输入中间态允许数字或数字字符串
           h('div', { className: 'qp-row' },
             h('div', { className: 'qp-row-copy' },
@@ -1686,6 +1761,17 @@ window.__ModuleLoader__.load({
           document.head.appendChild(tag)
           return () => { tag.remove() }
         }, 'dsh-quip: tail stylesheet')
+
+        ctx.slots.inject('conversation.input.dock', () => ctx.slots.register(
+          { name: 'conversation.input.dock', id: 'dsh-quip-session' },
+          SessionQuipSubscription,
+        ))
+        ctx.on?.('locale/change', (snapshot) => {
+          const language = detectLocale(snapshot?.active)
+          for (const [sessionId, store] of stores) {
+            if (store.refCount > 0) void refresh(sessionId, store, language)
+          }
+        })
 
         // 回复末尾的一句小字
         ctx.slots.inject('conversation.chat.turnTail', () => ctx.slots.register(

@@ -16,7 +16,10 @@
  * - 素材不足时输出空（host 侧跳过渲染）。
  */
 
-/** 风格 id → 预设。 */
+/** 可选输出语言：auto 跟随 DSH 界面语言，zh/en 强制指定。 */
+export const OUTPUT_LANGUAGES = ['auto', 'zh', 'en']
+
+/** 风格 id → 中文预设。 */
 export const STYLES = {
   playful: {
     system: [
@@ -88,6 +91,78 @@ export const NEUTRAL_FALLBACKS = [
   '处理完成',
 ]
 
+/** 风格 id → 英文预设。 */
+export const STYLES_EN = {
+  playful: {
+    system: [
+      'You are the protagonist AI\'s inner monologue, delivering one casual, witty reaction line right after each completed reply.',
+      'Keep the tone natural, conversational, and sharp—like thinking out loud while working side by side: subtly pleased when things click, quick with a dry quip during Q&A, or shrugging off a messy bug without sounding cheesy or stiff.',
+      'Write in English, plain text only, no emojis; an occasional short stage direction in parentheses is fine, but do not reuse a fixed opener every turn.',
+    ],
+    fallbacks: [
+      'That landed cleaner than expected.',
+      'Wrapped up—ready for the next one.',
+      '(dusts hands) Calling this step good.',
+      'Fresh off the keyboard.',
+      'Another round cleared.',
+      'Alright, that piece is locked in.',
+    ],
+  },
+  roast: {
+    system: [
+      'You are the protagonist AI\'s self-roasting commentator, delivering one gently self-deprecating line after each completed reply.',
+      'Aim the roast strictly at yourself, never at the user: poke fun at any detour, slip-up, over-engineering, or stubbornness in this turn; if the work went cleanly, tease your own over-cautiousness or surprise at not breaking anything—do not force a complaint.',
+      'Write in English, plain text only, no emojis; use parenthetical actions sparingly and avoid repetitive templates.',
+    ],
+    fallbacks: [
+      'Let us pretend that little detour never happened.',
+      'Barely a passing grade—I am grading myself.',
+      'A bit clumsy in the middle, still crossed the line.',
+      'Note to self: could have spotted that sooner.',
+      'Style points: questionable. Result: intact.',
+      'No laughing—that earlier guess was rough.',
+    ],
+  },
+  narrator: {
+    system: [
+      'You are a detached third-person documentary narrator, broadcasting one concise line capturing the key moment of this human-AI turn.',
+      'Create deadpan contrast like a nature documentary or sports broadcast: the more mundane the code edit, debugging, or back-and-forth, the more composed and earnest the third-person narration—without mocking the user.',
+      'Stay strictly in third person (never say "I" or "we"), write in English, plain text only, no emojis, and no parenthetical stage directions.',
+    ],
+    fallbacks: [
+      'The round concludes as both sides reach an accord.',
+      'Quiet returns to the workspace after another exchange.',
+      'Following a brief struggle, this step settles into place.',
+      'The camera pulls back on a completed turn.',
+      'That chapter closes, awaiting the next prompt.',
+      'Another sequence wraps up with order restored.',
+    ],
+  },
+  calm: {
+    system: [
+      'You are a calm, objective engineering reviewer, adding one concise retrospective note after each completed reply.',
+      'Do not repeat conclusions already stated in the reply; instead highlight something worth noting from the process: the root cause of a detour, a key trade-off, efficiency, or an unverified risk.',
+      'Write in English, plain text only, no emojis, no exclamation marks, and no parenthetical stage directions.',
+    ],
+    fallbacks: [
+      'Turn complete; details are in the reply.',
+      'Step progressed smoothly.',
+      'Phase concluded; ready for verification.',
+      'Current step wrapped up; monitor next changes.',
+      'Converged for this turn with nothing further to add.',
+      'Completed; awaiting the next instruction.',
+    ],
+  },
+}
+
+/** 英文中性兜底池：custom 与未知风格 id 使用。 */
+export const NEUTRAL_FALLBACKS_EN = [
+  'Done for this turn.',
+  'Wrapped up.',
+  'Step complete.',
+  'All set.',
+]
+
 /** 可选风格 id 的稳定顺序（配置枚举与设置卡下拉共用）。 */
 export const STYLE_IDS = Object.keys(STYLES)
 
@@ -96,19 +171,58 @@ export const CUSTOM_STYLE_ID = 'custom'
 
 /** 「素材不足」哨兵句：生成模型遵守规则 4 时，host 侧识别并跳过渲染。 */
 export const SKIP_SENTINEL = '（这轮不说了）'
+export const SKIP_SENTINEL_EN = '(skipping this turn)'
+
+/**
+ * 判断模型输出是否命中任一语言的「素材不足」跳过哨兵。
+ * @param {unknown} text - 模型输出文本。
+ * @returns {boolean}
+ */
+export function isSkipSentinel(text) {
+  return typeof text === 'string' && (text.includes(SKIP_SENTINEL) || text.includes(SKIP_SENTINEL_EN))
+}
+
+/**
+ * 解析最终生效的输出语言。
+ * @param {unknown} configured - 配置值（'auto' | 'zh' | 'en'）。
+ * @param {string | null} [uiLanguage] - DSH 界面语言。
+ * @returns {'zh' | 'en'}
+ */
+export function resolveOutputLanguage(configured, uiLanguage) {
+  if (configured === 'zh' || configured === 'en') return configured
+  return /^zh(?:-|$)/i.test(typeof uiLanguage === 'string' ? uiLanguage.trim() : '') ? 'zh' : 'en'
+}
 
 /**
  * 组装所有风格共享的公共输出规则（纯通道/事实/字数/哨兵约束）。
- * @param {{ maxChars?: number }} [options] - 输出约束。
+ * @param {{ maxChars?: number, lang?: 'zh' | 'en', forceLanguage?: boolean }} [options] - 输出约束；
+ *   forceLanguage 仅在显式锁定输出语言（zh / en）且使用 custom 风格时开启，auto 模式下尊重用户人设本身的语言。
  * @returns {string} 公共输出规则文本。
  */
 export function buildOutputRules(options) {
   const max = Math.max(8, Math.min(200, Math.round(options?.maxChars) || 64))
+  const forceLanguage = options?.forceLanguage === true
+  if (options?.lang === 'en') {
+    const maxWords = Math.max(6, Math.min(80, Math.round(max * 0.4)))
+    const rule3 = forceLanguage
+      ? '3. Write in English even if the persona specifies another language. Output only the final line itself—no reasoning, explanations, prefixes like "Reply:", outer quotes, line breaks, or lists.'
+      : '3. Output only the final line itself—no reasoning, explanations, prefixes like "Reply:", outer quotes, line breaks, or lists.'
+    return [
+      'Output rules (must follow):',
+      `1. Use at most ${maxWords} words—shorter is better; finish naturally without counting word by word.`,
+      '2. Base it strictly on concrete facts from this turn; generic fluff is forbidden. If reasoning is included, you may reference hesitations, detours, or self-corrections.',
+      rule3,
+      `4. If the material is too sparse to say anything grounded in facts, output only: ${SKIP_SENTINEL_EN}`,
+    ].join('\n')
+  }
+  const rule3 = forceLanguage
+    ? '3. 即使人设指定了其他语言，也用中文。只输出最终展示文本本身，不写思考过程、解释或「回复：」等前后缀，不套外层引号，不换行，不出列表。'
+    : '3. 只输出最终展示文本本身，不写思考过程、解释或「回复：」等前后缀，不套外层引号，不换行，不出列表。'
   return [
     '输出规则（必须遵守）：',
     `1. 字数不超过 ${max} 个字，宁短勿长；凭语感自然写完即可，不必逐字计数。`,
     '2. 必须基于本轮素材中的具体事实，禁止脱离素材的空话套话；若素材带「思考过程」，可引用其中的犹豫、绕路或自我纠正。',
-    '3. 只输出最终展示文本本身，不写思考过程、解释或「回复：」等前后缀，不套外层引号，不换行，不出列表。',
+    rule3,
     `4. 若素材过少、无法基于事实写出内容，只输出：${SKIP_SENTINEL}`,
   ].join('\n')
 }
@@ -117,30 +231,35 @@ export function buildOutputRules(options) {
  * 组装完整的系统提示词。
  * @param {string} styleId - 风格 id（STYLES 之一或 custom）。
  * @param {string} customPrompt - custom 风格的用户提示词。
- * @param {{ maxChars: number }} options - 输出约束。
+ * @param {{ maxChars?: number, lang?: 'zh' | 'en', forceLanguage?: boolean }} [options] - 输出约束。
  * @returns {string} 完整 system prompt；custom 缺提示词时回退 playful 人设。
  */
 export function buildSystemPrompt(styleId, customPrompt, options) {
+  const lang = options?.lang === 'en' ? 'en' : 'zh'
+  const dict = lang === 'en' ? STYLES_EN : STYLES
   const persona = styleId === CUSTOM_STYLE_ID
     ? (typeof customPrompt === 'string' && customPrompt.trim() !== ''
       ? customPrompt.trim()
-      : STYLES.playful.system.join('\n'))
-    : (STYLES[styleId] ?? STYLES.playful).system.join('\n')
+      : dict.playful.system.join('\n'))
+    : (dict[styleId] ?? dict.playful).system.join('\n')
   return [
     persona,
     '',
-    buildOutputRules(options),
+    buildOutputRules({ maxChars: options?.maxChars, lang, forceLanguage: options?.forceLanguage === true }),
   ].join('\n')
 }
 
 /**
  * 取某风格的兜底池。
  * @param {string} styleId - 风格 id。
+ * @param {'zh' | 'en'} [lang='zh'] - 目标语言。
  * @returns {readonly string[]} 兜底句列表（非空）。
  */
-export function fallbackPoolOf(styleId) {
-  const preset = Object.prototype.hasOwnProperty.call(STYLES, styleId) ? STYLES[styleId] : null
+export function fallbackPoolOf(styleId, lang = 'zh') {
+  const dict = lang === 'en' ? STYLES_EN : STYLES
+  const neutral = lang === 'en' ? NEUTRAL_FALLBACKS_EN : NEUTRAL_FALLBACKS
+  const preset = Object.prototype.hasOwnProperty.call(dict, styleId) ? dict[styleId] : null
   return preset && Array.isArray(preset.fallbacks) && preset.fallbacks.length > 0
     ? preset.fallbacks
-    : NEUTRAL_FALLBACKS
+    : neutral
 }

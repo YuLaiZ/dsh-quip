@@ -61,6 +61,8 @@ const liveSessions = new Map()
 let sessionQueryReads = 0
 /** POST /config 走到的编辑函数（fn(current) 的返回值），验证写回路径。 */
 const configEdits = []
+let localePreference = 'zh'
+let settingsDescribeThrows = false
 
 const okStream = (text) => (async function* () {
   for (const piece of text.match(/./gu) ?? []) {
@@ -161,6 +163,12 @@ const ctx = {
           yield { type: 'finish', reason: { kind: 'stop' } }
         })()
       }
+      if (streamMode === 'skipEn') {
+        return (async function* () {
+          yield { type: 'text-delta', index: 0, text: '(skipping this turn)' }
+          yield { type: 'finish', reason: { kind: 'stop' } }
+        })()
+      }
       if (streamMode === 'reasoning') {
         return (async function* () {
           yield { type: 'reasoning-delta', index: 0, text: '先想想' }
@@ -229,6 +237,14 @@ const ctx = {
     if (name === 'configEditor') {
       // /config 写回：edit 收到 entry 与 fn(current)，fn 的返回值就是新配置
       return { edit: async (_entry, fn) => { configEdits.push(fn(config)) } }
+    }
+    if (name === 'settings') {
+      return {
+        describe: () => {
+          if (settingsDescribeThrows) throw new Error('settings service unavailable')
+          return [{ ns: 'locale', value: { preference: localePreference } }]
+        },
+      }
     }
     return undefined
   },
@@ -357,11 +373,12 @@ const modelLiveEvents = [
 let volatileSubagentHeader = { origin: 'subagent', delegationDepth: 1 }
 function logFixtureOf(id) {
   if (id === 'session-fresh') return { events: [] }
+  if (id === 'session-lang-auto') return { events: [], session: { origin: null, delegationDepth: 0 } }
   if (id === 'session-dedupe') return { events: dedupeEvents }
   if (id === 'session-reload') return { events: reloadEvents }
   // 主流程会话：日志 = 冷读夹具 + 本会话实时写进假写入器的 record。真实宿主里实时
   // 俏皮话同样落进会话日志——/quips 的补读按这份快照替换缓存时不会丢实时条目
-  if (id === 'session-test-1') {
+  if (id === 'session-test-1' || id === 'session-write-toggle') {
     return {
       events: [
         ...coldLogEvents,
@@ -409,6 +426,7 @@ function logFixtureOf(id) {
 const config = {
   enabled: true, style: 'playful', customPrompt: '', followSessionModel: false, provider: 'auto', model: 'auto', reasoningEffort: 'auto',
   maxChars: 40, temperature: 1.2, includeInterrupted: false, includeReasoning: true, fallback: true, historyPerSession: 32,
+  writeSessionLog: true,
 }
 
 // ---- 纯函数单元测试 ----
@@ -718,11 +736,11 @@ assert.equal(routes.get('/api/quip/v1/status').auth, 'anonymous')
 // 的兜底值一一对应）。host 不另抄常量表，接口数据直接来自 Config({})；
 // 这里先锁死 Config({}) 的行为本身，再断言接口字段
 const schemaDefaults = {
-  enabled: true, style: 'playful', customPrompt: '', followSessionModel: true,
+  enabled: true, style: 'playful', outputLanguage: 'auto', customPrompt: '', followSessionModel: true,
   provider: 'auto', model: 'auto', reasoningEffort: 'auto',
   maxChars: 64, temperature: 1.2, timeoutSeconds: 120,
   includeInterrupted: false, includeReasoning: true, redact: true,
-  fallback: true, historyPerSession: 32,
+  fallback: true, historyPerSession: 32, writeSessionLog: false,
 }
 {
   const raw = Config({})
@@ -755,6 +773,13 @@ const schemaDefaults = {
   assert.deepEqual(Object.keys(body.stylePrompts).sort(), [...STYLE_IDS].sort(), 'stylePrompts covers exactly the built-in styles')
   assert.equal('custom' in body.stylePrompts, false, 'stylePrompts excludes custom: its prompt is the user-edited config itself')
   assert.equal(body.outputRules, buildOutputRules({ maxChars: body.config.maxChars }), 'status carries outputRules rendered at the current maxChars')
+  assert.deepEqual(body.outputLanguages, ['auto', 'zh', 'en'], 'status carries supported outputLanguages')
+  assert.equal(body.autoLanguage, 'zh', 'status exposes resolved autoLanguage')
+  assert.ok(body.stylePromptsByLang?.zh && body.stylePromptsByLang?.en, 'status carries bilingual stylePromptsByLang')
+  assert.equal(body.outputRulesByLang?.en, buildOutputRules({ maxChars: body.config.maxChars, lang: 'en', forceLanguage: true }), 'status carries forced English outputRulesByLang')
+  assert.equal(body.outputRulesByLang?.zh, buildOutputRules({ maxChars: body.config.maxChars, lang: 'zh', forceLanguage: true }), 'status carries forced Chinese outputRulesByLang')
+  assert.equal(body.outputRulesAutoByLang?.en, buildOutputRules({ maxChars: body.config.maxChars, lang: 'en', forceLanguage: false }), 'status carries non-forced English outputRulesAutoByLang')
+  assert.equal(body.outputRulesAutoByLang?.zh, buildOutputRules({ maxChars: body.config.maxChars, lang: 'zh', forceLanguage: false }), 'status carries non-forced Chinese outputRulesAutoByLang')
   // 口径要对「误带用户提示词」敏感：内置风格的提示词必须以空 customPrompt 组装，
   // 即便配置里的 customPrompt 是非空的用户文案也不得混进去
   config.customPrompt = '用户自定义提示词XYZ'
@@ -2131,6 +2156,203 @@ const runTurnOn = async (sess, turn, userText) => {
   assert.equal(tb.failure?.code, 'session-disposed', 'dispose-late: the hanging generation keeps the dispose failure code')
 }
 
+
+// ---- 批次 H：outputLanguage（auto / zh / en）与 /config 校验 ----
+{
+  // /config 校验 outputLanguage 非法值返回 400，合法值正常保存
+  {
+    const editsBefore = configEdits.length
+    const resBad = await postConfig({ config: { outputLanguage: 'fr' } })
+    assert.equal(resBad.status, 400, 'invalid outputLanguage is rejected with 400')
+    assert.equal(configEdits.length, editsBefore, 'invalid outputLanguage does not call configEditor')
+  }
+  {
+    const editsBefore = configEdits.length
+    const resOk = await postConfig({ config: { outputLanguage: 'en' } })
+    assert.equal(resOk.status, 200, 'valid outputLanguage en saves cleanly')
+    assert.equal(configEdits.length, editsBefore + 1, 'valid outputLanguage commits via configEditor')
+    assert.equal(configEdits.at(-1).outputLanguage, 'en', 'configEditor receives outputLanguage en')
+  }
+
+  // 1) outputLanguage: 'en' 强制英文：英文提示词 + 英文素材 + 记录 outputLanguage/effectiveLanguage
+  streamMode = 'ok'
+  config.outputLanguage = 'en'
+  const sessEn = { id: 'session-lang-en', header: { origin: null, delegationDepth: 0 } }
+  emit({ type: 'turn/start', time: Date.now() - 1000, data: { turn: 270 }, seq: 9270 }, sessEn)
+  emit({ type: 'user/message', time: Date.now() - 800, data: { source: { kind: 'user' }, content: [{ type: 'text', text: '即使我用中文提问，也请输出英文尾注' }] }, seq: 9270.1 }, sessEn)
+  emit({ type: 'assistant/message', time: Date.now() - 400, data: { turn: 270, step: 1, message: { id: 'm-lang-en', source: { kind: 'model', provider: 'p', model: 'm' }, content: [{ type: 'text', text: '好的，已经改好了。' }] } }, seq: 9270.2 }, sessEn)
+  emit({ type: 'turn/end', time: Date.now(), data: { turn: 270, reason: { kind: 'completed' } }, seq: 9270.3 }, sessEn)
+  await wait(120)
+  const tEn = await fullTraceOf(270, 'session-lang-en')
+  assert.ok(tEn.systemPrompt.includes('Write in English'), 'forced en uses English system prompt even on Chinese turn')
+  assert.ok(tEn.material.includes('[User message]'), 'forced en uses English material headings')
+  assert.equal(tEn.outputLanguage, 'en', 'trace records configured outputLanguage')
+  assert.equal(tEn.effectiveLanguage, 'en', 'trace records resolved effectiveLanguage')
+
+  // 2) outputLanguage: 'en' 下英文跳过哨兵生效、错误时落英文兜底池
+  streamMode = 'skipEn'
+  emit({ type: 'turn/start', time: Date.now() - 500, data: { turn: 271 }, seq: 9271 }, sessEn)
+  emit({ type: 'user/message', time: Date.now() - 400, data: { source: { kind: 'user' }, content: [{ type: 'text', text: 'hi' }] }, seq: 9271.1 }, sessEn)
+  emit({ type: 'turn/end', time: Date.now(), data: { turn: 271, reason: { kind: 'completed' } }, seq: 9271.2 }, sessEn)
+  await wait(120)
+  const tSkipEn = await fullTraceOf(271, 'session-lang-en')
+  assert.equal(tSkipEn.outcome, 'skip', 'English skip sentinel yields outcome skip')
+
+  streamMode = 'fail'
+  emit({ type: 'turn/start', time: Date.now() - 500, data: { turn: 272 }, seq: 9272 }, sessEn)
+  emit({ type: 'user/message', time: Date.now() - 400, data: { source: { kind: 'user' }, content: [{ type: 'text', text: 'Trigger fallback' }] }, seq: 9272.1 }, sessEn)
+  emit({ type: 'turn/end', time: Date.now(), data: { turn: 272, reason: { kind: 'completed' } }, seq: 9272.2 }, sessEn)
+  await wait(120)
+  const tFbEn = await fullTraceOf(272, 'session-lang-en')
+  assert.equal(tFbEn.source, 'fallback', 'error under forced en falls back')
+  assert.equal(/[\u4e00-\u9fff]/.test(tFbEn.text), false, 'English fallback line contains no Chinese characters')
+
+  // 3) 冷会话在首轮前上报。DSH 显式偏好优先，未设置时按会话隔离。
+  streamMode = 'ok'
+  config.outputLanguage = 'auto'
+  const sessAuto = { id: 'session-lang-auto', header: { origin: null, delegationDepth: 0 } }
+  const quipsRes = makeRes()
+  await routes.get('/api/quip/v1/quips').handler({
+    url: '/api/quip/v1/quips?session=session-lang-auto&uiLanguage=zh',
+  }, quipsRes)
+  assert.equal(quipsRes.statusCode, 200)
+  const sessOther = { id: 'session-lang-other', header: { origin: null, delegationDepth: 0 } }
+  liveSessions.set(sessOther.id, sessOther)
+  await routes.get('/api/quip/v1/quips').handler({
+    url: '/api/quip/v1/quips?session=session-lang-other&uiLanguage=en',
+  }, makeRes())
+  liveSessions.set(sessAuto.id, sessAuto)
+  localePreference = 'ja'
+  await runTurnOn(sessAuto, 273, '请检查一下路由中间件')
+  const tAutoEn = await fullTraceOf(273, sessAuto.id)
+  assert.equal(tAutoEn.outputLanguage, 'auto')
+  assert.equal(tAutoEn.effectiveLanguage, 'en', 'configured Japanese UI resolves to en despite Chinese material and client fallback')
+  assert.ok(tAutoEn.systemPrompt.includes('Write in English'), 'auto sends the English system prompt')
+  const statusRes = makeRes()
+  await routes.get('/api/quip/v1/status').handler({ url: '/api/quip/v1/status?uiLanguage=zh' }, statusRes)
+  assert.equal(JSON.parse(statusRes.body).stylePrompts.playful, tAutoEn.systemPrompt, 'status uses the configured Host language too')
+
+  localePreference = 'zh-CN'
+  await runTurnOn(sessAuto, 274, 'Please inspect the routing middleware')
+  const tAutoZh = await fullTraceOf(274, sessAuto.id)
+  assert.equal(tAutoZh.effectiveLanguage, 'zh', 'auto follows the changed Host language')
+  assert.ok(tAutoZh.systemPrompt.includes('中文为主'), 'auto sends the Chinese system prompt')
+
+  localePreference = undefined
+  await runTurnOn(sessAuto, 275, 'Please inspect the routing middleware')
+  assert.equal((await fullTraceOf(275, sessAuto.id)).effectiveLanguage, 'zh', 'auto falls back to the active client language')
+
+  // 3b) 未设置显式偏好时，新会话只使用自己的语言上报，设置预览按当前请求渲染。
+  try {
+    for (const [turnNo, pref] of [[276, 'system'], [277, 'auto'], [278, '   ']]) {
+      localePreference = pref
+      const freshSess = { id: `session-lang-fresh-${turnNo}`, header: { origin: null, delegationDepth: 0 } }
+      await runTurnOn(freshSess, turnNo, 'Check fallback on non-explicit preference')
+      assert.equal((await fullTraceOf(turnNo, freshSess.id)).effectiveLanguage, 'en', `preference=${JSON.stringify(pref)} does not borrow another session's language`)
+    }
+    settingsDescribeThrows = true
+    const errStatus = makeRes()
+    await routes.get('/api/quip/v1/status').handler({ url: '/api/quip/v1/status?uiLanguage=en' }, errStatus)
+    assert.equal(errStatus.statusCode, 200, 'status survives settings.describe throwing')
+    assert.equal(JSON.parse(errStatus.body).autoLanguage, 'en', 'status previews its request language when settings.describe throws')
+    await runTurnOn(sessAuto, 279, 'Check settings.describe throw resilience')
+    assert.equal((await fullTraceOf(279, sessAuto.id)).effectiveLanguage, 'zh', 'generate survives settings.describe throwing')
+    settingsDescribeThrows = false
+
+    // 4) custom 风格：auto 不强行覆盖人设语言（支持日语等其他语言）；显式选 en 则附加语言覆盖规则且与预览一致。
+    localePreference = 'zh'
+    config.style = 'custom'
+    config.customPrompt = '日本語で短く一言だけコメントして。'
+    config.outputLanguage = 'auto'
+    const customAutoStatus = makeRes()
+    await routes.get('/api/quip/v1/status').handler({}, customAutoStatus)
+    await runTurnOn(sessAuto, 280, '请检查一下登录页')
+    const rulesAutoZh = JSON.parse(customAutoStatus.body).outputRulesAutoByLang.zh
+    assert.ok(!rulesAutoZh.includes('即使人设指定了其他语言'), 'custom + auto output rules do not override persona language')
+    assert.equal(generatedCalls.at(-1).system, `${config.customPrompt}\n\n${rulesAutoZh}`, 'custom + auto sends non-overriding output rules')
+
+    config.customPrompt = '用中文，以值班工程师的口吻写一句。'
+    config.outputLanguage = 'en'
+    const customStatus = makeRes()
+    await routes.get('/api/quip/v1/status').handler({}, customStatus)
+    await runTurnOn(sessEn, 281, '请检查一下登录页')
+    const rulesEn = JSON.parse(customStatus.body).outputRulesByLang.en
+    assert.ok(rulesEn.includes('Write in English even if the persona specifies another language'))
+    assert.equal(generatedCalls.at(-1).system, `${config.customPrompt}\n\n${rulesEn}`)
+  } finally {
+    settingsDescribeThrows = false
+    localePreference = 'zh'
+    config.style = 'playful'
+    config.customPrompt = ''
+    config.outputLanguage = 'auto'
+    liveSessions.delete(sessAuto.id)
+    liveSessions.delete(sessOther.id)
+  }
+}
+
+
+// ---- 写入会话日志默认关闭，实时与冷读的尾注仍由插件提供 ----
+{
+  const sess = { id: 'session-write-toggle', header: { origin: null, delegationDepth: 0 } }
+  const before = fakeSession.calls.length
+  const watcher = attachWatcher(sess.id)
+  const getQuips = async () => {
+    const res = makeRes()
+    await routes.get('/api/quip/v1/quips').handler({ url: `/api/quip/v1/quips?session=${sess.id}` }, res)
+    return JSON.parse(res.body).quips
+  }
+  try {
+    streamMode = 'ok'
+    delete config.writeSessionLog
+    const status = makeRes()
+    await routes.get('/api/quip/v1/status').handler({}, status)
+    assert.equal(JSON.parse(status.body).config.writeSessionLog, false, 'existing configs without the setting default to off')
+    const health = makeRes()
+    await routes.get('/api/quip/v1/health').handler({}, health)
+    const healthBody = JSON.parse(health.body)
+    assert.equal(healthBody.persistence.enabled, false, 'diagnostics expose the configured write mode')
+    assert.equal(healthBody.persistence.ok, true, 'health stays ok when session log writing is disabled')
+
+    await runTurnOn(sess, 282, '写入关闭时生成尾注')
+    const trace = await fullTraceOf(282, sess.id)
+    assert.equal(trace.writeSessionLog, false)
+    assert.equal(trace.recordSeq, null)
+    assert.equal(trace.timing.persistMs, null)
+    assert.equal(trace.usage.totalTokens, 333, 'local generation still records usage')
+    assert.equal(fakeSession.calls.length, before, 'the session writer is skipped')
+    const frames = dataFramesOf(watcher)
+    assert.equal(frames.find((frame) => frame.turn === 282 && frame.text)?.text, trace.text, 'SSE still carries the visible quip')
+    assert.equal(frames.some((frame) => frame.turn === 282 && frame.state === 'done'), false, 'a quip frame is already terminal')
+    assert.equal((await getQuips()).find((quip) => quip.turn === 282)?.text, trace.text, 'initial cache refill preserves the local quip')
+    disposeSession(sess)
+    assert.equal((await getQuips()).find((quip) => quip.turn === 282)?.text, trace.text, 'cold read restores local quips beside old session records')
+
+    assert.equal((await postConfig({ writeSessionLog: 'true' })).status, 400)
+    assert.equal((await postConfig({ writeSessionLog: true })).status, 200)
+    config.writeSessionLog = configEdits.at(-1).writeSessionLog
+    await runTurnOn(sess, 283, '写入开启时生成尾注')
+    const written = fakeSession.calls.at(-1)
+    assert.equal(fakeSession.calls.length, before + 1)
+    assert.equal(written.type, 'plugin:dsh-quip/quip')
+    assert.equal(written.data.turn, 283)
+    assert.deepEqual(written.data.usage, { inputTokens: 321, outputTokens: 12, totalTokens: 333 })
+    assert.equal(written.data.request.provider, 'deepseek')
+    const newTrace = await fullTraceOf(283, sess.id)
+    assert.equal(newTrace.writeSessionLog, true)
+    assert.equal(newTrace.recordSeq, before + 1)
+
+    assert.equal((await postConfig({ writeSessionLog: false })).status, 200)
+    config.writeSessionLog = configEdits.at(-1).writeSessionLog
+    await runTurnOn(sess, 284, '再次关闭写入')
+    assert.equal(fakeSession.calls.length, before + 1)
+    disposeSession(sess)
+    const restored = await getQuips()
+    assert.deepEqual(restored.map((quip) => quip.turn).filter((turn) => turn >= 282).sort((a, b) => a - b), [282, 283, 284],
+      'cold read merges local and session entries after switching modes')
+  } finally {
+    config.writeSessionLog = true
+  }
+}
 
 console.log('host mock integration smoke: ALL OK')
 process.exit(0)

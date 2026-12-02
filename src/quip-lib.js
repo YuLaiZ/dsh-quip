@@ -297,25 +297,54 @@ export function materialWorthQuip(material) {
     || material.firstReasoning !== null || material.toolCalls > 0
 }
 
-/** 「第 N 步：正文」；没有步号时只有正文。 */
-function stepLabel(step, text) {
-  return step === null ? text : `第 ${step} 步：${text}`
+/** 「第 N 步：正文」或「Step N: text」；没有步号时只有正文。 */
+function stepLabel(step, text, lang = 'zh') {
+  if (step === null) return text
+  return lang === 'en' ? `Step ${step}: ${text}` : `第 ${step} 步：${text}`
 }
 
 /**
  * 把素材渲染成给生成模型的用户消息正文。各段逐字原样，不做任何截断。
  * @param {ReturnType<freshTurnMaterial>} material - 折叠后的素材。
- * @param {{ includeReasoning?: boolean, appendix?: string }} [options] - includeReasoning：是否带上
+ * @param {{ includeReasoning?: boolean, appendix?: string, lang?: 'zh' | 'en' }} [options] - includeReasoning：是否带上
  *   思考过程（首尾两条全文）；appendix：附加在思考过程之后、固定指令行之前的补充段（如本会话
- *   最近用过的俏皮话），空串或非字符串不追加——素材始终保持「内容 → 指令」的收尾结构。
+ *   最近用过的俏皮话），空串或非字符串不追加——素材始终保持「内容 → 指令」的收尾结构；lang：标签语言。
  * @returns {string} 素材正文。
  */
 export function renderMaterial(material, options = {}) {
+  const lang = options.lang === 'en' ? 'en' : 'zh'
   const lines = []
+  if (lang === 'en') {
+    lines.push(`[User message]\n${material.userText === '' ? '(no text, possibly a command or attachment)' : material.userText}`)
+    const reply = material.assistantSteps.length === 0
+      ? '(no visible text output)'
+      : material.assistantSteps.map((item) => stepLabel(item.step, item.text, 'en')).join('\n')
+    lines.push(`[Assistant reply]\n${reply}`)
+    const tools = material.toolCalls === 0
+      ? '(none)'
+      : `${material.toolCalls} total: ${[...material.toolCounts].map(([name, count]) => `${name}×${count}`).join(', ')}`
+    lines.push(`[Tools used] ${tools}`)
+    const endedAt = material.endedAt > 0 ? material.endedAt : Date.now()
+    const seconds = material.startedAt > 0 ? Math.max(1, Math.round((endedAt - material.startedAt) / 1000)) : 0
+    lines.push(`[Turn duration] ~${seconds}s, ${material.steps} model step(s), end reason: ${material.endedReason || 'completed'}`)
+    if (options.includeReasoning !== false) {
+      const first = material.firstReasoning
+      const last = material.lastReasoning
+      const body = first === null
+        ? '(no reasoning in this turn)'
+        : (first === last ? stepLabel(first.step, first.text, 'en') : `${stepLabel(first.step, first.text, 'en')}\n${stepLabel(last.step, last.text, 'en')}`)
+      lines.push(`[Assistant reasoning (internal hesitations, detours, and self-corrections; available as reference)]\n${body}`)
+    }
+    if (typeof options.appendix === 'string' && options.appendix !== '') {
+      lines.push(options.appendix)
+    }
+    lines.push('Based on the material above, follow the system instructions and output the final line.')
+    return lines.join('\n\n')
+  }
   lines.push(`【本轮用户发言】\n${material.userText === '' ? '（无文本，可能是命令或附件触发）' : material.userText}`)
   const reply = material.assistantSteps.length === 0
     ? '（无可见文本输出）'
-    : material.assistantSteps.map((item) => stepLabel(item.step, item.text)).join('\n')
+    : material.assistantSteps.map((item) => stepLabel(item.step, item.text, 'zh')).join('\n')
   lines.push(`【本轮助手回复】\n${reply}`)
   const tools = material.toolCalls === 0
     ? '（未调用工具）'
@@ -330,7 +359,7 @@ export function renderMaterial(material, options = {}) {
     const last = material.lastReasoning
     const body = first === null
       ? '（本轮无思考过程）'
-      : (first === last ? stepLabel(first.step, first.text) : `${stepLabel(first.step, first.text)}\n${stepLabel(last.step, last.text)}`)
+      : (first === last ? stepLabel(first.step, first.text, 'zh') : `${stepLabel(first.step, first.text, 'zh')}\n${stepLabel(last.step, last.text, 'zh')}`)
     lines.push(`【本轮助手思考过程（模型内心的犹豫、绕路与自我纠正；可作为素材引用）】\n${body}`)
   }
   if (typeof options.appendix === 'string' && options.appendix !== '') {

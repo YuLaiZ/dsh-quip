@@ -6,6 +6,13 @@
  */
 import assert from 'node:assert/strict'
 import { redactSecrets, freshTurnMaterial, foldEvent, renderMaterial } from '../src/quip-lib.js'
+import {
+  buildOutputRules,
+  buildSystemPrompt,
+  fallbackPoolOf,
+  isSkipSentinel,
+  resolveOutputLanguage,
+} from '../src/styles.js'
 
 // ---- 必须脱敏 + 幂等：期望输出按「键 + 原分隔符 + [redacted]」或整串 [redacted] ----
 const redactCases = [
@@ -159,6 +166,47 @@ assert.equal(redactSecrets(123), '', '非字符串入参返回空串')
   const material = freshTurnMaterial()
   foldEvent(material, { type: 'turn/end', seq: 1, data: { turn: 1, reason: { kind: 'completed' } } })
   assert.ok(material.endedAt > 0, 'turn/end 缺 time 时 endedAt 回落到当前时刻')
+}
+{
+  // 英文素材渲染、界面语言映射及双语提示词、兜底池与跳过哨兵。
+  const material = freshTurnMaterial()
+  const startedAt = 1_700_000_000_000
+  foldEvent(material, { type: 'turn/start', seq: 1, time: startedAt, data: { turn: 1 } })
+  foldEvent(material, {
+    type: 'user/message', seq: 2, time: startedAt + 100,
+    data: { source: { kind: 'user' }, content: [{ type: 'text', text: 'Please fix the login scrollbar' }] },
+  })
+  foldEvent(material, {
+    type: 'assistant/message', seq: 3, time: startedAt + 2_000,
+    data: { turn: 1, step: 1, message: { id: 'asst-en', source: { kind: 'model', provider: 'p', model: 'm' }, content: [{ type: 'text', text: 'Updated CSS overflow rules.' }] } },
+  })
+  foldEvent(material, { type: 'turn/end', seq: 4, time: startedAt + 3_000, data: { turn: 1, reason: { kind: 'completed' } } })
+  const renderedEn = renderMaterial(material, { lang: 'en' })
+  assert.ok(renderedEn.includes('[User message]\nPlease fix the login scrollbar'), 'en renderMaterial uses [User message]')
+  assert.ok(renderedEn.includes('[Assistant reply]\nStep 1: Updated CSS overflow rules.'), 'en renderMaterial uses Step N')
+  assert.ok(renderedEn.includes('[Turn duration] ~3s, 1 model step(s), end reason: completed'), 'en renderMaterial formats duration')
+  assert.ok(renderedEn.endsWith('Based on the material above, follow the system instructions and output the final line.'), 'en renderMaterial ends with English instruction')
+  assert.equal(resolveOutputLanguage('auto', 'zh-CN'), 'zh', 'auto follows the Chinese UI')
+  assert.equal(resolveOutputLanguage('auto', 'ja'), 'en', 'auto falls back to en for other UI languages')
+  assert.equal(resolveOutputLanguage('auto'), 'en', 'auto defaults to en without a UI language')
+  assert.equal(resolveOutputLanguage('zh', 'en'), 'zh', 'explicit zh overrides the UI')
+  assert.equal(resolveOutputLanguage('en', 'zh'), 'en', 'explicit en overrides the UI')
+  assert.ok(buildOutputRules({ maxChars: 64, lang: 'en' }).includes('at most 26 words'), 'en output rules converts the budget to words')
+  assert.ok(buildOutputRules({ maxChars: 8, lang: 'en' }).includes('at most 6 words'), 'English word budget has a minimum of 6')
+  assert.ok(!buildOutputRules({ lang: 'en' }).includes('even if the persona specifies another language'), 'default en output rules do not override persona language')
+  assert.ok(!buildOutputRules({ lang: 'zh' }).includes('即使人设指定了其他语言'), 'default zh output rules do not override persona language')
+  assert.ok(buildOutputRules({ lang: 'en', forceLanguage: true }).includes('Write in English even if the persona specifies another language'), 'forceLanguage en output rules override persona language')
+  assert.ok(buildOutputRules({ lang: 'zh', forceLanguage: true }).includes('即使人设指定了其他语言，也用中文'), 'forceLanguage zh output rules override persona language')
+  assert.ok(buildSystemPrompt('playful', '', { maxChars: 64, lang: 'en' }).includes('Write in English'), 'en system prompt selects English persona')
+  assert.ok(!buildSystemPrompt('playful', '', { maxChars: 64, lang: 'en' }).includes('even if the persona specifies another language'), 'built-in style prompt omits redundant language override clause')
+  const customAuto = buildSystemPrompt('custom', '日本語で一言コメントして。', { maxChars: 64, lang: 'zh', forceLanguage: false })
+  assert.ok(customAuto.startsWith('日本語で一言コメントして。'), 'custom style preserves other-language persona')
+  assert.ok(!customAuto.includes('即使人设指定了其他语言'), 'custom + auto respects persona language')
+  const customEnglish = buildSystemPrompt('custom', '用中文写一句。', { maxChars: 64, lang: 'en', forceLanguage: true })
+  assert.ok(customEnglish.startsWith('用中文写一句。'), 'custom style preserves the configured persona')
+  assert.ok(customEnglish.includes('Write in English even if the persona specifies another language'), 'explicit en overrides the custom persona language')
+  assert.ok(fallbackPoolOf('playful', 'en').every((line) => !/[\u4e00-\u9fff]/.test(line)), 'en fallback pool contains English lines')
+  assert.ok(isSkipSentinel('（这轮不说了）') && isSkipSentinel('(skipping this turn)') && !isSkipSentinel('normal line'), 'isSkipSentinel matches both languages')
 }
 
 console.log('quip-lib unit: ALL OK')

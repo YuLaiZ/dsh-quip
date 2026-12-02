@@ -7,10 +7,8 @@
  *    逐字原样不截断，工具结果永不进素材。
  * 2. `turn/end`（reason.kind 为 completed；中断类可配置）后发起一次
  *    独立的已注册模型小调用（`ctx.llm.stream`）生成一句自评。
- * 3. 生成结果写三处：内存（供端点与 SSE 读）、会话日志 plugin record
- *    （持久层真相源：重启后冷读恢复、fork/导出携带、任何遍历会话事件的
- *    统计工具都能取到 token usage）、生成过程记录（按 500 条分文件的 jsonl，
- *    永久保留，供设置卡查看；用户可在设置卡打开目录自行删除）。
+ * 3. 生成结果进入内存（供端点与 SSE 读）和生成记录（按 500 条分文件的 JSONL）。
+ *    可选写入会话日志 plugin record，供支持插件事件的统计工具读取用量，随会话 fork / 导出携带。
  * 4. 通过 `ctx.webServer.register` 开放同源端点：
  *    - GET  /api/quip/v1/health              匿名；运行态与持久化诊断
  *    - GET  /api/quip/v1/status              匿名；配置 + provider/model 目录
@@ -34,13 +32,16 @@ import { homedir } from 'node:os'
 import { join, dirname } from 'node:path'
 import { pathToFileURL, fileURLToPath } from 'node:url'
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, statSync } from 'node:fs'
+import { readFile } from 'node:fs/promises'
 import {
   CUSTOM_STYLE_ID,
-  SKIP_SENTINEL,
+  OUTPUT_LANGUAGES,
   STYLE_IDS,
   buildOutputRules,
   buildSystemPrompt,
   fallbackPoolOf,
+  isSkipSentinel,
+  resolveOutputLanguage,
 } from './styles.js'
 import {
   foldEvent,
@@ -209,10 +210,8 @@ function generationDirSignature() {
   } catch { return '' }
 }
 
-/** 读一个记录文件，返回解析后的记录（追加顺序：旧 → 新）；不可读时为空。 */
-function readGenerationFile(name) {
-  let text
-  try { text = readFileSync(join(GEN_DIR, name), 'utf8') } catch { return [] }
+/** 解析一个生成记录文件，保留追加顺序。 */
+function parseGenerationFile(text, name) {
   const out = []
   for (const line of text.split('\n')) {
     if (line.trim() === '') continue
@@ -220,6 +219,11 @@ function readGenerationFile(name) {
     if (record !== null) out.push(record)
   }
   return out
+}
+
+/** 不可读的生成记录文件按空文件处理。 */
+function readGenerationFile(name) {
+  try { return parseGenerationFile(readFileSync(join(GEN_DIR, name), 'utf8'), name) } catch { return [] }
 }
 
 /** 从磁盘加载最近 GEN_MEMORY_LIMIT 条（最近在前）：从最新文件倒着读，跨文件凑数。 */
@@ -456,6 +460,8 @@ export const Config = Schema === null ? undefined : Schema.object({
   enabled: Schema.boolean().default(true).volatile().description('总开关：关闭后不再生成新的俏皮话'),
   style: Schema.union(STYLE_IDS.concat([CUSTOM_STYLE_ID])).default('playful').volatile()
     .description('风格：playful 俏皮弹幕 / roast 毒舌自嘲 / narrator 旁白解说 / calm 冷静复盘 / custom 自定义'),
+  outputLanguage: Schema.union(OUTPUT_LANGUAGES).default('auto').volatile()
+    .description('输出语言：auto 跟随 DSH 界面语言（中文用中文，其余用英文）/ zh 强制中文 / en 强制英文'),
   customPrompt: Schema.string().default('').volatile().role('textarea')
     .description('custom 风格的自定义提示词（描述人设、视角与语气；输出规则会自动附加在末尾）'),
   followSessionModel: Schema.boolean().default(true).volatile()
@@ -467,7 +473,7 @@ export const Config = Schema === null ? undefined : Schema.object({
   reasoningEffort: Schema.string().default('auto').volatile()
     .description('思考等级：auto（取该模型可选的最低等级）或模型声明的具体等级 id'),
   maxChars: Schema.number().default(64).volatile().min(8).max(200)
-    .description('一句话的字数上限（写进系统提示；请求层不设 maxTokens，显示也永不截断）'),
+    .description('单句长度设置。中文按字数，英文按 0.4 倍四舍五入为词数，上限最少 6 词。'),
   temperature: Schema.number().default(1.2).volatile().step(0.1).min(0).max(2)
     .description('生成温度（越高越发散）'),
   timeoutSeconds: Schema.number().default(DEFAULT_TIMEOUT_SECONDS).volatile()
@@ -479,6 +485,8 @@ export const Config = Schema === null ? undefined : Schema.object({
     .description('素材带上本轮第一个和最近一个思考（全文）；关闭可省输入 token'),
   redact: Schema.boolean().default(true).volatile()
     .description('素材脱敏：把疑似密钥 / token / 密码替换为 [redacted] 后再发给模型；关闭后密钥会原样进模型，也会明文写进生成记录'),
+  writeSessionLog: Schema.boolean().default(false).volatile()
+    .description('将后续俏皮话和 token 用量写入会话日志，供支持 plugin:* 的统计工具读取'),
   fallback: Schema.boolean().default(true).volatile()
     .description('模型调用失败时改用内置兜底池（按风格）'),
   historyPerSession: Schema.number().default(32).volatile().min(4).max(512)
@@ -512,9 +520,12 @@ function readConfig(config, key, fallback) {
 
 /** 当前生效配置的快照。 */
 function currentConfig(config) {
+  const rawLang = readConfig(config, 'outputLanguage', 'auto')
+  const outputLanguage = OUTPUT_LANGUAGES.includes(rawLang) ? rawLang : 'auto'
   return {
     enabled: readConfig(config, 'enabled', true),
     style: readConfig(config, 'style', 'playful'),
+    outputLanguage,
     customPrompt: readConfig(config, 'customPrompt', ''),
     followSessionModel: readConfig(config, 'followSessionModel', true),
     provider: readConfig(config, 'provider', 'auto'),
@@ -527,6 +538,7 @@ function currentConfig(config) {
     includeReasoning: readConfig(config, 'includeReasoning', true),
     // 只有显式 false 才关脱敏：缺省、null、无法识别的值都按「开」处理，宁可多脱
     redact: readConfig(config, 'redact', true) !== false,
+    writeSessionLog: readConfig(config, 'writeSessionLog', false) === true,
     fallback: readConfig(config, 'fallback', true),
     historyPerSession: readConfig(config, 'historyPerSession', 32),
   }
@@ -880,6 +892,28 @@ export function apply(ctx, config) {
    * 哪个模型，俏皮话就用哪个——这样口径一致，也避免插件固定用一个可能没额度的模型。
    */
   const sessionModels = new Map()
+  /** DSH 未显式设置语言偏好时，使用本会话客户端上报的界面语言。 */
+  const sessionUiLanguages = new Map()
+
+  function readHostLocalePreference() {
+    try {
+      const entries = ctx.get('settings')?.describe?.({ redactSecrets: true })
+      if (!Array.isArray(entries)) return null
+      const pref = entries.find((entry) => entry?.ns === 'locale')?.value?.preference
+      if (typeof pref !== 'string') return null
+      const trimmed = pref.trim()
+      if (trimmed === '' || /^(auto|system)$/i.test(trimmed)) return null
+      return trimmed
+    } catch {
+      return null
+    }
+  }
+
+  function outputLanguageOf(configured, clientLanguage) {
+    if (configured !== 'auto') return configured
+    const preference = readHostLocalePreference()
+    return resolveOutputLanguage(configured, preference ?? clientLanguage)
+  }
   /**
    * 冷读判定过的「是否子代理会话」，按会话索引。`/quips` 的 `watch.subagent` 只在缓存
    * miss 那一次能从快照拿到 header——之后缓存命中、活会话表里又没有该会话（已离开活
@@ -1058,36 +1092,19 @@ export function apply(ctx, config) {
     return Math.max(4, Math.round(currentConfig(config).historyPerSession) || 32)
   }
 
-  /**
-   * 追加进内存缓存、按保留上限裁剪展示条数，再 SSE 推送并写会话日志。
-   *
-   * 裁剪语义：上限（historyPerSession）管的是「展示多少条」，内存列表只是缓存——
-   * 超出上限时从开头丢最旧的条目，会话日志里的全量不受影响。截断实际发生就把会话
-   * 记进 incompleteSessions：之后 `/quips` 发现缓存条数少于上限（典型是用户调大了
-   * 上限）时，会回会话日志把这个会话补齐。此外，缓存 miss 时新建空列表也标记：
-   * 插件重启后老会话没打开过就迎来新一轮生成时，这份缓存只有新条目、没有经过冷读，
-   * 可能缺历史上的全部条目——同样靠 `/quips` 的补读补齐。pushQuip 每次都现取
-   * `quips.get` 再追加，不长期持有列表引用，`/quips` 补读时替换整个缓存数组是安全的。
-   *
-   * 两种形态：`record` 是写进会话日志的持久数据，不含时间——时间由 DSH 写在外层
-   * `event.time` 上，再存一份就是冗余。`entry` 是内存/SSE 里的运行时对象，在 record
-   * 上补一个 `time`（写入时刻），让 client 的悬停时间在「刚生成」和「冷读恢复」
-   * 两种来源下都有值可读。
-   * @param {object} session - 宿主 Session 实例。
-   * @param {Record<string, unknown>} record - 要写进会话日志的 record data。
-   * @param {{ persistMs?: number | null }} [timing] - 生成记录的耗时明细；写入会话日志的耗时记进 `persistMs`。
-   * @returns {Promise<number | null>} 写入完成后的 record seq（见 {@link persistQuip}）。
-   */
-  function pushQuip(session, record, timing = null) {
-    const sessionId = session.id
-    // 运行时 entry = record + client 渲染所需的派生字段（text/source 方便直接读，
-    // 不必让 client 了解原生 message.content 的嵌套）
-    const entry = {
+  /** 运行时条目补上渲染所需的直接字段和时间。 */
+  function quipEntry(record, time) {
+    return {
       ...record,
       text: textOfRecord(record),
       source: record.plugin?.source ?? null,
-      time: Date.now(),
+      time,
     }
+  }
+
+  /** 更新显示缓存和 SSE。新建或裁剪过的缓存可由 /quips 按展示上限补读。 */
+  function pushQuip(sessionId, record) {
+    const entry = quipEntry(record, Date.now())
     let list = quips.get(sessionId)
     if (list === undefined) {
       // 缓存 miss（重启后老会话没打开过就生成）：新建空列表——这份缓存没经过冷读，
@@ -1104,11 +1121,48 @@ export function apply(ctx, config) {
       incompleteSessions.add(sessionId)
     }
     broadcast(sessionId, entry)
-    // 调用方 await 它拿到 seq 写进生成记录；内存与 SSE 已推送，不依赖写入成败
-    const persisted = persistQuip(session, record, timing)
-    // record 是落盘形状（无 text 字段），日志文本走 textOfRecord 现取
-    ctx.logger.debug(`${PLUGIN_TAG}: session %s turn %s quip "%s"`, sessionId, record.turn, textOfRecord(record))
-    return persisted
+    ctx.logger.debug(`${PLUGIN_TAG}: session %s turn %s quip "%s"`, sessionId, record.turn, entry.text)
+  }
+
+  /** 生成记录到 v1 会话记录，实时渲染与本机历史恢复都使用此形状。 */
+  function quipRecord(trace) {
+    return {
+      v: RECORD_FORMAT_VERSION,
+      turn: trace.turn,
+      step: trace.step,
+      message: {
+        role: 'assistant',
+        content: [{ type: 'text', text: trace.text }],
+        source: trace.source === 'model'
+          ? {
+            kind: 'model',
+            ...(trace.provider == null ? {} : { provider: trace.provider }),
+            ...(trace.model == null ? {} : { model: trace.model }),
+          }
+          : { kind: FALLBACK_SOURCE_KIND },
+        id: trace.messageId,
+      },
+      usage: trace.usage,
+      request: {
+        provider: trace.provider,
+        model: trace.model,
+        ...(trace.reasoningEffort == null ? {} : { reasoningEffort: trace.reasoningEffort }),
+        temperature: trace.temperature,
+      },
+      after: { seq: trace.afterSeq, messageId: trace.afterMessageId, turnEndSeq: trace.turnEndSeq },
+      plugin: {
+        name: PLUGIN_TAG,
+        purpose: CALL_PURPOSE,
+        style: trace.style,
+        source: trace.source,
+        outcome: trace.outcome,
+        routeSource: trace.routeSource,
+        durationMs: trace.durationMs,
+        // 无 provider 时未发起调用。发起过但没收到 finish chunk 时记 null。
+        ...(trace.provider == null ? {} : { finish: trace.finishKind }),
+        ...(trace.failure == null ? {} : { failure: failureSummaryOf(trace.failure) }),
+      },
+    }
   }
   /**
    * 从会话日志恢复一个会话的俏皮话（冷读：readSession 扫 plugin record）。
@@ -1129,16 +1183,8 @@ export function apply(ctx, config) {
       for (const event of events) {
         // 结构不完整的落选：清除占位行、损坏行、未来版本
         if (!isCurrentQuipRecord(event)) continue
-        const data = event.data
-        const text = textOfRecord(data)
-        if (text === '') continue
-        // 时间来自外层 event.time（DSH 写入时填），data 里不冗余存
-        restored.push({
-          ...data,
-          text,
-          source: data.plugin?.source ?? null,
-          time: event.time,
-        })
+        const entry = quipEntry(event.data, event.time)
+        if (entry.text !== '') restored.push(entry)
       }
       return { quips: restored, header: snapshot?.session }
     } catch (error) {
@@ -1147,10 +1193,41 @@ export function apply(ctx, config) {
     }
   }
 
+  /** 从独立生成记录恢复关闭会话写入时产生的尾注，最多多读一条判断是否还有历史。 */
+  async function restoreLocalQuips(sessionId, header) {
+    const byTurn = new Map()
+    const limit = historyLimit() + 1
+    for (const name of listGenerationFiles().reverse()) {
+      let records
+      const path = join(GEN_DIR, name)
+      try {
+        if (statSync(path).mtimeMs < header?.createdAt) continue
+        records = parseGenerationFile(await readFile(path, 'utf8'), name)
+      } catch { continue }
+      for (let index = records.length - 1; index >= 0 && byTurn.size < limit; index--) {
+        const trace = records[index]
+        if (trace.writeSessionLog !== false || trace.session !== sessionId || trace.messageId == null || byTurn.has(trace.turn)) continue
+        byTurn.set(trace.turn, quipEntry(quipRecord(trace), trace.ts + trace.durationMs))
+      }
+      if (byTurn.size >= limit) break
+    }
+    return [...byTurn.values()].reverse()
+  }
+
+  /** 按轮去重后保留展示顺序。会话记录和实时条目优先于独立生成记录。 */
+  function mergeQuips(...lists) {
+    const byTurn = new Map()
+    for (const list of lists) {
+      for (const entry of list) byTurn.set(entry.turn, entry)
+    }
+    return [...byTurn.values()].sort((left, right) => (left.time - right.time) || (left.turn - right.turn))
+  }
+
   /**
    * 历史去重段落的引导语（发给生成模型看）：连续几轮一个腔调很乏味，先把用过的摆出来。
    */
   const RECENT_QUIPS_PREAMBLE = '下面是本会话最近几轮已经用过的尾注，请换个切入点、句式和用词，不要与它们相似：'
+  const RECENT_QUIPS_PREAMBLE_EN = 'Recent quips used in earlier turns of this session—pick a fresh angle, phrasing, and wording instead of repeating them:'
   /**
    * 历史去重的条数：再多素材明显变长、模型容易分心，再少防不住近几轮的重复。
    */
@@ -1161,7 +1238,7 @@ export function apply(ctx, config) {
    * 只认 `source === 'model'`：兜底句来自固定的内置池，进了历史等于把池子里大半句子
    * 「禁」掉；跳过与空文本用户没看到过，不算「用过」。按当前风格过滤，避免切换风格后
    * 旧风格的句子污染新风格的语感；只在会话内取，不跨会话。
-   * 内存里没有该会话（插件重载 / 重启后的第一轮）时从会话日志冷读补，保证重载后的
+   * 内存里没有该会话（插件重载 / 重启后的第一轮）时从日志冷读补，保证重载后的
    * 第一轮也能带上历史；恢复失败或没有日志就当没有历史（首轮自然没有这一段）。
    * 这里只读不写回缓存：缓存条目的恢复与淘汰仍归 `/quips` 端点管。
    * @param {string} sessionId - 会话 id。
@@ -1171,7 +1248,8 @@ export function apply(ctx, config) {
   async function recentSessionQuips(sessionId, styleId) {
     let list = quips.get(sessionId)
     if (list === undefined) {
-      list = (await restoreFromLog(sessionId)).quips
+      const { quips: sessionQuips, header } = await restoreFromLog(sessionId)
+      list = mergeQuips(await restoreLocalQuips(sessionId, header), sessionQuips)
     }
     const filterByStyle = typeof styleId === 'string' && styleId !== ''
     const texts = []
@@ -1183,7 +1261,7 @@ export function apply(ctx, config) {
         if (typeof entryStyle === 'string' && entryStyle !== '' && entryStyle !== styleId) continue
       }
       // 哨兵句不是真正展示过的俏皮话，防御性排除
-      if (entry.text.includes(SKIP_SENTINEL)) continue
+      if (isSkipSentinel(entry.text)) continue
       texts.push(entry.text.replace(/\s+/g, ' ').trim())
     }
     return texts
@@ -1221,8 +1299,8 @@ export function apply(ctx, config) {
   }
 
   /** 兜底池抽取。 */
-  function fallbackQuip(styleId) {
-    const pool = fallbackPoolOf(styleId)
+  function fallbackQuip(styleId, lang = 'zh') {
+    const pool = fallbackPoolOf(styleId, lang)
     return pool[Math.floor(Math.random() * pool.length)]
   }
 
@@ -1312,12 +1390,13 @@ export function apply(ctx, config) {
     const sessionId = session.id
     const token = `${sessionId}:${material.turn}`
     if (generating.has(token)) return
+    const conf = currentConfig(config)
+    const effectiveLang = outputLanguageOf(conf.outputLanguage, sessionUiLanguages.get(sessionId))
     generating.add(token)
     // 状态帧：开跑先声明 generating；结束时若没推 quip 帧则补 done（见 finally）。
     // 没有订阅者时 broadcast 是空操作，发帧本身不花什么。
     broadcast(sessionId, { state: 'generating', turn: material.turn })
     const startedAt = Date.now()
-    const conf = currentConfig(config)
     const timeoutMs = generationTimeoutMs(conf)
     const controller = new AbortController()
     let timedOut = false
@@ -1370,10 +1449,18 @@ export function apply(ctx, config) {
     // 「内容 → 指令」的结构）。冷读（内存 miss）发生在路由耗时记完之后，routeMs 口径不变；
     // 没有历史（首轮 / 无日志）就不追加这一段。
     const recentQuips = await recentSessionQuips(sessionId, effectiveStyle)
-    const systemPrompt = buildSystemPrompt(effectiveStyle, conf.customPrompt, { maxChars: conf.maxChars })
+    const recentPreamble = effectiveLang === 'en' ? RECENT_QUIPS_PREAMBLE_EN : RECENT_QUIPS_PREAMBLE
+    const forceCustomLanguage = effectiveStyle === CUSTOM_STYLE_ID
+      && (conf.outputLanguage === 'zh' || conf.outputLanguage === 'en')
+    const systemPrompt = buildSystemPrompt(effectiveStyle, conf.customPrompt, {
+      maxChars: conf.maxChars,
+      lang: effectiveLang,
+      forceLanguage: forceCustomLanguage,
+    })
     const materialText = renderMaterial(material, {
       includeReasoning: conf.includeReasoning,
-      appendix: recentQuips.length > 0 ? `${RECENT_QUIPS_PREAMBLE}\n${recentQuips.join('\n')}` : '',
+      lang: effectiveLang,
+      appendix: recentQuips.length > 0 ? `${recentPreamble}\n${recentQuips.join('\n')}` : '',
     })
     /** 会话日志写入的 promise：拿到 seq 后回填 trace.recordSeq，再落生成记录。 */
     let persisted = null
@@ -1389,8 +1476,11 @@ export function apply(ctx, config) {
       messageId: null,
       recordSeq: null,
       afterSeq: material.lastAssistantSeq,
+      afterMessageId: material.lastAssistantMessageId,
       turnEndSeq: material.turnEndSeq,
       style: effectiveStyle,
+      outputLanguage: conf.outputLanguage,
+      effectiveLanguage: effectiveLang,
       // 对齐 DSH request/header.header.config（LlmCallConfig）
       provider: route?.provider ?? null,
       model: route?.model ?? null,
@@ -1463,6 +1553,7 @@ export function apply(ctx, config) {
       maxChars: conf.maxChars,
       includeReasoning: conf.includeReasoning,
       fallbackEnabled: conf.fallback,
+      writeSessionLog: conf.writeSessionLog,
       redacted: conf.redact,
       pluginVersion: VERSION,
       hostVersion: HOST_VERSION,
@@ -1537,7 +1628,7 @@ export function apply(ctx, config) {
             // 失败必须在默认日志级别可见：额度耗尽/鉴权失败时用户需要知道为什么只剩兜底句
             ctx.logger.warn(`${PLUGIN_TAG}: generation failed (%s): %s`,
               result.failure?.code ?? describeError(result.thrown).name, trace.error)
-          } else if (modelText.includes(SKIP_SENTINEL)) {
+          } else if (isSkipSentinel(modelText)) {
             // 模型自己判定素材不足：尊重它，不用兜底池；哨兵原文留在 text 里供面板查看。
             trace.outcome = 'skip'
             trace.source = 'skip'
@@ -1572,14 +1663,13 @@ export function apply(ctx, config) {
       // 会话已关闭时不再兜底：用户已经看不到这个会话，写一条兜底 record 进已关闭的
       // 会话日志没有意义。其余失败路径照旧兜底，不丢轮。
       if (text === '' && conf.fallback && !disposedAbort) {
-        text = fallbackQuip(effectiveStyle)
+        text = fallbackQuip(effectiveStyle, effectiveLang)
         source = route === null ? 'no-provider' : 'fallback'
       }
       if (text !== '') {
         trace.source = source
         trace.text = text
-        const durationMs = Date.now() - startedAt
-        trace.durationMs = durationMs
+        trace.durationMs = Date.now() - startedAt
         // 写进会话日志的 record：**按 DSH 原生 assistant/message 的形状组织**，
         // 这样任何读会话事件的工具（不限于某个具体的统计器）用同一套逻辑就能解析，
         // 不必为插件记录写专用分支。字段与原生语义一一对应：
@@ -1601,55 +1691,14 @@ export function apply(ctx, config) {
         //                   和「没调→兜底」在日志里可区分
         const quipStep = material.step + 1
         const messageId = `quip-${sessionId}-${material.turn}-${quipStep}-${Date.now().toString(36)}`
-        const modelGenerated = source === 'model'
         trace.step = quipStep
         trace.messageId = messageId
-        persisted = pushQuip(session, {
-          v: RECORD_FORMAT_VERSION,
-          turn: material.turn,
-          step: quipStep,
-          message: {
-            role: 'assistant',
-            content: [{ type: 'text', text }],
-            source: modelGenerated
-              ? {
-                kind: 'model',
-                ...(route?.provider === undefined ? {} : { provider: route.provider }),
-                ...(route?.model === undefined ? {} : { model: route.model }),
-              }
-              : { kind: FALLBACK_SOURCE_KIND },
-            id: messageId,
-          },
-          usage: trace.usage,
-          request: {
-            provider: route?.provider ?? null,
-            model: route?.model ?? null,
-            ...(reasoningEffort === undefined ? {} : { reasoningEffort }),
-            temperature: conf.temperature,
-          },
-          after: {
-            seq: material.lastAssistantSeq,
-            messageId: material.lastAssistantMessageId,
-            turnEndSeq: material.turnEndSeq,
-          },
-          plugin: {
-            name: PLUGIN_TAG,
-            purpose: CALL_PURPOSE,
-            style: effectiveStyle,
-            source,
-            outcome: trace.outcome,
-            routeSource: trace.routeSource,
-            durationMs,
-            // 结束原因与失败码（可选字段，record 格式版本不动）：调过模型才写 finish——
-            // null 表示没拿到 finish（插件超时先打断 / 流没有 finish 就结束）；
-            // failure 只在失败事实存在时写
-            ...(route === null ? {} : { finish: trace.finishKind }),
-            ...(trace.failure === null ? {} : { failure: failureSummaryOf(trace.failure) }),
-          },
-        }, trace.timing)
+        const record = quipRecord(trace)
+        pushQuip(sessionId, record)
         // quip 帧已在 pushQuip 里同步广播给订阅者：从这一刻起这次尝试有了终态帧，
         // session/disposed 不再为它补 done（索引里是同一个 inFlight 对象，直接可见）
         inFlight.quipPushed = true
+        if (conf.writeSessionLog) persisted = persistQuip(session, record, trace.timing)
       }
     } finally {
       if (trace.durationMs === 0) trace.durationMs = Date.now() - startedAt
@@ -1668,7 +1717,7 @@ export function apply(ctx, config) {
       }
       // 状态帧：这次尝试没有推出 quip 帧（跳过、空输出且无兜底、失败且无兜底、被中止…）
       // 就补一帧 done，前端的「生成中」徽标才有着落；推了 quip 帧本身就是终态，不再发 done
-      if (persisted === null) broadcast(sessionId, { state: 'done', turn: material.turn })
+      if (!inFlight.quipPushed) broadcast(sessionId, { state: 'done', turn: material.turn })
     }
   }
 
@@ -1882,6 +1931,7 @@ export function apply(ctx, config) {
     // 「缓存可能不完整」的标记跟着缓存一起清：会话重新冷读后重新判定
     incompleteSessions.delete(sessionId)
     sessionModels.delete(sessionId)
+    sessionUiLanguages.delete(sessionId)
     // 冷读判定的子代理标记一并清掉：会话关闭后下次查询重新冷读重新判定
     subagentBySession.delete(sessionId)
     const set = watchers.get(sessionId)
@@ -1930,14 +1980,16 @@ export function apply(ctx, config) {
       path: `${API_PREFIX}/health`,
       auth: 'anonymous',
       handler: (_req, res) => {
+        const writeEnabled = currentConfig(config).writeSessionLog
         sendJson(res, 200, {
           ok: true,
           name: PLUGIN_TAG,
           version: VERSION,
           persistence: {
             ...persistence,
-            ok: persistence.writerLabel !== 'none' && persistence.writerLabel !== 'pending'
-              && persistence.instanceMatch !== 'mismatch' && persistence.failed === 0,
+            enabled: writeEnabled,
+            ok: !writeEnabled || (persistence.writerLabel !== 'none' && persistence.writerLabel !== 'pending'
+              && persistence.instanceMatch !== 'mismatch' && persistence.failed === 0),
           },
         })
       },
@@ -1951,15 +2003,8 @@ export function apply(ctx, config) {
     // generating 是此刻正在生成的 turn 列表（升序）。
     //
     // 列表的语义：上限（historyPerSession）管的是「展示多少条」，内存列表只是缓存，
-    // 可能不完整的缓存（incompleteSessions：被截断过，或重启后未经冷读就实时追加建起
-    // 来的）在条数不足时回日志补齐——
-    //   - 缓存 miss：冷读恢复，截到上限（截掉开头的旧条目），实际截掉了就标记；
-    //     冷读完成且没有再截断则清掉旧标记（此刻缓存就是日志在上限内的完整投影）；
-    //   - 命中且超出上限（上限调小、配置即时生效）：按新上限截掉并标记；
-    //   - 命中、条数不足且缓存可能不完整：重新冷读补齐，替换缓存、清掉标记（再截断就再标记）；
-    //   - 其余情况直接用缓存，不读日志——完整缓存的条数不足就是日志里本来就少。
-    // 补读拿到的是新数组，必须 set 回缓存替换旧数组：pushQuip 每次都现取 quips.get，
-    // 从不长期持有旧数组引用，替换是安全的。
+    // 缓存不存在或可能缺历史且条数不足时，从会话日志与独立生成记录补齐。
+    // 补读期间可有新的尾注推入缓存，合并时优先使用这些实时条目。
     addRoute({
       kind: 'exact',
       path: `${API_PREFIX}/quips`,
@@ -1969,51 +2014,33 @@ export function apply(ctx, config) {
           sendJson(res, 400, { error: 'missing session parameter' })
           return
         }
+        const uiLanguage = paramOf(req, 'uiLanguage')
+        const reportsLanguage = uiLanguage === 'zh' || uiLanguage === 'en'
+        const opened = ctx.get('sessions')?.get(sessionId)
+        if (reportsLanguage && (opened !== undefined || subagentBySession.has(sessionId))) {
+          sessionUiLanguages.set(sessionId, uiLanguage)
+        }
         const conf = currentConfig(config)
         const limit = historyLimit()
         let list = quips.get(sessionId)
-        /** 冷读快照带回来的会话 header；只有真读了日志时才有值。 */
-        let coldHeader
-        if (list === undefined) {
-          // 内存缓存 miss：从会话日志的 plugin record 恢复（重启/冷会话）。
-          const restored = await restoreFromLog(sessionId)
-          list = restored.quips
-          coldHeader = restored.header
-          // 截到展示上限（列表按事件顺序旧 → 新，截掉开头的旧条目）。实际截掉了才标记：
-          // 日志条数本来就在上限之内的会话没有被截断过，之后不该据此补读。
-          if (list.length > limit) {
-            while (list.length > limit) list.shift()
-            incompleteSessions.add(sessionId)
-          } else {
-            // 冷读完成且没有再截断：缓存就是日志在上限内的完整投影，旧标记不再成立
-            incompleteSessions.delete(sessionId)
+        if (list === undefined || (list.length < limit && incompleteSessions.has(sessionId))) {
+          const { quips: sessionQuips, header } = await restoreFromLog(sessionId)
+          if (header !== undefined) {
+            subagentBySession.set(sessionId, isSubagentHeader(header))
+            // 冷会话有可验证的 header 即可保存语言，优先保留期间已收到的活会话上报。
+            if (reportsLanguage && !sessionUiLanguages.has(sessionId)) {
+              sessionUiLanguages.set(sessionId, uiLanguage)
+            }
           }
-          quips.set(sessionId, list)
-          // 冷读拿到了 header 就把判定存进表里：这次请求之后缓存命中不再读快照，
-          // 活会话也可能随时离开，没有这张表 subagent 会翻转为 false
-          if (coldHeader !== undefined) subagentBySession.set(sessionId, isSubagentHeader(coldHeader))
-        } else if (list.length > limit) {
-          // 命中但超出新上限（上限调小即时生效）：截掉并标记——丢过条目的会话之后
-          // 条数不足时要回日志补齐
-          while (list.length > limit) list.shift()
-          incompleteSessions.add(sessionId)
-        } else if (list.length < limit && incompleteSessions.has(sessionId)) {
-          // 命中、缓存可能不完整（被截断过，或重启后未经冷读就实时追加建起来）且条数
-          // 不足：重新冷读补齐。截断只丢过「开头最旧」的条目、新建的缓存缺历史，日志里
-          // 都有。完整的缓存条数再少也不进这个分支，不为此重读日志。
-          const restored = await restoreFromLog(sessionId)
-          list = restored.quips
-          coldHeader = restored.header
+          const localQuips = await restoreLocalQuips(sessionId, header ?? opened?.header)
+          list = mergeQuips(localQuips, sessionQuips, quips.get(sessionId) ?? [])
           incompleteSessions.delete(sessionId)
-          // 补齐后仍按当前上限裁剪：上限在两次请求之间又调小的情况
-          if (list.length > limit) {
-            while (list.length > limit) list.shift()
-            incompleteSessions.add(sessionId)
-          }
-          // 补读拿到的是新数组：替换缓存里的旧数组（安全性见上方路由注释）
-          quips.set(sessionId, list)
-          if (coldHeader !== undefined) subagentBySession.set(sessionId, isSubagentHeader(coldHeader))
         }
+        if (list.length > limit) {
+          list = list.slice(-limit)
+          incompleteSessions.add(sessionId)
+        }
+        quips.set(sessionId, list)
         const live = ctx.get('sessions')?.get(sessionId)
         sendJson(res, 200, {
           quips: list,
@@ -2092,7 +2119,7 @@ export function apply(ctx, config) {
       kind: 'exact',
       path: `${API_PREFIX}/status`,
       auth: 'anonymous',
-      handler: async (_req, res) => {
+      handler: async (req, res) => {
         const conf = currentConfig(config)
         const providers = []
         for (const id of providerIds(ctx)) {
@@ -2126,23 +2153,44 @@ export function apply(ctx, config) {
         } catch { /* 目录不可用：面板按钮禁用 */ }
         /**
          * 每个内置风格的完整系统提示词（key = 风格 id）。值与 generate() 的口径一致：
-         * `buildSystemPrompt(id, '', { maxChars: conf.maxChars })`——customPrompt 传空串
+         * `buildSystemPrompt(id, '', { maxChars: conf.maxChars, lang })`——customPrompt 传空串
          * 是因为内置风格不用它；maxChars 取当前生效配置，改配置后再次请求值即跟着变。
          * 不含 custom：它的提示词就是用户在设置卡里编辑的 customPrompt 本身，没有预设可展示。
          * 每次请求现算、不缓存：配置是 volatile 的，缓存会把旧的字数上限展示给用户。
          * client 把它渲染成设置卡风格行正下方的只读文本块。
          */
+        const reqUiLanguage = paramOf(req, 'uiLanguage')
+        const autoLanguage = outputLanguageOf('auto', reqUiLanguage)
+        const promptLang = conf.outputLanguage === 'auto' ? autoLanguage : conf.outputLanguage
         const stylePrompts = {}
+        const stylePromptsByLang = { zh: {}, en: {} }
         for (const id of STYLE_IDS) {
-          stylePrompts[id] = buildSystemPrompt(id, '', { maxChars: conf.maxChars })
+          stylePromptsByLang.zh[id] = buildSystemPrompt(id, '', { maxChars: conf.maxChars, lang: 'zh' })
+          stylePromptsByLang.en[id] = buildSystemPrompt(id, '', { maxChars: conf.maxChars, lang: 'en' })
+          stylePrompts[id] = stylePromptsByLang[promptLang][id]
         }
-        const outputRules = buildOutputRules({ maxChars: conf.maxChars })
+        const outputRulesByLang = {
+          zh: buildOutputRules({ maxChars: conf.maxChars, lang: 'zh', forceLanguage: true }),
+          en: buildOutputRules({ maxChars: conf.maxChars, lang: 'en', forceLanguage: true }),
+        }
+        const outputRulesAutoByLang = {
+          zh: buildOutputRules({ maxChars: conf.maxChars, lang: 'zh', forceLanguage: false }),
+          en: buildOutputRules({ maxChars: conf.maxChars, lang: 'en', forceLanguage: false }),
+        }
+        const outputRules = conf.outputLanguage === 'auto'
+          ? outputRulesAutoByLang[autoLanguage]
+          : outputRulesByLang[conf.outputLanguage]
         sendJson(res, 200, {
           config: conf,
           providers,
           styles: STYLE_IDS.concat([CUSTOM_STYLE_ID]),
+          outputLanguages: OUTPUT_LANGUAGES,
+          autoLanguage,
           stylePrompts,
+          stylePromptsByLang,
           outputRules,
+          outputRulesByLang,
+          outputRulesAutoByLang,
           // 全部配置字段的默认值（CONFIG_DEFAULTS，见其注释）：设置卡「恢复默认」
           // 一键把草稿重置成这份数据，只改草稿不写回
           defaults: CONFIG_DEFAULTS,
@@ -2173,13 +2221,21 @@ export function apply(ctx, config) {
           const patch = body && typeof body === 'object' && body.config && typeof body.config === 'object'
             ? body.config
             : body
-          const allowed = ['enabled', 'style', 'customPrompt', 'followSessionModel', 'provider', 'model', 'reasoningEffort', 'maxChars', 'temperature', 'timeoutSeconds', 'includeInterrupted', 'includeReasoning', 'redact', 'fallback', 'historyPerSession']
+          const allowed = ['enabled', 'style', 'outputLanguage', 'customPrompt', 'followSessionModel', 'provider', 'model', 'reasoningEffort', 'maxChars', 'temperature', 'timeoutSeconds', 'includeInterrupted', 'includeReasoning', 'redact', 'writeSessionLog', 'fallback', 'historyPerSession']
           const next = {}
           for (const key of allowed) {
             if (Object.prototype.hasOwnProperty.call(patch, key)) next[key] = patch[key]
           }
           if (Object.keys(next).length === 0) {
             sendJson(res, 400, { error: 'no recognized fields' })
+            return
+          }
+          if ('outputLanguage' in next && !OUTPUT_LANGUAGES.includes(next.outputLanguage)) {
+            sendJson(res, 400, { error: `outputLanguage must be one of: ${OUTPUT_LANGUAGES.join(', ')}` })
+            return
+          }
+          if ('writeSessionLog' in next && typeof next.writeSessionLog !== 'boolean') {
+            sendJson(res, 400, { error: 'writeSessionLog must be a boolean' })
             return
           }
           // custom 风格不允许保存空提示词：否则运行时只能静默回退成其他风格，导致配置与行为不一致

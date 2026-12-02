@@ -80,7 +80,7 @@ let failDetailOnce = false
 let staleDetailPromise = null
 let staleDetailServed = false
 // /status 的 config：各测试块可临时加字段（用完恢复），影响 draft 初值与保存 payload
-const statusConfig = { enabled: true, style: 'playful', customPrompt: '', provider: 'auto', model: 'auto', timeoutSeconds: 120, redact: true }
+const statusConfig = { enabled: true, style: 'playful', outputLanguage: 'auto', customPrompt: '', provider: 'auto', model: 'auto', timeoutSeconds: 120, redact: true }
 // 内置风格的完整提示词 mock（host /status 新增的 stylePrompts 字段，按已保存的字数上限渲染）；
 // 整体置 null 可模拟旧版 host（响应不带该字段），用完恢复
 let stylePromptsMock = {
@@ -89,15 +89,33 @@ let stylePromptsMock = {
   narrator: 'narrator 风格的完整提示词（mock）',
   calm: 'calm 风格的完整提示词（mock）',
 }
+let stylePromptsByLangMock = {
+  zh: stylePromptsMock,
+  en: {
+    playful: 'playful English prompt (mock)',
+    roast: 'roast English prompt (mock)',
+    narrator: 'narrator English prompt (mock)',
+    calm: 'calm English prompt (mock)',
+  },
+}
+let autoLanguageMock = 'zh'
 let outputRulesMock = '输出规则（必须遵守）：mock'
+let outputRulesByLangMock = {
+  zh: '输出规则（必须遵守）：强制中文 mock',
+  en: 'Output rules (must follow): forced en mock',
+}
+let outputRulesAutoByLangMock = {
+  zh: outputRulesMock,
+  en: 'Output rules (must follow): auto en mock',
+}
 // /status 的 defaults：host 从 schema 现算的全量默认值，「恢复默认」按钮的数据来源；
 // 整体置 null 可模拟旧版 host（响应不带该字段），用完恢复
 let defaultsMock = {
-  enabled: true, style: 'playful', customPrompt: '', followSessionModel: true,
+  enabled: true, style: 'playful', outputLanguage: 'auto', customPrompt: '', followSessionModel: true,
   provider: 'auto', model: 'auto', reasoningEffort: 'auto',
   maxChars: 64, temperature: 1.2, timeoutSeconds: 120,
   includeInterrupted: false, includeReasoning: true, redact: true,
-  fallback: true, historyPerSession: 32,
+  fallback: true, historyPerSession: 32, writeSessionLog: false,
 }
 // 状态驱动等待态的 watch 夹具：按 session 前缀 s-(gen|sub|…) 的 /quips 响应返回它
 let watchFixture = { enabled: true, subagent: false, includeInterrupted: true, generating: [] }
@@ -120,10 +138,15 @@ globalThis.fetch = dom.window.fetch = async (url, init) => {
           ] },
         ],
         styles: ['playful', 'roast', 'narrator', 'calm', 'custom'],
+        outputLanguages: ['auto', 'zh', 'en'],
+        autoLanguage: autoLanguageMock,
         // 每个内置风格的完整提示词（旧版 host 场景由 stylePromptsMock = null 模拟）
         stylePrompts: stylePromptsMock,
+        stylePromptsByLang: stylePromptsByLangMock,
         // custom 风格末尾自动附加的公共输出规则（旧版 host 场景由 outputRulesMock = null 模拟）
         outputRules: outputRulesMock,
+        outputRulesByLang: outputRulesByLangMock,
+        outputRulesAutoByLang: outputRulesAutoByLangMock,
         // 全部配置字段的默认值（旧版 host 场景由 defaultsMock = null 模拟）
         defaults: defaultsMock,
         // 记录目录的真实路径：面板「打开记录文件夹」把它交给宿主
@@ -162,7 +185,7 @@ globalThis.fetch = dom.window.fetch = async (url, init) => {
       return { ok: true, json: async () => ({ quips: [] }) }
     }
     // 状态驱动等待态的夹具会话：响应带 watch（对象每次浅拷贝，测试块改 watchFixture 不影响已返回的旧值）
-    if (/session=s-(gen|sub|restore|aborted-off|aborted-on|off|gap|degraded|reconnect)/.test(target)) {
+    if (/session=s-(gen|dock|sub|restore|aborted-off|aborted-on|off|gap|degraded|reconnect)/.test(target)) {
       return {
         ok: true,
         json: async () => ({
@@ -244,11 +267,13 @@ assert.ok(loaded !== null, 'ModuleLoader captured')
 const moduleExports = loaded.factory(require)
 const injected = new Map()
 const registered = new Map()
+const clientEvents = new Map()
 let currentSlotName = ''
 // 会话 Remote mock：记录面板「打开记录文件夹」经它在系统文件管理器里打开目录
 const openedPaths = []
 const mockCtx = {
   effect(setup) { const dispose = setup?.(); return () => dispose?.() },
+  on(name, callback) { clientEvents.set(name, callback) },
   remote: {
     session: {
       canOpenWorkspacePath: async () => ({ ok: true, value: true }),
@@ -265,10 +290,43 @@ for (const [name, callback] of injected.entries()) { currentSlotName = name; cal
 
 const tailEntry = registered.get('conversation.chat.turnTail:dsh-quip')
 const settingsEntry = registered.get('settings.section:dsh-quip-settings')
+const inputEntry = registered.get('conversation.input.dock:dsh-quip-session')
 assert.ok(tailEntry, 'tail component registered')
 assert.ok(settingsEntry, 'settings component registered')
 // 两个槽登记 id 必须不同（同 id 会互相干扰，见 0.2.2 修复）
 assert.notEqual(tailEntry.options.id, settingsEntry.options.id, 'tail and settings ids differ')
+
+// ---- 空白会话先从输入区上报，尾注挂载后复用同一 SSE 连接 ----
+{
+  const container = document.createElement('div')
+  const root = createRoot(container)
+  const sessionId = 's-dock-new'
+  const sessionStreams = () => esInstances.filter(
+    (entry) => new URL(entry.url, 'http://127.0.0.1').searchParams.get('session') === sessionId,
+  )
+  document.body.appendChild(container)
+  try {
+    await actFn(async () => { root.render(React.createElement(inputEntry.component, { sessionId })) })
+    await settle()
+    assert.ok(fetchCalls.includes(`/api/quip/v1/quips?session=${sessionId}&uiLanguage=zh`), 'the input dock reports locale before any tail mounts')
+    assert.equal(sessionStreams().length, 1)
+
+    await actFn(async () => {
+      root.render(React.createElement(React.Fragment, null,
+        React.createElement(inputEntry.component, { sessionId }),
+        React.createElement(tailEntry.component, { sessionId, turn: 1 })))
+    })
+    await settle()
+    assert.equal(sessionStreams().length, 1, 'the input dock and tail share one event stream')
+
+    await actFn(async () => { clientEvents.get('locale/change')({ active: 'en' }) })
+    assert.ok(fetchCalls.includes(`/api/quip/v1/quips?session=${sessionId}&uiLanguage=en`), 'a live locale change reports the new language')
+  } finally {
+    await actFn(async () => root.unmount())
+    container.remove()
+  }
+  assert.equal(sessionStreams()[0].readyState, FakeEventSource.CLOSED)
+}
 
 // ---- 真渲染 turnTail：已有俏皮话 → 显示文本，不显示等待态 ----
 {
@@ -284,6 +342,7 @@ assert.notEqual(tailEntry.options.id, settingsEntry.options.id, 'tail and settin
   assert.ok(container.textContent.includes('（叉腰）稳了'), `tail shows quip: ${container.textContent.slice(0, 160)}`)
   assert.ok(html.includes('data-quip-turn="1"'), 'tail carries turn marker')
   assert.ok(!html.includes('qp-wait'), 'no waiting placeholder once the quip arrived')
+  assert.ok(fetchCalls.includes('/api/quip/v1/quips?session=s1&uiLanguage=zh'), 'the session read carries the active Chinese UI language')
   // 旁白风格：不再有气泡图标（竖线由 CSS ::before 画）
   assert.ok(!html.includes('qp-tail-mark'), 'tail has no icon mark')
   root.unmount()
@@ -389,7 +448,7 @@ assert.notEqual(tailEntry.options.id, settingsEntry.options.id, 'tail and settin
   const afterUnfollow = container.innerHTML
   assert.ok(afterUnfollow.includes('glm-5.3-flash'), 'model options rendered once not following')
   // auto 模型时不该出现思考等级下拉（auto 时不知道具体模型，无法定等级）
-  assert.equal(container.querySelector('.qp-select--narrow'), null, 'no effort select while the model is auto')
+  assert.ok(container.querySelector('.qp-select--narrow') === null, 'no effort select while the model is auto')
 
   // 选中声明了思考等级的模型后：等级下拉与模型下拉在同一行，且为窄下拉
   const modelSelect = container.querySelector('.qp-select[aria-label="生成模型"]')
@@ -430,7 +489,7 @@ assert.notEqual(tailEntry.options.id, settingsEntry.options.id, 'tail and settin
     container.querySelector('.qp-select[aria-label="生成模型"]').dispatchEvent(new dom.window.Event('change', { bubbles: true }))
   })
   await actFn(async () => { await new Promise((resolve) => setImmediate(resolve)) })
-  assert.equal(container.querySelector('.qp-select--narrow'), null, 'effort select disappears for a model without levels')
+  assert.ok(container.querySelector('.qp-select--narrow') === null, 'effort select disappears for a model without levels')
   // 切回有等级模型：恢复出现
   await actFn(async () => {
     const setter = Object.getOwnPropertyDescriptor(dom.window.HTMLSelectElement.prototype, 'value').set
@@ -466,7 +525,7 @@ assert.notEqual(tailEntry.options.id, settingsEntry.options.id, 'tail and settin
   assert.equal(row.querySelector('.qp-gen-session')?.textContent ?? '', 's1', 'list shows a short session tag')
   const allRows = container.querySelectorAll('.qp-gen-row')
   assert.equal(allRows[1]?.querySelector('.qp-gen-session')?.textContent ?? '', 'abcdefgh', 'long session id is trimmed to a stable 8-char tag')
-  assert.equal(allRows[2]?.querySelector('.qp-gen-session'), null, 'records without a session render no session cell')
+  assert.ok(allRows[2]?.querySelector('.qp-gen-session') === null, 'records without a session render no session cell')
   await actFn(async () => { row.dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true })) })
   await actFn(async () => { await new Promise((resolve) => setImmediate(resolve)) })
   await actFn(async () => { await new Promise((resolve) => setImmediate(resolve)) })
@@ -771,7 +830,9 @@ assert.notEqual(tailEntry.options.id, settingsEntry.options.id, 'tail and settin
       root.render(React.createElement(tailEntry.component, { sessionId: 's-gen', turn: turn2, seq: 10, openFile: () => {} }))
     })
     await settle()
-    const es = esInstances.find((instance) => instance.url.includes('session=s-gen'))
+    const es = esInstances.find(
+      (instance) => new URL(instance.url, 'http://127.0.0.1').searchParams.get('session') === 's-gen',
+    )
     assert.ok(es !== undefined, 'normal session opens the watch stream')
     // 连接建立（真实 EventSource 连上即触发 onopen）：此后占位由状态帧驱动，窗口收窄到 3 秒
     await actFn(async () => { es.onopen?.() })
@@ -1004,10 +1065,10 @@ assert.notEqual(tailEntry.options.id, settingsEntry.options.id, 'tail and settin
     const advHead = container.querySelector('.qp-adv-head')
     assert.ok(advHead !== null, 'advanced options disclosure row rendered')
     assert.equal(advHead.getAttribute('aria-expanded'), 'false', 'advanced options start collapsed')
-    assert.equal(container.querySelector('input[aria-label="单句字数上限"]'), null, 'advanced inputs stay hidden while collapsed')
+    assert.ok(container.querySelector('input[aria-label="单句长度设置"]') === null, 'advanced inputs stay hidden while collapsed')
     await actFn(async () => { advHead.dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true })) })
     await settle(1)
-    const maxCharsInput = container.querySelector('input[type="number"][aria-label="单句字数上限"]')
+    const maxCharsInput = container.querySelector('input[type="number"][aria-label="单句长度设置"]')
     const temperatureInput = container.querySelector('input[type="number"][aria-label="生成温度"]')
     const fallbackToggle = container.querySelector('input[type="checkbox"][aria-label="失败时用兜底句"]')
     const interruptedToggle = container.querySelector('input[type="checkbox"][aria-label="中断的轮次也生成"]')
@@ -1048,7 +1109,7 @@ assert.notEqual(tailEntry.options.id, settingsEntry.options.id, 'tail and settin
     assert.equal(sent?.includeInterrupted, false, 'save sends includeInterrupted')
     assert.equal(sent?.historyPerSession, 8, 'save sends historyPerSession')
     // 非法输入：清空 maxChars 落回默认（不发空串）、越界温度夹回上限（不发 NaN）
-    const maxCharsInput2 = container.querySelector('input[type="number"][aria-label="单句字数上限"]')
+    const maxCharsInput2 = container.querySelector('input[type="number"][aria-label="单句长度设置"]')
     const temperatureInput2 = container.querySelector('input[type="number"][aria-label="生成温度"]')
     await actFn(async () => { inputProps(maxCharsInput2).onChange({ target: { value: '' } }) })
     await actFn(async () => { inputProps(temperatureInput2).onChange({ target: { value: '5' } }) })
@@ -1076,11 +1137,13 @@ assert.notEqual(tailEntry.options.id, settingsEntry.options.id, 'tail and settin
     assert.ok(styleSelect !== null, 'style select rendered for the prompt section check')
     const styleRow = styleSelect.closest('.qp-row')
     assert.ok(styleRow !== null, 'the style row is located')
-    // 默认 playful（内置）：只读块紧跟风格行，文本取 mock 的该风格提示词；textarea 不出现
-    let promptBlock = styleRow.nextElementSibling
-    assert.ok(promptBlock !== null && promptBlock.querySelector('.qp-prompt-view') !== null, 'the read-only prompt view sits directly below the style row')
+    const langRow = container.querySelector('.qp-select[aria-label="输出语言"]')?.closest('.qp-row') ?? null
+    assert.ok(langRow !== null && styleRow.nextElementSibling === langRow, 'the output language row sits below the style row')
+    // 默认 playful（内置）：只读块紧跟风格/输出语言行，文本取 mock 的该风格提示词；textarea 不出现
+    let promptBlock = langRow.nextElementSibling
+    assert.ok(promptBlock !== null && promptBlock.querySelector('.qp-prompt-view') !== null, 'the read-only prompt view sits directly below the style/language rows')
     assert.equal(promptBlock.querySelector('.qp-prompt-view').textContent, stylePromptsMock.playful, 'the read-only view shows the current style prompt')
-    assert.equal(container.querySelector('#qp-custom-prompt'), null, 'no custom prompt textarea for a built-in style')
+    assert.ok(container.querySelector('#qp-custom-prompt') === null, 'no custom prompt textarea for a built-in style')
     assert.equal(promptBlock.querySelector('.qp-prompt-view').getAttribute('tabindex'), '0', 'the read-only pre is focusable for keyboard scrolling')
     // 只读 pre 是文本容器、无内部文本节点语义：可编程关联的名称挂 aria-label（与可见标签同文本）
     assert.equal(promptBlock.querySelector('.qp-prompt-view').getAttribute('aria-label'), '俏皮弹幕 的提示词', 'the read-only pre carries an accessible name for the style prompt')
@@ -1092,8 +1155,8 @@ assert.notEqual(tailEntry.options.id, settingsEntry.options.id, 'tail and settin
       styleSelect.dispatchEvent(new dom.window.Event('change', { bubbles: true }))
     })
     await settle(1)
-    promptBlock = styleRow.nextElementSibling
-    assert.ok(promptBlock !== null && promptBlock.querySelector('#qp-custom-prompt') !== null, 'the custom prompt sits directly below the style row')
+    promptBlock = langRow.nextElementSibling
+    assert.ok(promptBlock !== null && promptBlock.querySelector('#qp-custom-prompt') !== null, 'the custom prompt sits directly below the style/language rows')
     assert.equal(container.querySelectorAll('#qp-custom-prompt').length, 1, 'the custom prompt appears exactly once (no longer at the card bottom)')
     const rulesView = promptBlock.querySelector('.qp-prompt-view')
     assert.ok(rulesView !== null, 'custom mode renders the appended output rules read-only view')
@@ -1122,10 +1185,10 @@ assert.notEqual(tailEntry.options.id, settingsEntry.options.id, 'tail and settin
       styleSelect.dispatchEvent(new dom.window.Event('change', { bubbles: true }))
     })
     await settle(1)
-    promptBlock = styleRow.nextElementSibling
+    promptBlock = langRow.nextElementSibling
     assert.ok(promptBlock !== null && promptBlock.querySelector('.qp-prompt-view') !== null, 'the read-only view comes back for a built-in style')
     assert.equal(promptBlock.querySelector('.qp-prompt-view').textContent, stylePromptsMock.narrator, 'the view text follows the switched style')
-    assert.equal(container.querySelector('#qp-custom-prompt'), null, 'the custom prompt disappears for a built-in style')
+    assert.ok(container.querySelector('#qp-custom-prompt') === null, 'the custom prompt disappears for a built-in style')
   } finally {
     root.unmount()
   }
@@ -1134,9 +1197,17 @@ assert.notEqual(tailEntry.options.id, settingsEntry.options.id, 'tail and settin
 // ---- 旧版 host：/status 不带 stylePrompts / outputRules 时不渲染只读块、也不报错 ----
 {
   const savedPrompts = stylePromptsMock
+  const savedPromptsByLang = stylePromptsByLangMock
   const savedRules = outputRulesMock
+  const savedRulesByLang = outputRulesByLangMock
+  const savedRulesAutoByLang = outputRulesAutoByLangMock
+  const savedAutoLanguage = autoLanguageMock
   stylePromptsMock = null
+  stylePromptsByLangMock = null
   outputRulesMock = null
+  outputRulesByLangMock = null
+  outputRulesAutoByLangMock = null
+  autoLanguageMock = null
   try {
     const container = document.createElement('div')
     document.body.appendChild(container)
@@ -1144,7 +1215,7 @@ assert.notEqual(tailEntry.options.id, settingsEntry.options.id, 'tail and settin
     await actFn(async () => { root.render(React.createElement(settingsEntry.component, {})) })
     await settle(2)
     assert.ok(container.querySelector('.qp-settings') !== null, 'the settings card still renders without stylePrompts')
-    assert.equal(container.querySelector('.qp-prompt-view'), null, 'no read-only prompt view without stylePrompts')
+    assert.ok(container.querySelector('.qp-prompt-view') === null, 'no read-only prompt view without stylePrompts')
     const selectSetter = Object.getOwnPropertyDescriptor(dom.window.HTMLSelectElement.prototype, 'value').set
     const styleSelect = container.querySelector('.qp-select[aria-label="风格"]')
     await actFn(async () => {
@@ -1153,11 +1224,15 @@ assert.notEqual(tailEntry.options.id, settingsEntry.options.id, 'tail and settin
     })
     await settle(1)
     assert.ok(container.querySelector('#qp-custom-prompt') !== null, 'custom textarea still renders without outputRules')
-    assert.equal(container.querySelector('.qp-prompt-view'), null, 'no read-only outputRules view without outputRules')
+    assert.ok(container.querySelector('.qp-prompt-view') === null, 'no read-only outputRules view without outputRules')
     root.unmount()
   } finally {
     stylePromptsMock = savedPrompts
+    stylePromptsByLangMock = savedPromptsByLang
     outputRulesMock = savedRules
+    outputRulesByLangMock = savedRulesByLang
+    outputRulesAutoByLangMock = savedRulesAutoByLang
+    autoLanguageMock = savedAutoLanguage
   }
 }
 
@@ -1198,7 +1273,7 @@ assert.notEqual(tailEntry.options.id, settingsEntry.options.id, 'tail and settin
     // 展开高级选项并改两项（展开状态后面要核对「恢复默认」不动它）
     await actFn(async () => { container.querySelector('.qp-adv-head').dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true })) })
     await settle(1)
-    const maxCharsInput = container.querySelector('input[type="number"][aria-label="单句字数上限"]')
+    const maxCharsInput = container.querySelector('input[type="number"][aria-label="单句长度设置"]')
     const fallbackToggle = container.querySelector('input[type="checkbox"][aria-label="失败时用兜底句"]')
     await actFn(async () => { reactProps(maxCharsInput).onChange({ target: { value: '100' } }) })
     await actFn(async () => { fallbackToggle.dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true })) })
@@ -1218,7 +1293,7 @@ assert.notEqual(tailEntry.options.id, settingsEntry.options.id, 'tail and settin
     assert.ok(note !== null && note.textContent.includes('已恢复默认值'), 'the restored-defaults note shows in the save status slot')
     assert.equal(container.querySelector('.qp-select[aria-label="风格"]').value, 'playful', 'style resets to the default')
     assert.equal(container.querySelector('input[type="number"][aria-label="生成超时（秒）"]').value, '120', 'timeout resets to the default')
-    assert.equal(container.querySelector('input[type="number"][aria-label="单句字数上限"]').value, '64', 'maxChars resets to the default')
+    assert.equal(container.querySelector('input[type="number"][aria-label="单句长度设置"]').value, '64', 'maxChars resets to the default')
     assert.equal(container.querySelector('input[type="checkbox"][aria-label="失败时用兜底句"]').checked, true, 'fallback resets to the default')
     // 只重置草稿值：高级选项仍保持展开
     assert.equal(container.querySelector('.qp-adv-head').getAttribute('aria-expanded'), 'true', 'restore keeps the advanced section expanded (draft values only)')
@@ -1260,7 +1335,7 @@ assert.notEqual(tailEntry.options.id, settingsEntry.options.id, 'tail and settin
     // 「失败时用兜底句」在高级选项里：先展开再断言
     await actFn(async () => { container.querySelector('.qp-adv-head').dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true })) })
     await settle(1)
-    assert.equal(container.querySelector('input[type="number"][aria-label="单句字数上限"]').value, '100', 'config non-boolean fields still fill the draft (maxChars)')
+    assert.equal(container.querySelector('input[type="number"][aria-label="单句长度设置"]').value, '100', 'config non-boolean fields still fill the draft (maxChars)')
     const booleanOnLabels = ['启用俏皮话', '跟随会话模型', '素材带上思考过程', '素材脱敏', '失败时用兜底句']
     for (const label of booleanOnLabels) {
       const box = container.querySelector(`input[type="checkbox"][aria-label="${label}"]`)
@@ -1278,11 +1353,12 @@ assert.notEqual(tailEntry.options.id, settingsEntry.options.id, 'tail and settin
     await settle(1)
     assert.equal(container.querySelector('.qp-select[aria-label="风格"]').value, 'roast', 'restore applies the boolean-less defaults (style)')
     assert.equal(container.querySelector('input[type="number"][aria-label="生成超时（秒）"]').value, '240', 'restore applies the boolean-less defaults (timeout)')
-    assert.equal(container.querySelector('input[type="number"][aria-label="单句字数上限"]').value, '48', 'restore applies the boolean-less defaults (maxChars)')
+    assert.equal(container.querySelector('input[type="number"][aria-label="单句长度设置"]').value, '48', 'restore applies the boolean-less defaults (maxChars)')
     for (const label of booleanOnLabels) {
       assert.equal(container.querySelector(`input[type="checkbox"][aria-label="${label}"]`).checked, true, `defaults missing boolean fields falls back to on (${label})`)
     }
     assert.equal(container.querySelector('input[type="checkbox"][aria-label="中断的轮次也生成"]').checked, false, 'defaults missing boolean fields falls back to off (includeInterrupted)')
+    assert.equal(container.querySelector('input[type="checkbox"][aria-label="写入会话日志"]').checked, false, 'missing defaults keep session writing off')
     assert.equal(postBodies.length, 0, 'restore of a boolean-less defaults still sends no save request')
   } finally {
     root.unmount()
@@ -1440,6 +1516,7 @@ assert.notEqual(tailEntry.options.id, settingsEntry.options.id, 'tail and settin
     let stubSlotName = ''
     stubExports.apply({
       effect(setup) { const dispose = setup?.(); return () => dispose?.() },
+      on() {},
       remote: mockCtx.remote,
       slots: {
         inject(name, callback) { stubSlotName = name; callback() },
@@ -1520,6 +1597,161 @@ assert.notEqual(tailEntry.options.id, settingsEntry.options.id, 'tail and settin
     root.unmount()
   } finally {
     dom.window.__ModuleLoader__ = prevLoader
+  }
+}
+
+// ---- 输出语言下拉联动提示词预览、保存携带 outputLanguage、恢复默认重置为 auto ----
+{
+  const container = document.createElement('div')
+  document.body.appendChild(container)
+  const root = createRoot(container)
+  try {
+    postBodies.length = 0
+    await actFn(async () => { root.render(React.createElement(settingsEntry.component, {})) })
+    await settle(2)
+
+    const langSelect = container.querySelector('.qp-select[aria-label="输出语言"]')
+    assert.ok(langSelect !== null, 'outputLanguage select is rendered')
+    assert.equal(langSelect.value, 'auto', 'outputLanguage select defaults to auto')
+    assert.match(langSelect.selectedOptions[0].textContent, /跟随 DSH 界面语言/)
+    assert.equal(container.querySelector('.qp-prompt-view').textContent, stylePromptsByLangMock.zh.playful, 'auto previews in current UI language (zh)')
+
+    // 切到 en：内置风格只读预览立刻切到英文版
+    await actFn(async () => {
+      const setter = Object.getOwnPropertyDescriptor(dom.window.HTMLSelectElement.prototype, 'value').set
+      setter.call(langSelect, 'en')
+      langSelect.dispatchEvent(new dom.window.Event('change', { bubbles: true }))
+    })
+    await settle(1)
+    assert.equal(container.querySelector('.qp-prompt-view').textContent, stylePromptsByLangMock.en.playful, 'selecting en switches read-only preview to English')
+
+    // 切到 custom：显式选 en 时展示强制英文的附加输出规则；切回 auto 时展示非强制规则
+    const styleSelect = container.querySelector('.qp-select[aria-label="风格"]')
+    await actFn(async () => {
+      const setter = Object.getOwnPropertyDescriptor(dom.window.HTMLSelectElement.prototype, 'value').set
+      setter.call(styleSelect, 'custom')
+      styleSelect.dispatchEvent(new dom.window.Event('change', { bubbles: true }))
+    })
+    await settle(1)
+    assert.equal(container.querySelector('.qp-prompt-view').textContent, outputRulesByLangMock.en, 'custom appended output rules use forced rules for explicit en')
+
+    await actFn(async () => {
+      const setter = Object.getOwnPropertyDescriptor(dom.window.HTMLSelectElement.prototype, 'value').set
+      setter.call(langSelect, 'auto')
+      langSelect.dispatchEvent(new dom.window.Event('change', { bubbles: true }))
+    })
+    await settle(1)
+    assert.equal(container.querySelector('.qp-prompt-view').textContent, outputRulesAutoByLangMock.zh, 'custom + auto uses non-forced output rules')
+
+    // 切回 en 并填写 customPrompt 后保存，payload 携带 outputLanguage: 'en'
+    await actFn(async () => {
+      const setter = Object.getOwnPropertyDescriptor(dom.window.HTMLSelectElement.prototype, 'value').set
+      setter.call(langSelect, 'en')
+      langSelect.dispatchEvent(new dom.window.Event('change', { bubbles: true }))
+    })
+    await settle(1)
+    const textarea = container.querySelector('#qp-custom-prompt')
+    const rpKey = Object.keys(textarea).find((k) => k.startsWith('__reactProps$'))
+    await actFn(async () => {
+      textarea[rpKey].onChange({ target: { value: 'Write terse dev notes.' } })
+    })
+    await settle(1)
+    const saveBtn = [...container.querySelectorAll('.qp-actions button')].find((b) => b.textContent === '保存')
+    await actFn(async () => { saveBtn.dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true })) })
+    await settle(2)
+    assert.equal(postBodies.at(-1)?.body?.config?.outputLanguage, 'en', 'save payload includes selected outputLanguage')
+
+    // 点恢复默认：outputLanguage 回到 auto
+    const restoreBtn = [...container.querySelectorAll('.qp-actions button')].find((b) => /恢复默认|Restore defaults/.test(b.textContent))
+    await actFn(async () => { restoreBtn.dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true })) })
+    await settle(1)
+    assert.equal(container.querySelector('.qp-select[aria-label="输出语言"]').value, 'auto', 'restore defaults resets outputLanguage back to auto')
+  } finally {
+    root.unmount()
+  }
+}
+
+// ---- auto 模式下提示词预览以 Host 返回的 autoLanguage 为准（即使与 <html lang> 不同） ----
+{
+  const prevAuto = autoLanguageMock
+  autoLanguageMock = 'en'
+  const container = document.createElement('div')
+  document.body.appendChild(container)
+  const root = createRoot(container)
+  try {
+    await actFn(async () => { root.render(React.createElement(settingsEntry.component, {})) })
+    await settle(2)
+    assert.equal(container.querySelector('.qp-prompt-view').textContent, stylePromptsByLangMock.en.playful, 'auto preview honors Host autoLanguage over <html lang>')
+  } finally {
+    root.unmount()
+    autoLanguageMock = prevAuto
+  }
+}
+
+// ---- 选项保存，恢复默认，以及默认关闭时的记录详情 ----
+{
+  const container = document.createElement('div')
+  const root = createRoot(container)
+  document.body.appendChild(container)
+  const savedList = { ...listRecord }
+  const savedList2 = { ...listRecord2 }
+  const savedFull = { ...fullRecord }
+  const recordedLanguage = {
+    style: 'custom', outputLanguage: 'auto', effectiveLanguage: 'en',
+    text: '調査が完了した。', writeSessionLog: false, recordSeq: null,
+  }
+  try {
+    Object.assign(listRecord, recordedLanguage)
+    Object.assign(fullRecord, recordedLanguage)
+    postBodies.length = 0
+    await actFn(async () => { root.render(React.createElement(settingsEntry.component, {})) })
+    await settle()
+    const writeToggle = container.querySelector('input[type="checkbox"][aria-label="写入会话日志"]')
+    const saveButton = [...container.querySelectorAll('button')].find((button) => button.textContent === '保存')
+    const restoreButton = [...container.querySelectorAll('button')].find((button) => button.textContent === '恢复默认')
+    const click = (node) => actFn(async () => { node.click() })
+
+    assert.equal(writeToggle.checked, false, 'existing configs default to no session log writes')
+    await click(writeToggle)
+    assert.equal(writeToggle.checked, true)
+    await click(restoreButton)
+    assert.equal(writeToggle.checked, false)
+    assert.equal(postBodies.length, 0, 'restore changes the draft only')
+    await click(writeToggle)
+    await click(saveButton)
+    await settle()
+    assert.equal(postBodies.at(-1).body.config.writeSessionLog, true, 'save sends the explicit opt-in')
+
+    await click(container.querySelector('.qp-gen-head'))
+    await settle()
+    await click(container.querySelector('.qp-gen-row'))
+    await settle()
+    const detail = container.querySelector('.qp-gen-detail')
+    assert.match(detail.textContent, /調査が完了した。/)
+    assert.match(detail.textContent, /写入已关闭/)
+    assert.match(detail.textContent, /由自定义提示词决定/)
+    assert.doesNotMatch(detail.textContent, /auto → en/)
+    assert.equal(detail.querySelector('.qp-gen-locate'), null, 'no session locate command for a local-only record')
+
+    // 同一配置下出现兜底句时，记录展示实际兜底语言。
+    Object.assign(listRecord2, recordedLanguage, { source: 'fallback', text: 'Wrapped up.' })
+    await click([...container.querySelectorAll('.qp-gen-head-actions button')]
+      .find((button) => /刷新记录|Refresh records/.test(button.textContent)))
+    await settle()
+    await click(container.querySelectorAll('.qp-gen-row')[1])
+    await settle()
+    assert.match(container.querySelector('.qp-gen-detail').textContent, /兜底语言English/)
+  } finally {
+    await actFn(async () => root.unmount())
+    container.remove()
+    for (const field of ['outputLanguage', 'effectiveLanguage', 'writeSessionLog']) {
+      delete listRecord[field]
+      delete listRecord2[field]
+      delete fullRecord[field]
+    }
+    Object.assign(listRecord, savedList)
+    Object.assign(listRecord2, savedList2)
+    Object.assign(fullRecord, savedFull)
   }
 }
 
