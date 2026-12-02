@@ -19,7 +19,7 @@
 | `package.json` | `@yulaiz/dsh-quip` 包定义与 `dsh.client` 注入目标；唯一运行时依赖 `@deepseek-ai/schemastery` | 是 |
 | `README.md` / `README.en.md` | 中英文主文档（安装、使用、设置说明，同时作为插件详情页） | 是 |
 | `docs/DATA-FORMAT.md` / `docs/DATA-FORMAT.en.md` | 中英文参考文档（文件清单、数据格式与接口契约） | 是 |
-| `icon.svg` / `LICENSE` | 插件图标与 MIT 许可证 | 是 |
+| `icon.png` / `LICENSE` | 插件图标与 MIT 许可证 | 是 |
 | `tests/quip-lib.mjs` | `quip-lib` 与双语风格 / 语言映射单元测试 | 否 |
 | `tests/host-smoke.mjs` | Host 集成冒烟测试（临时目录 mock `dsh-session`，不碰 `$DSH_HOME`） | 否 |
 | `tests/client-render.mjs` | Client `jsdom` 渲染与交互测试 | 否 |

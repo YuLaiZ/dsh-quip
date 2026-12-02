@@ -766,7 +766,7 @@ assert.equal(routes.get('/api/quip/v1/status').auth, 'anonymous')
 // 的兜底值一一对应）。host 不另抄常量表，接口数据直接来自 Config({})；
 // 这里先锁死 Config({}) 的行为本身，再断言接口字段
 const schemaDefaults = {
-  enabled: true, style: 'playful', outputLanguage: 'auto', customPrompt: '', followSessionModel: true,
+  enabled: true, style: 'bigfish', outputLanguage: 'auto', customPrompt: '', followSessionModel: true,
   provider: 'auto', model: 'auto', reasoningEffort: 'auto',
   maxChars: 64, temperature: 1.2, timeoutSeconds: 120,
   includeInterrupted: false, includeReasoning: true, includeRecentContext: false, redact: true,
@@ -2069,7 +2069,7 @@ const runTurnOn = async (sess, turn, userText) => {
 
 // ---- 批次 D：系统提示词的新公共规则、风格枚举与中性兜底池 ----
 {
-  assert.deepEqual(STYLE_IDS, ['playful', 'roast', 'narrator', 'calm'], 'STYLE_IDS exposes the four orthogonal built-in styles')
+  assert.deepEqual(STYLE_IDS, ['bigfish', 'playful', 'roast', 'narrator', 'calm'], 'STYLE_IDS exposes the five built-in styles with bigfish first')
   for (const styleId of STYLE_IDS) {
     const prompt = buildSystemPrompt(styleId, '', { maxChars: 40 })
     assert.ok(prompt.includes('不必逐字计数'), `style ${styleId}: the system prompt says not to count characters`)

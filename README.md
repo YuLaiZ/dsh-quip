@@ -1,17 +1,17 @@
 中文 | [English](./README.en.md)
 
-# <img src="icon.svg" alt="" width="48" height="48" align="absmiddle"> dsh-quip · 俏皮话
+# <img src="icon.png" alt="" width="48" height="48" align="absmiddle"> dsh-quip · 大肥鱼碎碎念
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](./LICENSE)
 
 GitHub：<https://github.com/YuLaiZ/dsh-quip>
 
-**俏皮话**是 DeepSeek Harness（DSH）的回复尾注插件：每轮 AI 回复完成后，用一次独立的已注册模型调用生成一句拟人语气的自评小字，渲染在该轮回复末尾；默认保存到本机生成记录并在重启后恢复，也可按需开启写入会话日志（`plugin record`）。这句话不进入主模型的上下文。
+**大肥鱼碎碎念**（`dsh-quip`）是 DeepSeek Harness（DSH）的回复尾注插件：每轮 AI 回复完成后，用一次独立的已注册模型调用生成一句拟人语气的自评小字，渲染在该轮回复末尾；默认保存到本机生成记录并在重启后恢复，也可按需开启写入会话日志（`plugin record`）。这句话不进入主模型的上下文。
 
 ```
 用户：帮我修一下登录页的滚动条
 ……（助手完成回复）……
- │ （叉腰）这波三个文件一发入魂          ← 俏皮话，回复末尾小字
+ │ 三个文件一发改完，本鱼今天这碗白饭算没白吃          ← 碎碎念尾注，回复末尾小字
 ```
 
 ---
@@ -20,7 +20,7 @@ GitHub：<https://github.com/YuLaiZ/dsh-quip>
 
 - **不占主对话上下文**：由独立模型调用生成，主模型不知道它的存在；不改写任何对话消息。
 - **双语生成与多语言自定义**：默认 `auto` 跟随 DSH 界面语言（中文用中文，其余用英文；DSH 未显式设置语言偏好时使用客户端当前界面语言，取不到时回落英文）。也可选择 `zh` 或 `en` 固定输出语言；使用其他语言时，可在 `custom` 风格 + `auto` 模式下直接用目标语言写提示词（见下文）。插件界面仍跟随 DSH。
-- **多种风格**：`playful` 俏皮弹幕 / `roast` 毒舌自嘲 / `narrator` 旁白解说 / `calm` 冷静复盘 / `custom` 自定义提示词，各有独立系统提示词与兜底池（内置风格均为纯文字、不加 emoji）。
+- **多种风格**：`bigfish` 大肥鱼（默认）/ `playful` 俏皮弹幕 / `roast` 毒舌自嘲 / `narrator` 旁白解说 / `calm` 冷静复盘 / `custom` 自定义提示词，各有独立系统提示词与兜底池（内置风格均为纯文字、不加 emoji）。
 - **模型可选**：设置卡下拉列出全部已注册 provider / model 与思考等级；可跟随会话当前选中的模型，也可固定一个小模型专门生成。
 - **本机持久与可选写会话日志**：生成结果默认保存在本机 `generations/` 记录中并在重启/冷读时恢复；在设置中开启「写入会话日志」（`writeSessionLog`）后，会同步以 `ignorable` plugin record（`plugin:dsh-quip/quip`）写入会话日志，随 fork / 导出携带并用 `after` 锚定所评论的回复。
 - **完整展示**：请求层不设 `maxTokens`（避免思考模型在正文前耗尽配额），展示端也不做长度截断，长度只通过系统提示引导。
@@ -55,7 +55,8 @@ Web 版与桌面版各自独立安装，profile 互不相通。
 
 | 风格 | 感觉 |
 |---|---|
-| `playful` 俏皮弹幕（默认） | 轻松自然的内心弹幕，顺手时小小得意、遇坑时随口吐槽，纯文字不加 emoji |
+| `bigfish` 大肥鱼（默认） | 爱干饭又爱摸鱼的赛博蓝色鲸鱼打工人，自称「本鱼」，慵懒傲娇、网感自然，纯文字不加 emoji |
+| `playful` 俏皮弹幕 | 轻松自然的内心弹幕，顺手时小小得意、遇坑时随口吐槽，纯文字不加 emoji |
 | `roast` 毒舌自嘲 | 温和地损自己，火力对准自己；干得干净时不硬找茬 |
 | `narrator` 旁白解说 | 第三人称冷幽默纪录片 / 赛事旁白，播报本轮人机协作 |
 | `calm` 冷静复盘 | 克制的工程复盘，不复述正文结论，点出过程代价、权衡或隐忧 |
@@ -63,12 +64,12 @@ Web 版与桌面版各自独立安装，profile 互不相通。
 
 ### 设置页
 
-在 DSH 设置中打开 **俏皮话** 卡片，所有配置项均为 volatile，点「保存」即时生效；「恢复默认」只重置草稿，需再点保存生效：
+在 DSH 设置中打开 **大肥鱼碎碎念** 卡片，所有配置项均为 volatile，点「保存」即时生效；「恢复默认」只重置草稿，需再点保存生效：
 
 | 配置 | 默认 | 说明 |
 |---|---|---|
 | `enabled` | `true` | 总开关 |
-| `style` | `playful` | 风格（`playful` / `roast` / `narrator` / `calm` / `custom`） |
+| `style` | `bigfish` | 风格（`bigfish` / `playful` / `roast` / `narrator` / `calm` / `custom`） |
 | `outputLanguage` | `auto` | `auto` 跟随 DSH 界面语言（中文→中文，其余→英文）；`zh` 强制中文；`en` 强制英文 |
 | `customPrompt` | `""` | `custom` 风格的自定义提示词 |
 | `followSessionModel` | `true` | 跟随会话当前选中的模型与思考等级 |
@@ -111,7 +112,7 @@ Web 版与桌面版各自独立安装，profile 互不相通。
 
 项目文件清单、三类数据落盘位置、`plugin:dsh-quip/quip`（`v = 1`）会话日志契约、清除占位行与多帧 zstd 要求、`generations/` 全字段表、HTTP / SSE 诊断端点以及宿主写入器探测原理已拆分为独立参考文档：
 
-- 👉 **[文件清单、数据格式与接口契约](./docs/DATA-FORMAT.md)**（[English](./docs/DATA-FORMAT.en.md)）
+- **[文件清单、数据格式与接口契约](./docs/DATA-FORMAT.md)**（[English](./docs/DATA-FORMAT.en.md)）
 
 ---
 
@@ -123,6 +124,11 @@ npm test        # quip-lib 单元测试 + host 集成冒烟（临时目录 mock 
 ```
 
 本地软链调试：在 DSH 插件页「添加插件」填入 `link:/你的克隆目录`。桌面版修改源码后，改动 profile 目录下的 `cordis.patch.yml`（例如加一行注释）即可触发 HMR 重载，或重启 DSH。
+
+## 致谢与声明
+
+- 本插件为社区个人开发的非商业开源插件，与 DeepSeek 官方无从属关系。
+- 插件名称、默认风格与图标中的「大肥鱼 / Whale-chan」拟人化形象灵感源自广大网友共创的 DeepSeek 社区二创文化，视觉设定参考了 [DeepSeek Whale-chan](https://github.com/Neko3000/deepseek-whalechan) 社区设定项目，特此致谢。
 
 ## License
 

@@ -19,7 +19,7 @@ This document covers the repository file layout, the three persisted data layers
 | `package.json` | `@yulaiz/dsh-quip` manifest and `dsh.client` injection targets; sole runtime dependency `@deepseek-ai/schemastery` | Yes |
 | `README.md` / `README.en.md` | Bilingual main guides (installation, usage, settings, and marketplace detail pages) | Yes |
 | `docs/DATA-FORMAT.md` / `docs/DATA-FORMAT.en.md` | Bilingual technical reference (project layout, data formats, and API contract) | Yes |
-| `icon.svg` / `LICENSE` | Plugin icon and MIT license | Yes |
+| `icon.png` / `LICENSE` | Plugin icon and MIT license | Yes |
 | `tests/quip-lib.mjs` | Unit tests for `quip-lib` and bilingual styles/language mapping | No |
 | `tests/host-smoke.mjs` | Host integration smoke tests (mock `dsh-session` in temp dir; never touches `$DSH_HOME`) | No |
 | `tests/client-render.mjs` | Client `jsdom` rendering and interaction tests | No |

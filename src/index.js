@@ -35,6 +35,7 @@ import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realp
 import { readFile } from 'node:fs/promises'
 import {
   CUSTOM_STYLE_ID,
+  DEFAULT_STYLE_ID,
   OUTPUT_LANGUAGES,
   STYLE_IDS,
   buildOutputRules,
@@ -461,9 +462,9 @@ try {
 
 /** 配置 schema：全部 volatile（GUI 改动即时生效，不重启 entry）。 */
 export const Config = Schema === null ? undefined : Schema.object({
-  enabled: Schema.boolean().default(true).volatile().description('总开关：关闭后不再生成新的俏皮话'),
-  style: Schema.union(STYLE_IDS.concat([CUSTOM_STYLE_ID])).default('playful').volatile()
-    .description('风格：playful 俏皮弹幕 / roast 毒舌自嘲 / narrator 旁白解说 / calm 冷静复盘 / custom 自定义'),
+  enabled: Schema.boolean().default(true).volatile().description('总开关：关闭后不再生成新的碎碎念'),
+  style: Schema.union(STYLE_IDS.concat([CUSTOM_STYLE_ID])).default(DEFAULT_STYLE_ID).volatile()
+    .description('风格：bigfish 大肥鱼 / playful 俏皮弹幕 / roast 毒舌自嘲 / narrator 旁白解说 / calm 冷静复盘 / custom 自定义'),
   outputLanguage: Schema.union(OUTPUT_LANGUAGES).default('auto').volatile()
     .description('输出语言：auto 跟随 DSH 界面语言（中文用中文，其余用英文）/ zh 强制中文 / en 强制英文'),
   customPrompt: Schema.string().default('').volatile().role('textarea')
@@ -530,7 +531,7 @@ function currentConfig(config) {
   const outputLanguage = OUTPUT_LANGUAGES.includes(rawLang) ? rawLang : 'auto'
   return {
     enabled: readConfig(config, 'enabled', true),
-    style: readConfig(config, 'style', 'playful'),
+    style: readConfig(config, 'style', DEFAULT_STYLE_ID),
     outputLanguage,
     customPrompt: readConfig(config, 'customPrompt', ''),
     followSessionModel: readConfig(config, 'followSessionModel', true),
@@ -1530,14 +1531,14 @@ export function apply(ctx, config) {
       : null
     /** 路由与思考等级解析完成的时刻（相对发起时刻）：之后的耗时都算模型的。 */
     const routeMs = Date.now() - startedAt
-    // custom 风格若未填写有效提示词（例如直接改配置文件留空），显式回退到 playful 并如实记录风格，
-    // 避免提示词走了 playful 而日志/去重仍写着 custom。
+    // custom 风格若未填写有效提示词（例如直接改配置文件留空），显式回退到默认风格并如实记录风格，
+    // 避免提示词走了默认风格而日志/去重仍写着 custom。
     const emptyCustomPrompt = conf.style === CUSTOM_STYLE_ID
       && (typeof conf.customPrompt !== 'string' || conf.customPrompt.trim() === '')
     if (emptyCustomPrompt) {
-      ctx.logger.warn(`${PLUGIN_TAG}: style is "custom" but customPrompt is empty; falling back to "playful"`)
+      ctx.logger.warn(`${PLUGIN_TAG}: style is "custom" but customPrompt is empty; falling back to "${DEFAULT_STYLE_ID}"`)
     }
-    const effectiveStyle = emptyCustomPrompt ? 'playful' : conf.style
+    const effectiveStyle = emptyCustomPrompt ? DEFAULT_STYLE_ID : conf.style
     // 轻量前情（可选，默认关闭）：仅在开启时拉取本会话最近 3 轮的脱敏简短摘要，置于本轮素材之前。
     const recentSummaries = conf.includeRecentContext
       ? await recentSessionContext(sessionId, material.turn, () => disposedAbort)

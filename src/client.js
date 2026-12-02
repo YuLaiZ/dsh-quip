@@ -63,14 +63,14 @@ window.__ModuleLoader__.load({
     // ---- 文案（zh 为主，en 兜底；meta 部分由 locale/*.json 提供） ----
     const DICTS = {
       zh: {
-        settingsNav: '俏皮话',
+        settingsNav: '大肥鱼碎碎念',
         settingsHint: '每轮回复完成后，用独立模型生成一句自评小字，显示在该轮回复末尾。',
-        waiting: '正在想一句俏皮话…',
-        enabled: '启用俏皮话',
+        waiting: '大肥鱼正在碎碎念…',
+        enabled: '启用大肥鱼碎碎念',
         style: '风格',
-        styles: { playful: '俏皮弹幕', roast: '毒舌自嘲', narrator: '旁白解说', calm: '冷静复盘', custom: '自定义' },
+        styles: { bigfish: '大肥鱼', playful: '俏皮弹幕', roast: '毒舌自嘲', narrator: '旁白解说', calm: '冷静复盘', custom: '自定义' },
         outputLanguage: '输出语言',
-        outputLanguageHint: '控制俏皮话与兜底句使用的语言；自定义风格选「自动」时尊重提示词自身语言。插件界面文字仍跟随宿主语言。',
+        outputLanguageHint: '控制碎碎念与兜底句使用的语言；自定义风格选「自动」时尊重提示词自身语言。插件界面文字仍跟随宿主语言。',
         outputLanguages: { auto: '自动（跟随 DSH 界面语言）', zh: '中文', en: 'English' },
         customPrompt: '自定义提示词',
         customPromptHint: '描述人设、视角与语气（无需写字数上限、禁换行等格式规则，系统会自动附加在末尾）。',
@@ -158,7 +158,7 @@ window.__ModuleLoader__.load({
         genContextWindow: '模型窗口',
         genHostVersion: '宿主版本',
         genRawText: '输出原文',
-        genReasoning: '俏皮话模型的思考',
+        genReasoning: '碎碎念模型的思考',
         genConfig: '配置快照',
         genOutputLanguage: '目标输出语言',
         genLanguageFromPrompt: '由自定义提示词决定',
@@ -176,12 +176,12 @@ window.__ModuleLoader__.load({
         advHistoryPerSessionHint: '每个会话只保留最近这么多条小字，超出的最早小字停止显示；会话日志与生成记录不受影响。调大后需重新打开会话才会读回更多。范围 4–512。',
       },
       en: {
-        settingsNav: 'Quip footer',
+        settingsNav: 'Whale-chan Quips',
         settingsHint: 'After each completed reply, generates a one-line self-review with an independent model call, shown at the end of that turn.',
-        waiting: 'Thinking of a one-liner…',
-        enabled: 'Enable quips',
+        waiting: 'Whale-chan is mumbling…',
+        enabled: 'Enable Whale-chan Quips',
         style: 'Style',
-        styles: { playful: 'Playful', roast: 'Self-roasting', narrator: 'Narrator', calm: 'Calm review', custom: 'Custom' },
+        styles: { bigfish: 'Whale-chan', playful: 'Playful', roast: 'Self-roasting', narrator: 'Narrator', calm: 'Calm review', custom: 'Custom' },
         outputLanguage: 'Output language',
         outputLanguageHint: 'Language for generated quips and fallbacks; under Custom + Auto, the persona prompt controls its own language. Plugin UI still follows the host.',
         outputLanguages: { auto: 'Auto (follow DSH interface language)', zh: '中文', en: 'English' },
@@ -855,7 +855,7 @@ window.__ModuleLoader__.load({
     function draftFrom(source) {
       return {
         enabled: source?.enabled !== false,
-        style: source?.style ?? 'playful',
+        style: source?.style ?? 'bigfish',
         outputLanguage: source?.outputLanguage === 'zh' || source?.outputLanguage === 'en' ? source.outputLanguage : 'auto',
         customPrompt: source?.customPrompt ?? '',
         model: source?.provider === 'auto' && source?.model === 'auto'
@@ -1538,7 +1538,7 @@ window.__ModuleLoader__.load({
         ? makeButton({ onClick: onResetDefaults, 'aria-label': tr('restoreDefaults') }, tr('restoreDefaults'))
         : null
 
-      const styleIds = Array.isArray(status?.styles) ? status.styles : ['playful', 'roast', 'narrator', 'calm', 'custom']
+      const styleIds = Array.isArray(status?.styles) ? status.styles : ['bigfish', 'playful', 'roast', 'narrator', 'calm', 'custom']
       const styleSelect = h('select', {
         className: 'qp-select', value: draft.style, 'aria-label': tr('style'),
         onChange: (event) => patch({ style: event.target.value }),
@@ -1799,6 +1799,35 @@ window.__ModuleLoader__.load({
           { name: 'settings.section', id: SECTION_ID, order: SECTION_ORDER, label: () => tr('settingsNav') },
           (slotProps) => h(QuipSettings, { ...slotProps, remote: ctx.remote }),
         ))
+
+        // 设置页侧栏图标（DSH 0.2.2+ 的 settings.section.icon 槽位；与 SECTION_ID 同 id）
+        // 极简线性「气泡引号」（MessageSquareQuote 风格，匹配宿主 Lucide 侧栏图标）
+        const SettingsNavQuipIcon = (iconProps) => {
+          const edge = typeof iconProps?.size === 'number' ? iconProps.size : 16
+          return h('svg', {
+            width: edge,
+            height: edge,
+            viewBox: '0 0 24 24',
+            fill: 'none',
+            stroke: 'currentColor',
+            strokeWidth: '1.8',
+            strokeLinecap: 'round',
+            strokeLinejoin: 'round',
+            'aria-hidden': 'true',
+            style: { display: 'block', flexShrink: 0 },
+          },
+          h('path', { d: 'M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z' }),
+          h('path', { d: 'M9 12V9.5c0-.8.6-1.5 1.5-1.5' }),
+          h('path', { d: 'M14 12V9.5c0-.8.6-1.5 1.5-1.5' }))
+        }
+        try {
+          ctx.slots.inject('settings.section.icon', () => ctx.slots.register(
+            { name: 'settings.section.icon', id: SECTION_ID },
+            SettingsNavQuipIcon,
+          ))
+        } catch {
+          /* 旧版宿主无 settings.section.icon 槽位：静默回退默认齿轮图标 */
+        }
       },
     }
   },

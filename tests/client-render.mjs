@@ -84,6 +84,7 @@ const statusConfig = { enabled: true, style: 'playful', outputLanguage: 'auto', 
 // 内置风格的完整提示词 mock（host /status 新增的 stylePrompts 字段，按已保存的字数上限渲染）；
 // 整体置 null 可模拟旧版 host（响应不带该字段），用完恢复
 let stylePromptsMock = {
+  bigfish: 'bigfish 风格的完整提示词（mock）',
   playful: 'playful 风格的完整提示词（mock）',
   roast: 'roast 风格的完整提示词（mock）',
   narrator: 'narrator 风格的完整提示词（mock）',
@@ -92,6 +93,7 @@ let stylePromptsMock = {
 let stylePromptsByLangMock = {
   zh: stylePromptsMock,
   en: {
+    bigfish: 'bigfish English prompt (mock)',
     playful: 'playful English prompt (mock)',
     roast: 'roast English prompt (mock)',
     narrator: 'narrator English prompt (mock)',
@@ -111,7 +113,7 @@ let outputRulesAutoByLangMock = {
 // /status 的 defaults：host 从 schema 现算的全量默认值，「恢复默认」按钮的数据来源；
 // 整体置 null 可模拟旧版 host（响应不带该字段），用完恢复
 let defaultsMock = {
-  enabled: true, style: 'playful', outputLanguage: 'auto', customPrompt: '', followSessionModel: true,
+  enabled: true, style: 'bigfish', outputLanguage: 'auto', customPrompt: '', followSessionModel: true,
   provider: 'auto', model: 'auto', reasoningEffort: 'auto',
   maxChars: 64, temperature: 1.2, timeoutSeconds: 120,
   includeInterrupted: false, includeReasoning: true, includeRecentContext: false, redact: true,
@@ -137,7 +139,7 @@ globalThis.fetch = dom.window.fetch = async (url, init) => {
             { id: 'hy4flash-free', name: 'Hy4 flash', efforts: [{ id: 'high', name: 'High' }], defaultEffort: 'high' },
           ] },
         ],
-        styles: ['playful', 'roast', 'narrator', 'calm', 'custom'],
+        styles: ['bigfish', 'playful', 'roast', 'narrator', 'calm', 'custom'],
         outputLanguages: ['auto', 'zh', 'en'],
         autoLanguage: autoLanguageMock,
         // 每个内置风格的完整提示词（旧版 host 场景由 stylePromptsMock = null 模拟）
@@ -290,11 +292,26 @@ for (const [name, callback] of injected.entries()) { currentSlotName = name; cal
 
 const tailEntry = registered.get('conversation.chat.turnTail:dsh-quip')
 const settingsEntry = registered.get('settings.section:dsh-quip-settings')
+const settingsIconEntry = registered.get('settings.section.icon:dsh-quip-settings')
 const inputEntry = registered.get('conversation.input.dock:dsh-quip-session')
 assert.ok(tailEntry, 'tail component registered')
 assert.ok(settingsEntry, 'settings component registered')
+assert.ok(settingsIconEntry, 'settings nav icon component registered under the same id')
+assert.equal(settingsEntry.options.label(), '大肥鱼碎碎念', 'settings nav label uses the Chinese plugin title')
 // 两个槽登记 id 必须不同（同 id 会互相干扰，见 0.2.2 修复）
 assert.notEqual(tailEntry.options.id, settingsEntry.options.id, 'tail and settings ids differ')
+{
+  const iconContainer = document.createElement('div')
+  const iconRoot = createRoot(iconContainer)
+  try {
+    await actFn(async () => { iconRoot.render(React.createElement(settingsIconEntry.component, { size: 16 })) })
+    const svg = iconContainer.querySelector('svg')
+    assert.ok(svg !== null, 'settings nav icon renders an svg')
+    assert.equal(svg.getAttribute('width'), '16', 'settings nav icon honors size prop')
+  } finally {
+    await actFn(async () => iconRoot.unmount())
+  }
+}
 
 // ---- 空白会话先从输入区上报，尾注挂载后复用同一 SSE 连接 ----
 {
@@ -387,7 +404,7 @@ assert.notEqual(tailEntry.options.id, settingsEntry.options.id, 'tail and settin
   // aria-label 不进 textContent，读属性断言无障碍标签
   const waitNode = container.querySelector('[data-quip-waiting="true"]')
   assert.ok(waitNode !== null, 'waiting node found')
-  assert.ok((waitNode.getAttribute('aria-label') ?? '').includes('俏皮话'), 'placeholder is labelled for assistive tech')
+  assert.ok((waitNode.getAttribute('aria-label') ?? '').includes('碎碎念'), 'placeholder is labelled for assistive tech')
   root.unmount()
 }
 
@@ -1291,7 +1308,7 @@ assert.notEqual(tailEntry.options.id, settingsEntry.options.id, 'tail and settin
     assert.equal(postBodies.length, postsBefore, 'restoring defaults sends no save request')
     const note = container.querySelector('.qp-status')
     assert.ok(note !== null && note.textContent.includes('已恢复默认值'), 'the restored-defaults note shows in the save status slot')
-    assert.equal(container.querySelector('.qp-select[aria-label="风格"]').value, 'playful', 'style resets to the default')
+    assert.equal(container.querySelector('.qp-select[aria-label="风格"]').value, 'bigfish', 'style resets to the default')
     assert.equal(container.querySelector('input[type="number"][aria-label="生成超时（秒）"]').value, '120', 'timeout resets to the default')
     assert.equal(container.querySelector('input[type="number"][aria-label="单句长度设置"]').value, '64', 'maxChars resets to the default')
     assert.equal(container.querySelector('input[type="checkbox"][aria-label="失败时用兜底句"]').checked, true, 'fallback resets to the default')
@@ -1336,7 +1353,7 @@ assert.notEqual(tailEntry.options.id, settingsEntry.options.id, 'tail and settin
     await actFn(async () => { container.querySelector('.qp-adv-head').dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true })) })
     await settle(1)
     assert.equal(container.querySelector('input[type="number"][aria-label="单句长度设置"]').value, '100', 'config non-boolean fields still fill the draft (maxChars)')
-    const booleanOnLabels = ['启用俏皮话', '跟随会话模型', '素材带上思考过程', '素材脱敏', '失败时用兜底句']
+    const booleanOnLabels = ['启用大肥鱼碎碎念', '跟随会话模型', '素材带上思考过程', '素材脱敏', '失败时用兜底句']
     for (const label of booleanOnLabels) {
       const box = container.querySelector(`input[type="checkbox"][aria-label="${label}"]`)
       assert.ok(box !== null, `boolean checkbox rendered for ${label}`)
