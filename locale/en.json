@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "Quip footer",
-    "description": "After each completed reply, an independent registered-model call writes a one-line comment shown at the end of that turn; persisted into the session log as a plugin record so it survives restarts and travels with forks/exports. Styles: playful, self-roasting, narrator, calm review, or custom; model selectable.",
-    "detail": "docs/DETAIL.md"
+    "description": "After each completed reply, an independent registered-model call writes a one-line comment shown at the end of that turn; stored in local generation logs for reload recovery by default, with an optional toggle to write plugin records into the session log for forks/exports and plugin:* usage trackers. Styles: playful, self-roasting, narrator, calm review, or custom; model and output language selectable.",
+    "detail": "README.en.md"
   }
 }
