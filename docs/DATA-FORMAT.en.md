@@ -114,7 +114,7 @@ Each JSON line mirrors the trace object:
 - Identity & coordinates: `ts`, `session`, `turn`, `style`, `recordSeq`, `step`, `messageId`, `afterSeq`, `afterMessageId`, `turnEndSeq`, `file`
 - Language selection: `outputLanguage` (`auto`, `zh`, or `en`) and `effectiveLanguage` (`zh` or `en`); older entries may omit both fields
 - Routing & metadata: `provider`, `model`, `reasoningEffort`, `configuredReasoningEffort`, `effortsOffered`, `providerDefaultEffort`, `modelContextWindow`, `modelDefaultMaxTokens`, `temperature`, `purpose`, `routeSource`
-- Config & versions: `maxChars`, `includeReasoning`, `fallbackEnabled`, `writeSessionLog`, `redacted`, `pluginVersion`, `hostVersion`
+- Config & versions: `maxChars`, `includeReasoning`, `includeRecentContext`, `fallbackEnabled`, `writeSessionLog`, `redacted`, `pluginVersion`, `hostVersion`
 - Content & outcome: `material`, `systemPrompt`, `text`, `rawText`, `reasoningText`, `outcome`, `source`, `usage`, `durationMs`, `chunks`, `timing` (`routeMs`, `rebuildMs`, `firstChunkMs`, `firstTextMs`, `streamMs`, `persistMs`), `finishKind`, `failure`, `replayState`, `timedOut`, `timeoutMs`, `turnReason`, `error`
 
 ---

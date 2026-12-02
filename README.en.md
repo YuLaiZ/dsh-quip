@@ -79,6 +79,7 @@ Open the **Quip footer** section in DSH Settings. All fields are volatile and ap
 | `timeoutSeconds` | `120` | Generation timeout in seconds (range 5–600) |
 | `includeInterrupted` | `false` | Attempt generation for interrupted turns using partial output |
 | `includeReasoning` | `true` | Include the first and last non-empty reasoning blocks (verbatim) |
+| `includeRecentContext` | `false` | Include brief redacted summaries of up to the 3 previous turns in this session (truncated user/assistant lines, tool count, and duration; no full text or reasoning; off by default) |
 | `redact` | `true` | Replace suspected keys, tokens, and passwords with `[redacted]` before sending and logging |
 | `writeSessionLog` | `false` | Write new quips and token usage into the session log as `plugin:dsh-quip/quip` records (off by default, stored locally in `generations/`; turn on to include in forks/exports and expose usage to `plugin:*`-aware trackers) |
 | `fallback` | `true` | Use the built-in style fallback pool when generation fails |

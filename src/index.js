@@ -44,10 +44,14 @@ import {
   resolveOutputLanguage,
 } from './styles.js'
 import {
+  RECENT_CONTEXT_TURNS,
+  extractRecentTurnSummaries,
   foldEvent,
   freshTurnMaterial,
   materialWorthQuip,
   renderMaterial,
+  renderRecentContext,
+  summarizeTurnMaterial,
 } from './quip-lib.js'
 
 // ---- 常量 ----
@@ -483,6 +487,8 @@ export const Config = Schema === null ? undefined : Schema.object({
     .description('被中断的轮次也尝试生成（素材为已输出的部分）'),
   includeReasoning: Schema.boolean().default(true).volatile()
     .description('素材带上本轮第一个和最近一个思考（全文）；关闭可省输入 token'),
+  includeRecentContext: Schema.boolean().default(false).volatile()
+    .description('素材带上本会话最近 3 轮的轻量前情摘要（不含全文与思考，始终脱敏）；默认关闭'),
   redact: Schema.boolean().default(true).volatile()
     .description('素材脱敏：把疑似密钥 / token / 密码替换为 [redacted] 后再发给模型；关闭后密钥会原样进模型，也会明文写进生成记录'),
   writeSessionLog: Schema.boolean().default(false).volatile()
@@ -536,6 +542,7 @@ function currentConfig(config) {
     timeoutSeconds: clampTimeoutSeconds(readConfig(config, 'timeoutSeconds', DEFAULT_TIMEOUT_SECONDS)),
     includeInterrupted: readConfig(config, 'includeInterrupted', false),
     includeReasoning: readConfig(config, 'includeReasoning', true),
+    includeRecentContext: readConfig(config, 'includeRecentContext', false) === true,
     // 只有显式 false 才关脱敏：缺省、null、无法识别的值都按「开」处理，宁可多脱
     redact: readConfig(config, 'redact', true) !== false,
     writeSessionLog: readConfig(config, 'writeSessionLog', false) === true,
@@ -884,6 +891,12 @@ export function apply(ctx, config) {
   const incompleteSessions = new Set()
   /** @type {Map<string, import('./quip-lib.js').TurnMaterial>} 进行中一轮的素材折叠器。 */
   const folding = new Map()
+  /** 每会话轻量前情摘要缓存上限：留出余量，防止相邻轮并发生成时把在途轮次所需的前情挤出。 */
+  const RECENT_SUMMARY_CACHE_LIMIT = RECENT_CONTEXT_TURNS + 4
+  /** @type {Map<string, Array<ReturnType<typeof summarizeTurnMaterial>>>} 每会话最近几轮的轻量摘要（按 turn 升序，始终脱敏）。 */
+  const recentTurnSummaries = new Map()
+  /** @type {Set<string>} 已尝试过会话日志冷读补齐前情摘要的会话（避免重复读盘）。 */
+  const recentContextHydrated = new Set()
   /** @type {Map<string, Set<import('node:http').ServerResponse>>} 每会话 SSE 订阅者。 */
   const watchers = new Map()
   /**
@@ -1224,6 +1237,86 @@ export function apply(ctx, config) {
   }
 
   /**
+   * 清理某会话 `turn >= fromTurn` 的失效摘要（用于 rewind / 分支回退）。
+   * 在 `turn/start` 立即执行：即使回退后的新轮次是空轮，旧分支的轮次也不会复活。
+   */
+  function pruneTurnSummariesFrom(sessionId, fromTurn) {
+    if (!Number.isInteger(fromTurn) || fromTurn < 0) return
+    const list = recentTurnSummaries.get(sessionId)
+    if (list === undefined) return
+    const kept = list.filter((item) => item.turn < fromTurn)
+    if (kept.length === 0) recentTurnSummaries.delete(sessionId)
+    else if (kept.length !== list.length) recentTurnSummaries.set(sessionId, kept)
+  }
+
+  /**
+   * 将一组摘要与会话现有缓存按 turn 合并、升序排序并截留最近 RECENT_SUMMARY_CACHE_LIMIT 条。
+   * `preferExisting` 为 true 时（冷读合并），内存中已有的实时摘要优先于冷读结果。
+   */
+  function mergeTurnSummaries(sessionId, incoming, { preferExisting = false } = {}) {
+    const existing = recentTurnSummaries.get(sessionId) ?? []
+    const byTurn = new Map()
+    const first = preferExisting ? incoming : existing
+    const second = preferExisting ? existing : incoming
+    for (const item of first) {
+      if (item && Number.isInteger(item.turn) && item.turn >= 0) byTurn.set(item.turn, item)
+    }
+    for (const item of second) {
+      if (item && Number.isInteger(item.turn) && item.turn >= 0) byTurn.set(item.turn, item)
+    }
+    const merged = [...byTurn.values()].sort((a, b) => a.turn - b.turn)
+    if (merged.length === 0) return
+    recentTurnSummaries.set(sessionId, merged.length > RECENT_SUMMARY_CACHE_LIMIT
+      ? merged.slice(-RECENT_SUMMARY_CACHE_LIMIT)
+      : merged)
+  }
+
+  /** 记录一轮完成的轻量摘要：先裁掉 `>= summary.turn` 的失效条目再追加，与 turn/start 清理构成双保险。 */
+  function recordTurnSummary(sessionId, summary) {
+    if (!summary || !Number.isInteger(summary.turn) || summary.turn < 0) return
+    pruneTurnSummariesFrom(sessionId, summary.turn)
+    const list = recentTurnSummaries.get(sessionId) ?? []
+    list.push(summary)
+    if (list.length > RECENT_SUMMARY_CACHE_LIMIT) list.splice(0, list.length - RECENT_SUMMARY_CACHE_LIMIT)
+    recentTurnSummaries.set(sessionId, list)
+  }
+
+  /**
+   * 取某会话当前轮次之前的最近 RECENT_CONTEXT_TURNS 条轻量前情摘要。
+   * 仅在 `includeRecentContext` 开启时调用；内存不足且未冷读过时从会话日志补齐一次。
+   * 冷读返回前若会话已 dispose（`isAborted()` 为真），直接放弃且不回写缓存，防止内存泄漏。
+   * @param {string} sessionId - 会话 id。
+   * @param {number} currentTurn - 当前轮次号。
+   * @param {() => boolean} [isAborted] - 返回会话是否已在途关闭的探测函数。
+   * @returns {Promise<Array<ReturnType<typeof summarizeTurnMaterial>>>}
+   */
+  async function recentSessionContext(sessionId, currentTurn, isAborted) {
+    if (!Number.isInteger(currentTurn) || currentTurn <= 0) return []
+    const expected = Math.min(Math.max(0, currentTurn - 1), RECENT_CONTEXT_TURNS)
+    const existing = (recentTurnSummaries.get(sessionId) ?? []).filter((item) => item.turn < currentTurn)
+    if (expected > 0 && !recentContextHydrated.has(sessionId) && existing.length < expected) {
+      const sessionQuery = ctx.get('sessionQuery')
+      if (sessionQuery !== undefined && typeof sessionQuery.readSession === 'function') {
+        try {
+          const snapshot = await sessionQuery.readSession(sessionId)
+          if (isAborted?.() === true) return []
+          const events = Array.isArray(snapshot?.events) ? snapshot.events : []
+          const recovered = extractRecentTurnSummaries(events, currentTurn, RECENT_CONTEXT_TURNS, { redact: true })
+          recentContextHydrated.add(sessionId)
+          if (recovered.length > 0) mergeTurnSummaries(sessionId, recovered, { preferExisting: true })
+        } catch (error) {
+          ctx.logger.debug(`${PLUGIN_TAG}: hydrate recent context failed: %s`, describeError(error).message)
+        }
+      } else {
+        recentContextHydrated.add(sessionId)
+      }
+    }
+    return (recentTurnSummaries.get(sessionId) ?? [])
+      .filter((item) => item.turn < currentTurn)
+      .slice(-RECENT_CONTEXT_TURNS)
+  }
+
+  /**
    * 历史去重段落的引导语（发给生成模型看）：连续几轮一个腔调很乏味，先把用过的摆出来。
    */
   const RECENT_QUIPS_PREAMBLE = '下面是本会话最近几轮已经用过的尾注，请换个切入点、句式和用词，不要与它们相似：'
@@ -1445,6 +1538,13 @@ export function apply(ctx, config) {
       ctx.logger.warn(`${PLUGIN_TAG}: style is "custom" but customPrompt is empty; falling back to "playful"`)
     }
     const effectiveStyle = emptyCustomPrompt ? 'playful' : conf.style
+    // 轻量前情（可选，默认关闭）：仅在开启时拉取本会话最近 3 轮的脱敏简短摘要，置于本轮素材之前。
+    const recentSummaries = conf.includeRecentContext
+      ? await recentSessionContext(sessionId, material.turn, () => disposedAbort)
+      : []
+    const recentContextText = recentSummaries.length > 0
+      ? renderRecentContext(recentSummaries, { lang: effectiveLang, redact: true })
+      : ''
     // 历史去重：本会话最近用过的尾注作为素材的附加段，排在固定指令行之前（素材保持
     // 「内容 → 指令」的结构）。冷读（内存 miss）发生在路由耗时记完之后，routeMs 口径不变；
     // 没有历史（首轮 / 无日志）就不追加这一段。
@@ -1459,6 +1559,7 @@ export function apply(ctx, config) {
     })
     const materialText = renderMaterial(material, {
       includeReasoning: conf.includeReasoning,
+      recentContext: recentContextText,
       lang: effectiveLang,
       appendix: recentQuips.length > 0 ? `${recentPreamble}\n${recentQuips.join('\n')}` : '',
     })
@@ -1552,6 +1653,7 @@ export function apply(ctx, config) {
       // 影响生成、素材与兜底的配置快照
       maxChars: conf.maxChars,
       includeReasoning: conf.includeReasoning,
+      includeRecentContext: conf.includeRecentContext,
       fallbackEnabled: conf.fallback,
       writeSessionLog: conf.writeSessionLog,
       redacted: conf.redact,
@@ -1788,6 +1890,8 @@ export function apply(ctx, config) {
       const material = freshTurnMaterial()
       material.turn = event.data?.turn ?? -1
       material.startedAt = typeof event.time === 'number' ? event.time : Date.now()
+      // Rewind / 分支回退防护：新轮次开始即裁掉缓存中 >= 该轮次的旧摘要，即使新轮次为空轮也不会复活旧分支
+      if (Number.isInteger(material.turn) && material.turn >= 0) pruneTurnSummariesFrom(sessionId, material.turn)
       folding.set(sessionId, material)
       return
     }
@@ -1822,6 +1926,10 @@ export function apply(ctx, config) {
   function finishTurn(session, material, event) {
     // 结束原因与 turn/end 的 seq（record.after 的直接前驱锚点）都由 foldEvent 记
     foldEvent(material, event, { redact: currentConfig(config).redact })
+    // 始终记下轻量摘要（脱敏版），不依赖总开关或前情开关：会话中途开启轻量前情时立即可用
+    if (Number.isInteger(material.turn) && material.turn >= 0 && materialWorthQuip(material)) {
+      recordTurnSummary(session.id, summarizeTurnMaterial(material, { redact: true }))
+    }
     const reason = event.data?.reason?.kind ?? 'completed'
     const conf = currentConfig(config)
     // 决定不生成的每个出口都补一帧 done：前端的「生成中」徽标不能停在半路。
@@ -1885,6 +1993,12 @@ export function apply(ctx, config) {
         if (events[i]?.type === 'turn/start' && events[i]?.data?.turn === turn) { start = i; break }
       }
       if (start < 0) return null
+      // 轮次中途重载补折已读过会话日志：若前情开关开启且尚未冷读，顺手复用同一份 events 预热缓存，避免二次读盘
+      if (currentConfig(config).includeRecentContext && !recentContextHydrated.has(session.id)) {
+        const recovered = extractRecentTurnSummaries(events, turn, RECENT_CONTEXT_TURNS, { redact: true })
+        recentContextHydrated.add(session.id)
+        if (recovered.length > 0) mergeTurnSummaries(session.id, recovered, { preferExisting: true })
+      }
       const material = freshTurnMaterial()
       // 实际折进素材的事件数：边界提前跳出后与「start 到末尾」的长度不再相等，日志要记真实的
       let folded = 0
@@ -1927,6 +2041,8 @@ export function apply(ctx, config) {
       abortsInFlight.delete(sessionId)
     }
     folding.delete(sessionId)
+    recentTurnSummaries.delete(sessionId)
+    recentContextHydrated.delete(sessionId)
     quips.delete(sessionId)
     // 「缓存可能不完整」的标记跟着缓存一起清：会话重新冷读后重新判定
     incompleteSessions.delete(sessionId)
@@ -2221,7 +2337,7 @@ export function apply(ctx, config) {
           const patch = body && typeof body === 'object' && body.config && typeof body.config === 'object'
             ? body.config
             : body
-          const allowed = ['enabled', 'style', 'outputLanguage', 'customPrompt', 'followSessionModel', 'provider', 'model', 'reasoningEffort', 'maxChars', 'temperature', 'timeoutSeconds', 'includeInterrupted', 'includeReasoning', 'redact', 'writeSessionLog', 'fallback', 'historyPerSession']
+          const allowed = ['enabled', 'style', 'outputLanguage', 'customPrompt', 'followSessionModel', 'provider', 'model', 'reasoningEffort', 'maxChars', 'temperature', 'timeoutSeconds', 'includeInterrupted', 'includeReasoning', 'includeRecentContext', 'redact', 'writeSessionLog', 'fallback', 'historyPerSession']
           const next = {}
           for (const key of allowed) {
             if (Object.prototype.hasOwnProperty.call(patch, key)) next[key] = patch[key]
@@ -2232,6 +2348,10 @@ export function apply(ctx, config) {
           }
           if ('outputLanguage' in next && !OUTPUT_LANGUAGES.includes(next.outputLanguage)) {
             sendJson(res, 400, { error: `outputLanguage must be one of: ${OUTPUT_LANGUAGES.join(', ')}` })
+            return
+          }
+          if ('includeRecentContext' in next && typeof next.includeRecentContext !== 'boolean') {
+            sendJson(res, 400, { error: 'includeRecentContext must be a boolean' })
             return
           }
           if ('writeSessionLog' in next && typeof next.writeSessionLog !== 'boolean') {

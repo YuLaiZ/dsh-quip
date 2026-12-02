@@ -414,6 +414,36 @@ function logFixtureOf(id) {
   }
   if (id === 'session-model-restore') return { events: modelRestoreEvents }
   if (id === 'session-model-live') return { events: modelLiveEvents }
+  if (id === 'session-recent-cold') {
+    const base = Date.now() - 60_000
+    return {
+      events: [1, 2, 3, 4].flatMap((turn) => ([
+        { type: 'turn/start', seq: turn * 10, time: base + turn * 5000, data: { turn } },
+        { type: 'user/message', seq: turn * 10 + 1, time: base + turn * 5000 + 100, data: { source: { kind: 'user' }, content: [{ type: 'text', text: `冷恢复用户轮${turn}` }] } },
+        { type: 'tool/call', seq: turn * 10 + 2, time: base + turn * 5000 + 500, data: { name: 'read_file' } },
+        { type: 'assistant/message', seq: turn * 10 + 3, time: base + turn * 5000 + 2000, data: { turn, step: 1, message: { id: `rc-${turn}`, source: { kind: 'model', provider: 'deepseek', model: 'deepseek-chat' }, content: [{ type: 'text', text: `冷恢复助手轮${turn}` }] } } },
+        { type: 'turn/end', seq: turn * 10 + 4, time: base + turn * 5000 + 3000, data: { turn, reason: { kind: 'completed' } } },
+      ])),
+    }
+  }
+  if (id === 'session-recent-rebuild') {
+    const base = Date.now() - 30_000
+    return {
+      events: [
+        { type: 'turn/start', seq: 10, time: base, data: { turn: 1 } },
+        { type: 'user/message', seq: 11, time: base + 100, data: { source: { kind: 'user' }, content: [{ type: 'text', text: '补折前情轮1用户' }] } },
+        { type: 'assistant/message', seq: 12, time: base + 1000, data: { turn: 1, step: 1, message: { id: 'rr-1', source: { kind: 'model', provider: 'deepseek', model: 'deepseek-chat' }, content: [{ type: 'text', text: '补折前情轮1助手' }] } } },
+        { type: 'turn/end', seq: 13, time: base + 2000, data: { turn: 1, reason: { kind: 'completed' } } },
+        { type: 'turn/start', seq: 20, time: base + 5000, data: { turn: 2 } },
+        { type: 'user/message', seq: 21, time: base + 5100, data: { source: { kind: 'user' }, content: [{ type: 'text', text: '补折前情轮2用户' }] } },
+        { type: 'assistant/message', seq: 22, time: base + 6000, data: { turn: 2, step: 1, message: { id: 'rr-2', source: { kind: 'model', provider: 'deepseek', model: 'deepseek-chat' }, content: [{ type: 'text', text: '补折前情轮2助手' }] } } },
+        { type: 'turn/end', seq: 23, time: base + 7000, data: { turn: 2, reason: { kind: 'completed' } } },
+        { type: 'turn/start', seq: 30, time: base + 10000, data: { turn: 3 } },
+        { type: 'user/message', seq: 31, time: base + 10100, data: { source: { kind: 'user' }, content: [{ type: 'text', text: '补折本轮3用户' }] } },
+        { type: 'assistant/message', seq: 32, time: base + 11000, data: { turn: 3, step: 1, message: { id: 'rr-3', source: { kind: 'model', provider: 'deepseek', model: 'deepseek-chat' }, content: [{ type: 'text', text: '补折本轮3助手' }] } } },
+      ],
+    }
+  }
   return {
     events: id === 'session-rebuild' ? rebuildEvents
       : id === 'session-rebuild2' ? rebuildEvents2
@@ -739,7 +769,7 @@ const schemaDefaults = {
   enabled: true, style: 'playful', outputLanguage: 'auto', customPrompt: '', followSessionModel: true,
   provider: 'auto', model: 'auto', reasoningEffort: 'auto',
   maxChars: 64, temperature: 1.2, timeoutSeconds: 120,
-  includeInterrupted: false, includeReasoning: true, redact: true,
+  includeInterrupted: false, includeReasoning: true, includeRecentContext: false, redact: true,
   fallback: true, historyPerSession: 32, writeSessionLog: false,
 }
 {
@@ -2351,6 +2381,144 @@ const runTurnOn = async (sess, turn, userText) => {
       'cold read merges local and session entries after switching modes')
   } finally {
     config.writeSessionLog = true
+  }
+}
+
+// ---- 轻量前情开关（includeRecentContext，默认关闭） ----
+{
+  const savedIncludeRecentContext = config.includeRecentContext
+  const savedOutputLanguage = config.outputLanguage
+  const savedRedact = config.redact
+  const sessLive = { id: 'session-recent-live', header: { origin: null, delegationDepth: 0 } }
+  const sessCold = { id: 'session-recent-cold', header: { origin: null, delegationDepth: 0 } }
+  const sessRebuild = { id: 'session-recent-rebuild', header: { origin: null, delegationDepth: 0 } }
+  const emitTurn = async (sess, turn, userText, assistantText, { empty = false } = {}) => {
+    const t0 = Date.now() - 2000
+    emit({ type: 'turn/start', seq: turn * 10, time: t0, data: { turn } }, sess)
+    if (!empty) {
+      if (userText !== null) {
+        emit({ type: 'user/message', seq: turn * 10 + 1, time: t0 + 100, data: { source: { kind: 'user' }, content: [{ type: 'text', text: userText }] } }, sess)
+      }
+      if (assistantText !== null) {
+        emit({
+          type: 'assistant/message', seq: turn * 10 + 2, time: t0 + 1000,
+          data: { turn, step: 1, message: { id: `m-${sess.id}-${turn}`, source: { kind: 'model', provider: 'deepseek', model: 'deepseek-chat' }, content: [{ type: 'text', text: assistantText }] } },
+        }, sess)
+      }
+    }
+    emit({ type: 'turn/end', seq: turn * 10 + 3, time: t0 + 1500, data: { turn, reason: { kind: 'completed' } } }, sess)
+    await new Promise((resolve) => setTimeout(resolve, 40))
+  }
+  try {
+    streamMode = 'ok'
+    delete config.includeRecentContext
+    config.outputLanguage = 'zh'
+    config.redact = true
+
+    // 1. 默认关闭 + POST /config 布尔校验
+    const statusRes = makeRes()
+    await routes.get('/api/quip/v1/status').handler({}, statusRes)
+    assert.equal(JSON.parse(statusRes.body).config.includeRecentContext, false, 'includeRecentContext defaults to false')
+    assert.equal((await postConfig({ includeRecentContext: 'yes' })).status, 400, 'non-boolean includeRecentContext is rejected')
+    assert.equal((await postConfig({ includeRecentContext: true })).status, 200, 'boolean includeRecentContext is accepted')
+    assert.equal(configEdits.at(-1).includeRecentContext, true)
+
+    // 2. 关闭时连续多轮不带前情且不触发额外 readSession
+    config.includeRecentContext = false
+    const readsClosed = sessionQueryReads
+    await emitTurn(sessLive, 1, '关闭前情轮1用户', '关闭前情轮1助手')
+    await emitTurn(sessLive, 2, '关闭前情轮2用户', '关闭前情轮2助手')
+    const closedMat = generatedCalls.at(-1).messages[0].content[0].text
+    assert.ok(!closedMat.includes('最近几轮前情'), 'recent context omitted when toggle is off')
+    const closedTrace = await fullTraceOf(2, sessLive.id)
+    assert.equal(closedTrace.includeRecentContext, false, 'trace records includeRecentContext=false')
+    // session-recent-live 的 quips 缓存未建时会为 recentSessionQuips 读一次日志（第 1 轮）；第 2 轮缓存已建不再读
+    assert.ok(sessionQueryReads <= readsClosed + 1, 'no extra readSession triggered for recent context when off')
+
+    // 3. 开启后：会话中途开启立即可用前序缓存；连续到第 5 轮仅带第 2、3、4 轮，位于本轮素材前
+    config.includeRecentContext = true
+    await emitTurn(sessLive, 3, '开启前情轮3用户', '开启前情轮3助手')
+    await emitTurn(sessLive, 4, '开启前情轮4用户', '开启前情轮4助手')
+    await emitTurn(sessLive, 5, '开启前情轮5用户', '开启前情轮5助手')
+    const turn5Mat = generatedCalls.at(-1).messages[0].content[0].text
+    assert.ok(turn5Mat.startsWith('【最近几轮前情'), 'recent context placed at top of material')
+    assert.ok(turn5Mat.includes('第 2 轮') && turn5Mat.includes('第 3 轮') && turn5Mat.includes('第 4 轮'), 'turn 5 includes turns 2, 3, 4')
+    assert.ok(!turn5Mat.includes('第 1 轮') && !turn5Mat.includes('第 5 轮（'), 'turn 5 excludes turn 1 and itself from recent context')
+    assert.ok(turn5Mat.indexOf('【最近几轮前情') < turn5Mat.indexOf('【本轮用户发言】'), 'recent context precedes current user message')
+    const openTrace = await fullTraceOf(5, sessLive.id)
+    assert.equal(openTrace.includeRecentContext, true, 'trace records includeRecentContext=true')
+
+    // 4. 新会话第 1 轮（turn = 1）：不带前情、不触发 recentSessionContext 读盘
+    const sessFirst = { id: 'session-fresh', header: { origin: null, delegationDepth: 0 } }
+    // 先预热 /quips 让 quips 缓存就绪，排除 recentSessionQuips 的冷读干扰
+    await routes.get('/api/quip/v1/quips').handler({ url: `/api/quip/v1/quips?session=${sessFirst.id}` }, makeRes())
+    const readsBeforeFirst = sessionQueryReads
+    await emitTurn(sessFirst, 1, '全新会话首轮', '首轮回复')
+    assert.equal(sessionQueryReads, readsBeforeFirst, 'turn 1 on a fresh session does not trigger readSession for recent context')
+    assert.ok(!generatedCalls.at(-1).messages[0].content[0].text.includes('最近几轮前情'), 'turn 1 has no recent context block')
+    disposeSession(sessFirst)
+
+    // 5. 英文输出语言：前情段落自动切换英文
+    config.outputLanguage = 'en'
+    await emitTurn(sessLive, 6, 'Turn 6 English check', 'Reply 6')
+    const turn6Mat = generatedCalls.at(-1).messages[0].content[0].text
+    assert.ok(turn6Mat.startsWith('[Recent turn context'), 'English output uses English recent context header')
+    assert.ok(turn6Mat.includes('- Turn 3') && turn6Mat.includes('- Turn 5'), 'English recent context lists prior turns')
+    config.outputLanguage = 'zh'
+
+    // 6. Rewind 场景（回退到 turn 4 且 turn 4 为空轮，再跑 turn 5）：旧分支 turn 4/5/6 不复活
+    await emitTurn(sessLive, 4, null, null, { empty: true })
+    await emitTurn(sessLive, 5, '回退后的新轮5用户', '回退后的新轮5助手')
+    const rewindMat = generatedCalls.at(-1).messages[0].content[0].text
+    assert.ok(rewindMat.includes('第 2 轮') && rewindMat.includes('第 3 轮'), 'turns before rewind point remain')
+    assert.ok(!rewindMat.includes('开启前情轮4用户') && !rewindMat.includes('开启前情轮5用户'), 'reverted turns do not resurrect after empty turn')
+
+    // 7. 先关脱敏产生含跨 100 字符边界长密钥的轮次，再开脱敏跑下一轮：前情绝不泄漏半截密钥
+    config.redact = false
+    const secretPrefix = `${'铺'.repeat(88)}：`
+    const secretTurnUser = `${secretPrefix}sk-live-1234567890abcdefghijklmnop`
+    assert.equal(Array.from(secretPrefix).length, 89, 'prefix pins secret across 100-char boundary')
+    assert.ok(Array.from(secretTurnUser).length > 100, 'raw secret message exceeds 100 chars')
+    await emitTurn(sessLive, 6, secretTurnUser, '收到')
+    config.redact = true
+    await emitTurn(sessLive, 7, '现在开启了脱敏', '好的')
+    const afterRedactMat = generatedCalls.at(-1).messages[0].content[0].text
+    assert.ok(!afterRedactMat.includes('sk-live-'), 'recent context never leaks raw or truncated secret after toggling redact on')
+    assert.ok(afterRedactMat.includes('[redacted]'), 'recent context shows redacted placeholder for the cross-boundary secret')
+
+    // 8. dispose 清理缓存：销毁后再来新轮次不再携带销毁前的旧前情
+    disposeSession(sessLive)
+    await emitTurn(sessLive, 1, '销毁后重开首轮', '首轮回复')
+    assert.ok(!generatedCalls.at(-1).messages[0].content[0].text.includes('现在开启了脱敏'), 'dispose clears prior recent turn summaries')
+    disposeSession(sessLive)
+
+    // 9. 重启/缓存缺失冷恢复：sessCold 内存为空，turn 5 从日志冷恢复 2/3/4；turn 6 不再重复冷读
+    await routes.get('/api/quip/v1/quips').handler({ url: `/api/quip/v1/quips?session=${sessCold.id}` }, makeRes())
+    const readsBeforeCold = sessionQueryReads
+    await emitTurn(sessCold, 5, '冷恢复后的轮5', '冷恢复后的回复5')
+    const coldMat = generatedCalls.at(-1).messages[0].content[0].text
+    assert.equal(sessionQueryReads, readsBeforeCold + 1, 'cold hydration reads session log once')
+    assert.ok(coldMat.includes('冷恢复用户轮2') && coldMat.includes('冷恢复用户轮3') && coldMat.includes('冷恢复用户轮4'), 'cold hydration restores turns 2-4')
+    assert.ok(!coldMat.includes('冷恢复用户轮1'), 'cold hydration keeps only latest 3 turns')
+    const readsAfterCold = sessionQueryReads
+    await emitTurn(sessCold, 6, '冷恢复后的轮6', '冷恢复后的回复6')
+    assert.equal(sessionQueryReads, readsAfterCold, 'hydrated session does not re-read session log on subsequent turns')
+    disposeSession(sessCold)
+
+    // 10. 中途重载补折（rebuildMaterialFromLog）顺手预热前情，不触发二次 readSession
+    await routes.get('/api/quip/v1/quips').handler({ url: `/api/quip/v1/quips?session=${sessRebuild.id}` }, makeRes())
+    const readsBeforeRebuild = sessionQueryReads
+    emit({ type: 'turn/end', seq: 33, time: Date.now(), data: { turn: 3, reason: { kind: 'completed' } } }, sessRebuild)
+    await new Promise((resolve) => setTimeout(resolve, 60))
+    assert.equal(sessionQueryReads, readsBeforeRebuild + 1, 'rebuildMaterialFromLog reuses single readSession for both material rebuild and recent context')
+    const rebuildMat = generatedCalls.at(-1).messages[0].content[0].text
+    assert.ok(rebuildMat.includes('补折前情轮1用户') && rebuildMat.includes('补折前情轮2用户'), 'rebuild pre-hydrates recent context from the same snapshot')
+    disposeSession(sessRebuild)
+  } finally {
+    if (savedIncludeRecentContext === undefined) delete config.includeRecentContext
+    else config.includeRecentContext = savedIncludeRecentContext
+    config.outputLanguage = savedOutputLanguage
+    config.redact = savedRedact
   }
 }
 

@@ -114,7 +114,7 @@ let defaultsMock = {
   enabled: true, style: 'playful', outputLanguage: 'auto', customPrompt: '', followSessionModel: true,
   provider: 'auto', model: 'auto', reasoningEffort: 'auto',
   maxChars: 64, temperature: 1.2, timeoutSeconds: 120,
-  includeInterrupted: false, includeReasoning: true, redact: true,
+  includeInterrupted: false, includeReasoning: true, includeRecentContext: false, redact: true,
   fallback: true, historyPerSession: 32, writeSessionLog: false,
 }
 // 状态驱动等待态的 watch 夹具：按 session 前缀 s-(gen|sub|…) 的 /quips 响应返回它
@@ -1345,6 +1345,9 @@ assert.notEqual(tailEntry.options.id, settingsEntry.options.id, 'tail and settin
     const interruptedBox = container.querySelector('input[type="checkbox"][aria-label="中断的轮次也生成"]')
     assert.ok(interruptedBox !== null, 'includeInterrupted checkbox rendered')
     assert.equal(interruptedBox.checked, false, 'config missing boolean fields falls back to off (includeInterrupted)')
+    const recentContextBox = container.querySelector('input[type="checkbox"][aria-label="素材带上轻量前情"]')
+    assert.ok(recentContextBox !== null, 'includeRecentContext checkbox rendered')
+    assert.equal(recentContextBox.checked, false, 'config missing boolean fields falls back to off (includeRecentContext)')
 
     // 恢复默认路径：defaults 缺布尔字段同样安全（两条路径共用 draftFrom，只验一处来源也各自锁一遍）
     const restoreBtn = [...container.querySelectorAll('.qp-actions button')].find((b) => /恢复默认|Restore defaults/.test(b.textContent))
@@ -1358,6 +1361,7 @@ assert.notEqual(tailEntry.options.id, settingsEntry.options.id, 'tail and settin
       assert.equal(container.querySelector(`input[type="checkbox"][aria-label="${label}"]`).checked, true, `defaults missing boolean fields falls back to on (${label})`)
     }
     assert.equal(container.querySelector('input[type="checkbox"][aria-label="中断的轮次也生成"]').checked, false, 'defaults missing boolean fields falls back to off (includeInterrupted)')
+    assert.equal(container.querySelector('input[type="checkbox"][aria-label="素材带上轻量前情"]').checked, false, 'defaults missing boolean fields falls back to off (includeRecentContext)')
     assert.equal(container.querySelector('input[type="checkbox"][aria-label="写入会话日志"]').checked, false, 'missing defaults keep session writing off')
     assert.equal(postBodies.length, 0, 'restore of a boolean-less defaults still sends no save request')
   } finally {
@@ -1751,6 +1755,55 @@ assert.notEqual(tailEntry.options.id, settingsEntry.options.id, 'tail and settin
     }
     Object.assign(listRecord, savedList)
     Object.assign(listRecord2, savedList2)
+    Object.assign(fullRecord, savedFull)
+  }
+}
+
+// ---- 轻量前情开关：默认关闭、勾选保存、恢复默认与生成记录详情配置快照（兼容旧记录） ----
+{
+  const container = document.createElement('div')
+  document.body.appendChild(container)
+  const root = createRoot(container)
+  const savedFull = { ...fullRecord }
+  try {
+    postBodies.length = 0
+    await actFn(async () => { root.render(React.createElement(settingsEntry.component, {})) })
+    await settle()
+    const recentToggle = container.querySelector('input[type="checkbox"][aria-label="素材带上轻量前情"]')
+    const saveButton = [...container.querySelectorAll('button')].find((button) => button.textContent === '保存')
+    const restoreButton = [...container.querySelectorAll('button')].find((button) => button.textContent === '恢复默认')
+    const click = (node) => actFn(async () => { node.click() })
+
+    assert.ok(recentToggle !== null, 'recent context toggle rendered')
+    assert.equal(recentToggle.checked, false, 'recent context defaults to off')
+    await click(recentToggle)
+    assert.equal(recentToggle.checked, true, 'recent context toggle checks on click')
+    await click(restoreButton)
+    assert.equal(recentToggle.checked, false, 'restore defaults resets recent context to off')
+    assert.equal(postBodies.length, 0, 'restore does not send save request')
+    await click(recentToggle)
+    await click(saveButton)
+    await settle()
+    assert.equal(postBodies.at(-1).body.config.includeRecentContext, true, 'save sends includeRecentContext=true')
+
+    // 旧记录缺 includeRecentContext 时详情配置快照不误显
+    delete fullRecord.includeRecentContext
+    await click(container.querySelector('.qp-gen-head'))
+    await settle()
+    await click(container.querySelector('.qp-gen-row'))
+    await settle()
+    assert.doesNotMatch(container.querySelector('.qp-gen-detail').textContent, /轻量前情/, 'legacy record without includeRecentContext omits label')
+
+    // 新记录带 includeRecentContext 时正确展示
+    fullRecord.includeRecentContext = true
+    await click([...container.querySelectorAll('.qp-gen-head-actions button')]
+      .find((button) => /刷新记录|Refresh records/.test(button.textContent)))
+    await settle()
+    assert.match(container.querySelector('.qp-gen-detail').textContent, /轻量前情 开/, 'new record shows includeRecentContext status in config snapshot')
+  } finally {
+    await actFn(async () => root.unmount())
+    container.remove()
+    delete fullRecord.includeRecentContext
     Object.assign(fullRecord, savedFull)
   }
 }

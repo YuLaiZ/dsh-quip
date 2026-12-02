@@ -303,17 +303,164 @@ function stepLabel(step, text, lang = 'zh') {
   return lang === 'en' ? `Step ${step}: ${text}` : `第 ${step} 步：${text}`
 }
 
+/** 轻量前情默认最多携带的前序轮数。 */
+export const RECENT_CONTEXT_TURNS = 3
+/** 轻量前情每轮用户发言 / 助手回复单行摘要的最大字符数。 */
+const RECENT_SUMMARY_MAX_CHARS = 100
+
+/**
+ * 压成单行并按 Unicode 码点截断，避免把代理对（emoji）截成半个字符。
+ * @param {unknown} text - 原始文本。
+ * @param {number} [maxChars] - 最大字符数。
+ * @returns {string}
+ */
+function truncateOneLine(text, maxChars = RECENT_SUMMARY_MAX_CHARS) {
+  if (typeof text !== 'string') return ''
+  const compact = text.replace(/\s+/g, ' ').trim()
+  if (compact === '') return ''
+  const chars = Array.from(compact)
+  if (chars.length <= maxChars) return compact
+  return `${chars.slice(0, maxChars).join('')}…`
+}
+
+/**
+ * 把一轮折叠完成的素材压成一条极轻量的前情摘要对象。
+ * 只留用户首段截断、助手最后一步回复截断、工具次数、耗时与结束原因，不留全文与思考过程。
+ * 默认开启脱敏且严格先脱敏后截断，避免跨截断边界的长密钥被劈成半截绕过长度阈值。
+ * 耗时仅在 startedAt 与 endedAt 均有效且 endedAt >= startedAt 时计算，绝不退回 Date.now()。
+ * @param {ReturnType<freshTurnMaterial>} material - 已折叠的轮次素材。
+ * @param {{ redact?: boolean }} [options] - 脱敏开关（默认开）。
+ * @returns {{ turn: number, userSummary: string, assistantSummary: string, toolCalls: number, durationSec: number, endedReason: string }}
+ */
+export function summarizeTurnMaterial(material, options = {}) {
+  const clean = options.redact === false
+    ? (text) => (typeof text === 'string' ? text : '')
+    : redactSecrets
+  const durationSec = material.startedAt > 0 && material.endedAt > 0 && material.endedAt >= material.startedAt
+    ? Math.max(1, Math.round((material.endedAt - material.startedAt) / 1000))
+    : 0
+  let lastStep = ''
+  if (Array.isArray(material.assistantSteps)) {
+    for (let i = material.assistantSteps.length - 1; i >= 0; i--) {
+      const candidate = material.assistantSteps[i]?.text
+      if (typeof candidate === 'string' && candidate.trim() !== '') {
+        lastStep = candidate
+        break
+      }
+    }
+  }
+  return {
+    turn: material.turn,
+    userSummary: truncateOneLine(clean(material.userText)),
+    assistantSummary: truncateOneLine(clean(lastStep)),
+    toolCalls: Number.isFinite(material.toolCalls) ? material.toolCalls : 0,
+    durationSec,
+    endedReason: material.endedReason || 'completed',
+  }
+}
+
+/**
+ * 从会话日志事件流中提取 `turn < beforeTurn` 的最近若干轮轻量摘要（按 turn 升序）。
+ * 用于插件重启 / 热重载后的冷恢复：顺序扫描全日志，每遇到 `turn/start(t)` 无论该轮是否为空轮、
+ * 无论 `t` 是否 `< beforeTurn`，都先结算上一轮并立即从结果栈中裁掉所有 `item.turn >= t` 的条目，
+ * 防止 append-only 日志里被 rewind 回滚的旧分支轮次在新分支出现空轮时复活。
+ * @param {ReadonlyArray<{ type?: string, time?: number, data?: any }>} events - 会话日志事件数组。
+ * @param {number} beforeTurn - 当前轮次号（仅取严格小于它的轮次）。
+ * @param {number} [limit] - 最多返回多少轮（默认 RECENT_CONTEXT_TURNS）。
+ * @param {{ redact?: boolean }} [options] - 折叠与摘要脱敏开关（默认开）。
+ * @returns {Array<ReturnType<summarizeTurnMaterial>>}
+ */
+export function extractRecentTurnSummaries(events, beforeTurn, limit = RECENT_CONTEXT_TURNS, options = {}) {
+  if (!Array.isArray(events) || !Number.isInteger(beforeTurn) || beforeTurn <= 0 || !Number.isInteger(limit) || limit <= 0) return []
+  const redact = options.redact !== false
+  const summaries = []
+  let current = null
+  const flush = () => {
+    if (current !== null && Number.isInteger(current.turn) && current.turn >= 0 && current.turn < beforeTurn
+      && materialWorthQuip(current)) {
+      summaries.push(summarizeTurnMaterial(current, { redact }))
+    }
+    current = null
+  }
+  for (const event of events) {
+    if (!event || typeof event.type !== 'string') continue
+    if (event.type === 'turn/start') {
+      flush()
+      const turn = event.data?.turn
+      if (Number.isInteger(turn) && turn >= 0) {
+        while (summaries.length > 0 && summaries[summaries.length - 1].turn >= turn) summaries.pop()
+        if (turn < beforeTurn) {
+          current = freshTurnMaterial()
+          foldEvent(current, event, { redact })
+        }
+      }
+      continue
+    }
+    if (current === null) continue
+    foldEvent(current, event, { redact })
+    if (event.type === 'turn/end') flush()
+  }
+  flush()
+  return summaries.length > limit ? summaries.slice(-limit) : summaries
+}
+
+/**
+ * 把最近几轮的轻量摘要渲染成素材开头的前情段落。
+ * 明确标注「仅供把握连贯性，不要复述前情，尾注仍聚焦本轮事实」，避免模型跑题去评论旧轮。
+ * @param {ReadonlyArray<ReturnType<summarizeTurnMaterial>>} summaries - 按时间升序的前序轮次摘要。
+ * @param {{ lang?: 'zh' | 'en', redact?: boolean }} [options] - 语言与幂等脱敏开关（默认开）。
+ * @returns {string} 渲染后的前情段落；无摘要时返回空串。
+ */
+export function renderRecentContext(summaries, options = {}) {
+  if (!Array.isArray(summaries) || summaries.length === 0) return ''
+  const lang = options.lang === 'en' ? 'en' : 'zh'
+  const clean = options.redact === false ? (text) => (typeof text === 'string' ? text : '') : redactSecrets
+  if (lang === 'en') {
+    const lines = ['[Recent turn context (for continuity only—do not recap prior turns; focus the quip on this turn\'s facts)]']
+    for (const item of summaries) {
+      const meta = []
+      if (item.toolCalls > 0) meta.push(`${item.toolCalls} tool ${item.toolCalls === 1 ? 'call' : 'calls'}`)
+      if (item.durationSec > 0) meta.push(`~${item.durationSec}s`)
+      if (item.endedReason && item.endedReason !== 'completed') meta.push(`ended: ${item.endedReason}`)
+      const metaPart = meta.length > 0 ? ` (${meta.join(', ')})` : ''
+      const userText = clean(item.userSummary)
+      const assistantText = clean(item.assistantSummary)
+      const userPart = userText === '' ? 'User (no text)' : `User "${userText}"`
+      const assistantPart = assistantText === '' ? 'Assistant (no text)' : `Assistant "${assistantText}"`
+      lines.push(`- Turn ${item.turn}${metaPart}: ${userPart} -> ${assistantPart}`)
+    }
+    return lines.join('\n')
+  }
+  const lines = ['【最近几轮前情（仅供把握连贯性，不要复述前情，尾注仍聚焦本轮事实）】']
+  for (const item of summaries) {
+    const meta = []
+    if (item.toolCalls > 0) meta.push(`工具 ${item.toolCalls} 次`)
+    if (item.durationSec > 0) meta.push(`约 ${item.durationSec} 秒`)
+    if (item.endedReason && item.endedReason !== 'completed') meta.push(`结束原因 ${item.endedReason}`)
+    const metaPart = meta.length > 0 ? `（${meta.join('，')}）` : ''
+    const userText = clean(item.userSummary)
+    const assistantText = clean(item.assistantSummary)
+    const userPart = userText === '' ? '用户（无文本）' : `用户「${userText}」`
+    const assistantPart = assistantText === '' ? '助手（无文本）' : `助手「${assistantText}」`
+    lines.push(`- 第 ${item.turn} 轮${metaPart}：${userPart} → ${assistantPart}`)
+  }
+  return lines.join('\n')
+}
+
 /**
  * 把素材渲染成给生成模型的用户消息正文。各段逐字原样，不做任何截断。
  * @param {ReturnType<freshTurnMaterial>} material - 折叠后的素材。
- * @param {{ includeReasoning?: boolean, appendix?: string, lang?: 'zh' | 'en' }} [options] - includeReasoning：是否带上
- *   思考过程（首尾两条全文）；appendix：附加在思考过程之后、固定指令行之前的补充段（如本会话
- *   最近用过的俏皮话），空串或非字符串不追加——素材始终保持「内容 → 指令」的收尾结构；lang：标签语言。
+ * @param {{ includeReasoning?: boolean, recentContext?: string, appendix?: string, lang?: 'zh' | 'en' }} [options] - includeReasoning：是否带上
+ *   思考过程（首尾两条全文）；recentContext：可选的轻量前情段落（放在本轮素材之前）；appendix：附加在思考过程之后、
+ *   固定指令行之前的补充段（如本会话最近用过的俏皮话），空串或非字符串不追加——素材始终保持「内容 → 指令」的收尾结构；lang：标签语言。
  * @returns {string} 素材正文。
  */
 export function renderMaterial(material, options = {}) {
   const lang = options.lang === 'en' ? 'en' : 'zh'
   const lines = []
+  if (typeof options.recentContext === 'string' && options.recentContext !== '') {
+    lines.push(options.recentContext)
+  }
   if (lang === 'en') {
     lines.push(`[User message]\n${material.userText === '' ? '(no text, possibly a command or attachment)' : material.userText}`)
     const reply = material.assistantSteps.length === 0

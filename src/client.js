@@ -81,6 +81,8 @@ window.__ModuleLoader__.load({
         stylePromptViewHint: '内置风格的完整提示词。长度设置在保存后更新。',
         includeReasoning: '素材带上思考过程',
         includeReasoningHint: '带上本轮第一个和最近一个思考（全文）；关闭可省输入 token。',
+        includeRecentContext: '素材带上轻量前情',
+        includeRecentContextHint: '带上本会话最近 3 轮的简短摘要（不含全文与思考，始终脱敏），增强跨轮连贯感；默认关闭。',
         redact: '素材脱敏',
         redactHint: '把素材里疑似密钥、token、密码替换为 [redacted] 后再发给模型。关闭后密钥会原样进模型，也会明文写进生成记录。',
         writeSessionLog: '写入会话日志',
@@ -192,6 +194,8 @@ window.__ModuleLoader__.load({
         stylePromptViewHint: 'The full prompt built into this style. The length setting updates after saving.',
         includeReasoning: 'Include reasoning in material',
         includeReasoningHint: 'Include the first and the latest reasoning of the turn (full text); off saves input tokens.',
+        includeRecentContext: 'Include recent turn context',
+        includeRecentContextHint: 'Include brief redacted summaries of up to the 3 previous turns in this session (no full text or reasoning) for cross-turn continuity; off by default.',
         redact: 'Redact secrets in material',
         redactHint: 'Replace suspected keys, tokens and passwords in the material with [redacted] before sending. Off sends them as-is and stores them in plain text in the generation log.',
         writeSessionLog: 'Write to session log',
@@ -859,6 +863,7 @@ window.__ModuleLoader__.load({
           : `${source?.provider ?? ''}/${source?.model ?? ''}`.replace(/\/$/, ''),
         reasoningEffort: source?.reasoningEffort ?? 'auto',
         includeReasoning: source?.includeReasoning !== false,
+        includeRecentContext: source?.includeRecentContext === true,
         followSessionModel: source?.followSessionModel !== false,
         timeoutSeconds: source?.timeoutSeconds ?? 120,
         redact: source?.redact !== false,
@@ -1198,8 +1203,8 @@ window.__ModuleLoader__.load({
           : null
         const configText = merged.maxChars !== null && merged.maxChars !== undefined
           ? (isZh
-            ? `长度设置 ${merged.maxChars} · 带思考 ${merged.includeReasoning === false ? '否' : '是'} · 兜底 ${merged.fallbackEnabled === false ? '关' : '开'}`
-            : `length setting ${merged.maxChars} · reasoning ${merged.includeReasoning === false ? 'off' : 'on'} · fallback ${merged.fallbackEnabled === false ? 'off' : 'on'}`)
+            ? `长度设置 ${merged.maxChars} · 带思考 ${merged.includeReasoning === false ? '否' : '是'}${typeof merged.includeRecentContext === 'boolean' ? ` · 轻量前情 ${merged.includeRecentContext ? '开' : '关'}` : ''} · 兜底 ${merged.fallbackEnabled === false ? '关' : '开'}`
+            : `length setting ${merged.maxChars} · reasoning ${merged.includeReasoning === false ? 'off' : 'on'}${typeof merged.includeRecentContext === 'boolean' ? ` · recent context ${merged.includeRecentContext ? 'on' : 'off'}` : ''} · fallback ${merged.fallbackEnabled === false ? 'off' : 'on'}`)
           : null
         let outputLangLabel = tr('genOutputLanguage')
         let outputLangText = merged.effectiveLanguage || merged.outputLanguage
@@ -1479,6 +1484,7 @@ window.__ModuleLoader__.load({
           customPrompt: draft.customPrompt,
           reasoningEffort: draft.reasoningEffort ?? 'auto',
           includeReasoning: draft.includeReasoning !== false,
+          includeRecentContext: draft.includeRecentContext === true,
           followSessionModel: draft.followSessionModel !== false,
           redact: draft.redact !== false,
           writeSessionLog: draft.writeSessionLog === true,
@@ -1702,6 +1708,15 @@ window.__ModuleLoader__.load({
               type: 'checkbox', checked: draft.includeReasoning !== false,
               'aria-label': tr('includeReasoning'),
               onChange: (event) => patch({ includeReasoning: event.target.checked }),
+            })),
+          h('div', { className: 'qp-row' },
+            h('div', { className: 'qp-row-copy' },
+              h('span', null, tr('includeRecentContext')),
+              h('span', { className: 'qp-hint' }, tr('includeRecentContextHint'))),
+            h('input', {
+              type: 'checkbox', checked: draft.includeRecentContext === true,
+              'aria-label': tr('includeRecentContext'),
+              onChange: (event) => patch({ includeRecentContext: event.target.checked }),
             })),
           // 脱敏开关：疑似密钥替换成 [redacted] 再发模型；关了会明文进模型与生成记录
           h('div', { className: 'qp-row' },

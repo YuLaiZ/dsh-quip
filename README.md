@@ -79,6 +79,7 @@ Web 版与桌面版各自独立安装，profile 互不相通。
 | `timeoutSeconds` | `120` | 生成超时秒数（范围 5–600） |
 | `includeInterrupted` | `false` | 被中断的轮次是否也尝试生成（基于已输出部分） |
 | `includeReasoning` | `true` | 素材是否带上本轮第一条和最后一条思考过程（全文） |
+| `includeRecentContext` | `false` | 素材是否带上本会话最近 3 轮的轻量前情摘要（用户/助手截断单行、工具次数与耗时，不含全文与思考，始终脱敏；默认关闭） |
 | `redact` | `true` | 素材脱敏开关：疑似密钥 / token / 密码替换为 `[redacted]` |
 | `writeSessionLog` | `false` | 是否将新尾注与 token 用量以 `plugin:dsh-quip/quip` 写入会话日志（默认关闭，仅存本机生成记录；开启后随 fork / 导出携带并供支持 `plugin:*` 的统计工具读取） |
 | `fallback` | `true` | 失败或无输出时是否使用内置兜底池 |

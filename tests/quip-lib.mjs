@@ -5,7 +5,16 @@
  * 耗时的终点应取 turn/end 事件自己的 time，而不是把生成前的路由查询也算进本轮。
  */
 import assert from 'node:assert/strict'
-import { redactSecrets, freshTurnMaterial, foldEvent, renderMaterial } from '../src/quip-lib.js'
+import {
+  redactSecrets,
+  freshTurnMaterial,
+  foldEvent,
+  renderMaterial,
+  RECENT_CONTEXT_TURNS,
+  summarizeTurnMaterial,
+  extractRecentTurnSummaries,
+  renderRecentContext,
+} from '../src/quip-lib.js'
 import {
   buildOutputRules,
   buildSystemPrompt,
@@ -207,6 +216,105 @@ assert.equal(redactSecrets(123), '', '非字符串入参返回空串')
   assert.ok(customEnglish.includes('Write in English even if the persona specifies another language'), 'explicit en overrides the custom persona language')
   assert.ok(fallbackPoolOf('playful', 'en').every((line) => !/[\u4e00-\u9fff]/.test(line)), 'en fallback pool contains English lines')
   assert.ok(isSkipSentinel('（这轮不说了）') && isSkipSentinel('(skipping this turn)') && !isSkipSentinel('normal line'), 'isSkipSentinel matches both languages')
+}
+
+{
+  // ---- 轻量前情纯函数：先脱敏后截断、emoji 码点安全、无 turn/end 不退回 Date.now() ----
+  const m = freshTurnMaterial()
+  const t0 = 1_700_000_000_000
+  foldEvent(m, { type: 'turn/start', seq: 1, time: t0, data: { turn: 1 } })
+  // 跨 100 字符边界的长密钥：前缀精确 89 字，密钥起点在第 90 字符，总长 123 字符 > 100；
+  // 若误写成「先截断后脱敏」，密钥会被腰斩成仅 11 字符的 `sk-live-123` 从而绕过脱敏正则
+  const longPrefix = `${'前'.repeat(88)}：`
+  const boundarySecret = `${longPrefix}sk-live-1234567890abcdefghijklmnop`
+  assert.equal(Array.from(longPrefix).length, 89, 'prefix length pins secret across 100-char boundary')
+  assert.ok(Array.from(boundarySecret).length > 100, 'raw text exceeds 100 chars to exercise truncation')
+  foldEvent(m, {
+    type: 'user/message', seq: 2, time: t0 + 100,
+    data: { source: { kind: 'user' }, content: [{ type: 'text', text: boundarySecret }] },
+  }, { redact: false })
+  // 多步回复 + 换行 + emoji 边界
+  foldEvent(m, {
+    type: 'assistant/message', seq: 3, time: t0 + 500,
+    data: { turn: 1, step: 1, message: { id: 'a1', content: [{ type: 'text', text: '第一步中间排查过程' }] } },
+  })
+  foldEvent(m, {
+    type: 'assistant/message', seq: 4, time: t0 + 1500,
+    data: { turn: 1, step: 2, message: { id: 'a2', content: [{ type: 'text', text: `${'修好了'.repeat(33)}🚀收尾说明` }] } },
+  })
+  foldEvent(m, { type: 'tool/call', seq: 5, time: t0 + 600, data: { name: 'read_file' } })
+  foldEvent(m, { type: 'tool/call', seq: 6, time: t0 + 700, data: { name: 'edit_file' } })
+
+  // 尚未收到 turn/end（endedAt === 0）：durationSec 必须为 0，绝不退回 Date.now()
+  const unfinished = summarizeTurnMaterial(m)
+  assert.equal(unfinished.durationSec, 0, 'missing turn/end yields durationSec 0 instead of Date.now()')
+  assert.ok(!unfinished.userSummary.includes('sk-live-'), 'summarizeTurnMaterial redacts before truncating across 100-char boundary')
+  assert.ok(unfinished.userSummary.includes('[redacted]'), 'redacted placeholder survives truncation')
+  assert.ok(Array.from(unfinished.userSummary).length <= 100, 'redacted summary fits within 100 chars')
+  assert.ok(unfinished.assistantSummary.endsWith('🚀…'), 'truncateOneLine preserves full surrogate-pair emoji without splitting')
+  assert.ok(!unfinished.assistantSummary.includes('第一步'), 'summarizeTurnMaterial picks the last non-empty assistant step')
+  assert.equal(unfinished.toolCalls, 2)
+
+  foldEvent(m, { type: 'turn/end', seq: 7, time: t0 + 12_400, data: { turn: 1, reason: { kind: 'interrupted' } } })
+  const finished = summarizeTurnMaterial(m)
+  assert.equal(finished.durationSec, 12, 'durationSec uses turn/end time minus startedAt')
+  assert.equal(finished.endedReason, 'interrupted')
+
+  // ---- extractRecentTurnSummaries：栈式 rewind 回退（旧分支不复活）、空轮跳过、截留最近 3 轮 ----
+  const mkTurnEvents = (turn, user, assistant, { ended = true, reason = 'completed', baseTime = t0 + turn * 10_000 } = {}) => {
+    const out = [{ type: 'turn/start', time: baseTime, data: { turn } }]
+    if (user !== null) out.push({ type: 'user/message', time: baseTime + 100, data: { source: { kind: 'user' }, content: [{ type: 'text', text: user }] } })
+    if (assistant !== null) out.push({ type: 'assistant/message', time: baseTime + 1000, data: { turn, step: 1, message: { id: `m-${turn}`, content: [{ type: 'text', text: assistant }] } } })
+    if (ended) out.push({ type: 'turn/end', time: baseTime + 3000, data: { turn, reason: { kind: reason } } })
+    return out
+  }
+  const rewindLog = [
+    ...mkTurnEvents(1, '旧轮1问题', '旧轮1回复'),
+    ...mkTurnEvents(2, '旧轮2问题', '旧轮2回复'),
+    ...mkTurnEvents(3, '旧轮3僵尸', '旧轮3僵尸回复'),
+    ...mkTurnEvents(4, '旧轮4僵尸', '旧轮4僵尸回复'),
+    // rewind 回 turn 2：新分支跑了 turn 2'，turn 3' 是空轮，接着是当前轮 turn 4'
+    ...mkTurnEvents(2, '新分支轮2 token=supersecret123', '新分支轮2回复', { ended: false }),
+    ...mkTurnEvents(3, null, null),
+    ...mkTurnEvents(4, '当前轮4', '当前轮4回复'),
+  ]
+  const extracted = extractRecentTurnSummaries(rewindLog, 4, RECENT_CONTEXT_TURNS, { redact: true })
+  assert.deepEqual(extracted.map((s) => s.turn), [1, 2], 'rewind drops zombie turns 3/4 even when new turn 3 is empty')
+  assert.equal(extracted[1].userSummary, '新分支轮2 token=[redacted]', 'extractRecentTurnSummaries redacts secrets')
+  assert.equal(extracted[1].durationSec, 0, 'unended historical turn gets durationSec 0')
+
+  const fiveTurnsLog = [
+    ...mkTurnEvents(1, 'u1', 'a1'),
+    ...mkTurnEvents(2, 'u2', 'a2'),
+    ...mkTurnEvents(3, 'u3', 'a3'),
+    ...mkTurnEvents(4, 'u4', 'a4'),
+    ...mkTurnEvents(5, 'u5', 'a5'),
+  ]
+  const lastThree = extractRecentTurnSummaries(fiveTurnsLog, 5)
+  assert.deepEqual(lastThree.map((s) => s.turn), [2, 3, 4], 'extractRecentTurnSummaries keeps only the 3 turns immediately before beforeTurn')
+  assert.deepEqual(extractRecentTurnSummaries(fiveTurnsLog, 0), [], 'beforeTurn <= 0 returns empty')
+  assert.deepEqual(extractRecentTurnSummaries(fiveTurnsLog, 5, Number.NaN), [], 'non-integer limit returns empty')
+  assert.deepEqual(extractRecentTurnSummaries(null, 3), [], 'non-array events returns empty')
+
+  // ---- renderRecentContext + renderMaterial 集成 ----
+  assert.equal(renderRecentContext([]), '', 'empty summaries renders empty string')
+  const zhCtx = renderRecentContext([finished], { lang: 'zh', redact: true })
+  assert.ok(zhCtx.startsWith('【最近几轮前情（仅供把握连贯性，不要复述前情，尾注仍聚焦本轮事实）】'), 'zh recent context header')
+  assert.ok(zhCtx.includes('第 1 轮（工具 2 次，约 12 秒，结束原因 interrupted）'), 'zh meta includes tools, duration and non-completed reason')
+  const enCtx = renderRecentContext([{ turn: 2, userSummary: 'Fix bug', assistantSummary: 'Done', toolCalls: 1, durationSec: 5, endedReason: 'completed' }], { lang: 'en', redact: true })
+  assert.ok(enCtx.startsWith('[Recent turn context (for continuity only—do not recap prior turns; focus the quip on this turn\'s facts)]'), 'en recent context header')
+  assert.ok(enCtx.includes('- Turn 2 (1 tool call, ~5s): User "Fix bug" -> Assistant "Done"'), 'en recent context omits completed reason')
+  // 空用户/空助手占位、无元信息省略括号、直接传入未脱敏摘要时幂等脱敏
+  const minimalZh = renderRecentContext([{ turn: 3, userSummary: '', assistantSummary: '', toolCalls: 0, durationSec: 0, endedReason: 'completed' }], { lang: 'zh' })
+  assert.ok(minimalZh.includes('- 第 3 轮：用户（无文本） → 助手（无文本）'), 'zh omits empty meta parens and uses no-text placeholders')
+  const minimalEn = renderRecentContext([{ turn: 3, userSummary: '', assistantSummary: 'token=rawsecret123', toolCalls: 0, durationSec: 0, endedReason: 'completed' }], { lang: 'en' })
+  assert.ok(minimalEn.includes('- Turn 3: User (no text) -> Assistant "token=[redacted]"'), 'en omits empty meta parens and redacts raw summary')
+
+  const withoutCtx = renderMaterial(m, { lang: 'zh' })
+  const withEmptyCtx = renderMaterial(m, { lang: 'zh', recentContext: '' })
+  assert.equal(withEmptyCtx, withoutCtx, 'empty recentContext keeps renderMaterial byte-identical')
+  const withCtx = renderMaterial(m, { lang: 'zh', recentContext: zhCtx })
+  assert.ok(withCtx.startsWith(`${zhCtx}\n\n【本轮用户发言】`), 'recentContext is placed right before current turn material')
 }
 
 console.log('quip-lib unit: ALL OK')

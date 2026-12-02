@@ -121,7 +121,7 @@ DSH 要求会话日志 `seq === 行号 - 1` 严格连续，且 `.jsonl.zstd` 为
 | `provider` / `model` / `reasoningEffort` / `configuredReasoningEffort` | 尝试的路由、生效思考等级与解析 `auto` 前的配置等级 |
 | `effortsOffered` / `providerDefaultEffort` / `modelContextWindow` / `modelDefaultMaxTokens` | 模型公布的思考等级、默认等级、上下文窗口与默认输出上限（未公布则省略窗口/上限键） |
 | `temperature` / `purpose` / `routeSource` | 采样温度、辅助调用分类（`dsh-quip/generate`）、路由来源（`session` / `config`） |
-| `maxChars` / `includeReasoning` / `fallbackEnabled` / `writeSessionLog` / `redacted` | 当次生成生效的配置快照（`writeSessionLog === false` 的记录在冷读时由插件回读恢复） |
+| `maxChars` / `includeReasoning` / `includeRecentContext` / `fallbackEnabled` / `writeSessionLog` / `redacted` | 当次生成生效的配置快照（`writeSessionLog === false` 的记录在冷读时由插件回读恢复；旧记录可省略 `includeRecentContext`） |
 | `pluginVersion` / `hostVersion` | 插件版本与宿主版本（来自 `DSH_CLIENT_VERSION`） |
 | `material` / `systemPrompt` | 发送给模型的完整素材与系统提示词 |
 | `text` / `rawText` / `reasoningText` | 最终展示文本、模型原始输出（未 `trim`）、俏皮话模型自身思考全文 |
