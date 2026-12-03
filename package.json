@@ -43,6 +43,7 @@
   },
   "files": [
     "src",
+    "prompts",
     "locale/*.json",
     "cordis.patch.yml",
     "icon.png",
@@ -56,7 +57,7 @@
     "dsh": ">=0.2.0-rc.1"
   },
   "scripts": {
-    "check": "node --check src/index.js && node --check src/styles.js && node --check src/quip-lib.js && node --check src/client.js",
+    "check": "for file in src/*.js; do node --check \"$file\" || exit 1; done",
     "test": "rm -rf /tmp/dsh-quip-test && node tests/quip-lib.mjs && QUIP_DATA_DIR=/tmp/dsh-quip-test node tests/host-smoke.mjs && node tests/client-render.mjs 2>/dev/null"
   },
   "dependencies": {

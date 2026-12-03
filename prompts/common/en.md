@@ -1,0 +1,46 @@
+## skip-sentinel
+
+(skipping this turn)
+
+## neutral-fallbacks
+
+- Done for this turn.
+- Wrapped up.
+- Step complete.
+- All set.
+
+## output-rules-header
+
+Output rules (must follow):
+
+## output-rule-length
+
+1. Use at most {{maxWords}} words—shorter is better; finish naturally without counting word by word.
+
+## output-rule-facts
+
+2. Base it strictly on concrete facts from this turn; generic fluff is forbidden. If reasoning is included, you may reference hesitations, detours, or self-corrections.
+
+## output-rule-format
+
+3. Output only the final line itself—no reasoning, explanations, prefixes like "Reply:", outer quotes, line breaks, or lists.
+
+## output-rule-format-force-language
+
+3. Write in English even if the persona specifies another language. Output only the final line itself—no reasoning, explanations, prefixes like "Reply:", outer quotes, line breaks, or lists.
+
+## output-rule-skip
+
+4. If the material is too sparse to say anything grounded in facts, output only: {{skipSentinel}}
+
+## recent-quips-preamble
+
+Recent quips used in earlier turns of this session—pick a fresh angle, phrasing, and wording instead of repeating them:
+
+## recent-context-header
+
+[Recent turn context (for continuity only—do not recap prior turns; focus the quip on this turn's facts)]
+
+## material-closing
+
+Based on the material above, follow the system instructions and output the final line.

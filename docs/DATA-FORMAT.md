@@ -10,14 +10,23 @@
 
 | 路径 | 职责 | 随包发布 |
 |---|---|---|
-| `src/index.js` | **Host 半边**：`session/event` 折叠、输出语言解析（按会话隔离客户端回退）、会话模型跟踪、宿主 `dsh-session` 写入器探测、`ctx.llm.stream` 调用、结束判定、可选会话日志写入与 `generations/` 持久化、冷读合并恢复、重载补折、HTTP / SSE 路由、`Config` schema | 是 |
-| `src/client.js` | **Client 半边**：`conversation.chat.turnTail` 尾注渲染（SSE 状态驱动等待态、竖线旁白、宿主 `Tooltip`）、`conversation.input.dock` 提前订阅会话并上报界面语言（联动 `locale/change`）、`settings.section` 设置卡（风格 / 语言提示词预览、高级选项）、生成记录面板；内置 `zh` / `en` UI 词典 | 是 |
-| `src/quip-lib.js` | **素材纯逻辑**：事件折叠、5 条规则密钥脱敏（幂等、不误杀普通标识符与纯整数）、中英双语素材渲染 | 是 |
-| `src/styles.js` | **风格与语言工具**：5 套内置风格（大肥鱼 / 俏皮弹幕 / 毒舌自嘲 / 旁白解说 / 冷静复盘）的中 / 英预设与兜底池、中性兜底池、双语公共输出规则、跳过哨兵识别、输出语言解析 | 是 |
+| `prompts/common/{zh,en}.md` | 双语公共提示词模板（输出规则、跳过哨兵、中性兜底池、历史去重引导语、轻量前情标题、素材收尾指令） | 是 |
+| `prompts/styles/<id>.md` | 5 套内置风格（`bigfish` / `playful` / `roast` / `narrator` / `calm`）的独立 Markdown 人设与中英兜底池 | 是 |
+| `prompts/README.md` | 提示词与兜底池 Markdown 格式速查 | 是 |
+| `src/index.js` | **Host 主入口**：`session/event` 折叠、输出语言解析、会话模型跟踪、生成编排、冷读合并恢复、重载补折与 HTTP / SSE 路由 | 是 |
+| `src/config.js` | **配置模块**：Schemastery `Config` schema（含 `customFallbacks`）、`currentConfig`、`CONFIG_DEFAULTS`、超时钳制与 `POST /config` 补丁校验 | 是 |
+| `src/generation-store.js` | **生成记录存储**：`generations/` 按 500 条分文件滚动写入、旧单文件迁移、目录签名重载、列表瘦身与本地记录冷读 | 是 |
+| `src/session-record.js` | **会话日志协议**：`plugin:dsh-quip/quip` v1 构造与校验、宿主 `dsh-session` 写入器 URL 探测与解析 | 是 |
+| `src/llm-stream.js` | **LLM 流消费**：`collectStreamResult`、超时中止竞态、失败事实归一化与安全 JSON 快照 | 是 |
+| `src/prompt-loader.js` | **Markdown 加载器**：零依赖解析 `prompts/` 的二级标题、段落、兜底列表、占位符模板及启动校验 | 是 |
+| `src/styles.js` | **风格与规则装配**：从 `prompts/` 加载预设、公共输出规则及带占位符模板、跳过哨兵识别、自定义兜底池解析与兜底抽取 | 是 |
+| `src/quip-lib.js` | **素材纯逻辑**：事件折叠、5 条规则密钥脱敏（幂等、不误杀普通标识符与纯整数）、轻量前情摘要与双语素材渲染 | 是 |
+| `src/client.js` | **Client 半边**：`conversation.chat.turnTail` 尾注渲染、`conversation.input.dock` 提前订阅与语言上报、`settings.section` 多卡片分组设置页（宿主 `Switch` / `Menu` / `SegmentedControl` / `SegmentedTabs` / `DisclosureRow` 优先复用、提示词/兜底池 Tab 与长度实时预览）、分层生成记录面板；内置 `zh` / `en` UI 词典 | 是 |
 | `locale/zh.json` / `locale/en.json` | 插件市场元信息（`meta.title` / `meta.description` / `meta.detail`） | 是 |
 | `cordis.patch.yml` | Bundle patch，向 profile 插入 `{ id: quip, name: '@yulaiz/dsh-quip' }` | 是 |
 | `package.json` | `@yulaiz/dsh-quip` 包定义与 `dsh.client` 注入目标；唯一运行时依赖 `@deepseek-ai/schemastery` | 是 |
 | `README.md` / `README.en.md` | 中英文主文档（安装、使用、设置说明，同时作为插件详情页） | 是 |
+| `CONTRIBUTING.md` / `CONTRIBUTING.en.md` | 中英文贡献指南（新增风格步骤、Markdown 规范、隔离 `dsh web` 预览与 PR 清单） | 否 |
 | `docs/DATA-FORMAT.md` / `docs/DATA-FORMAT.en.md` | 中英文参考文档（文件清单、数据格式与接口契约） | 是 |
 | `icon.png` / `LICENSE` | 插件图标与 MIT 许可证 | 是 |
 | `tests/quip-lib.mjs` | `quip-lib` 与双语风格 / 语言映射单元测试 | 否 |
@@ -136,7 +145,7 @@ DSH 要求会话日志 `seq === 行号 - 1` 严格连续，且 `.jsonl.zstd` 为
 | 端点 | 认证 | 用途 |
 |---|---|---|
 | `GET /api/quip/v1/health` | 匿名 | 版本与持久化诊断（含 `persistence.enabled` 与 `persistence.ok`；关闭写入时 `enabled` 为 `false`、`ok` 为 `true`；开启后 `writerLabel: 'host-probed'` 且 `instanceMatch: 'match'` 表示正常，首次写入前为 `pending`） |
-| `GET /api/quip/v1/status` | 匿名 | 当前 `config`、`providers`、`styles`、`outputLanguages`、`autoLanguage`、`stylePrompts`、`stylePromptsByLang`、`outputRules`、`outputRulesByLang`、`outputRulesAutoByLang`、`defaults`、`sessions`、`sessionModels`、`dataDir`（目录 realpath）。无 DSH 语言偏好时可用 `?uiLanguage=zh\|en` 为本次响应提供自动预览语言 |
+| `GET /api/quip/v1/status` | 匿名 | 当前 `config`、`providers`、`styles`、`outputLanguages`、`autoLanguage`、`stylePrompts`、`stylePromptsByLang`、`stylePromptTemplatesByLang`、`styleFallbacks`、`styleFallbacksByLang`、`neutralFallbacks`、`neutralFallbacksByLang`、`outputRules`、`outputRulesByLang`、`outputRulesAutoByLang`、`outputRuleTemplatesByLang`、`outputRuleTemplatesAutoByLang`、`defaults`、`sessions`、`sessionModels`、`dataDir`（目录 realpath）。无 DSH 语言偏好时可用 `?uiLanguage=zh\|en` 为本次响应提供自动预览语言 |
 | `GET /api/quip/v1/quips?session=<id>` | 需认证 | 会话碎碎念列表（冷读合并会话日志与本机 `generations/` 记录）与 `watch: { enabled, subagent, includeInterrupted, generating }`。可选 `uiLanguage=zh\|en` 在 DSH 未显式设置语言偏好时按会话隔离保存供 `auto` 使用 |
 | `GET /api/quip/v1/watch?session=<id>` | 需认证 | SSE 增量推送：碎碎念帧（record `data` + `text`/`source`/`time`）与状态帧 `{ state: 'generating' \| 'done', turn }` |
 | `GET /api/quip/v1/generations` | 需认证 | `?limit=` 取最近记录列表（上限 500，裁剪大字段改带 `*Chars` 字数）；`?session=<id>&ts=<ms>` 取单条完整记录 |

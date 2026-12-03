@@ -59,11 +59,11 @@ github:YuLaiZ/dsh-quip
 | `roast` 毒舌自嘲 | 温和地损自己，火力只对准自己；干得干净时不硬找茬 |
 | `narrator` 旁白解说 | 第三人称冷幽默纪录片 / 赛事旁白，播报本轮人机协作 |
 | `calm` 冷静复盘 | 克制的工程复盘，不复述正文结论，点出过程代价、权衡或隐忧 |
-| `custom` 自定义 | 由你提供人设、视角与语气；系统自动在末尾附加公共输出规则 |
+| `custom` 自定义 | 由你提供人设、视角与语气（支持自定义兜底池）；系统自动在末尾附加公共输出规则 |
 
 ### 设置页
 
-在 DSH 设置中打开 **大肥鱼碎碎念** 卡片，所有配置项均支持热更新，点「保存」即时生效；「恢复默认」只重置草稿，需再点保存生效：
+在 DSH 设置中打开 **大肥鱼碎碎念** 页面，所有配置项均支持热更新，点「保存」即时生效；「恢复默认」只重置草稿，需再点保存生效：
 
 | 配置 | 默认 | 说明 |
 |---|---|---|
@@ -71,21 +71,22 @@ github:YuLaiZ/dsh-quip
 | `style` | `bigfish` | 风格（`bigfish` / `playful` / `roast` / `narrator` / `calm` / `custom`） |
 | `outputLanguage` | `auto` | `auto` 跟随 DSH 界面语言（中文→中文，其余→英文）；`zh` 强制中文；`en` 强制英文 |
 | `customPrompt` | `""` | `custom` 风格的自定义提示词 |
+| `customFallbacks` | `""` | `custom` 风格的自定义兜底池（每行一句；留空时自动回退对应语言的默认中性兜底池） |
+| `fallback` | `true` | 失败或无输出时是否使用所选风格的兜底池 |
+| `maxChars` | `64` | 单句长度设置（范围 8–200），修改后会实时更新上方提示词预览。中文按字数；英文按 `0.4×` 四舍五入为词数，最少 6 词；显示永不截断 |
 | `followSessionModel` | `true` | 跟随会话当前选中的模型与思考等级 |
 | `provider` / `model` | `auto` | 固定模型（关闭跟随时生效；`auto` = 第一个已注册） |
 | `reasoningEffort` | `auto` | 思考等级（`auto` = 该模型最低档） |
-| `maxChars` | `64` | 单句长度设置（范围 8–200）。中文按字数；英文按 `0.4×` 四舍五入为词数，最少 6 词；显示永不截断 |
-| `temperature` | `1.2` | 生成温度（范围 0–2） |
-| `timeoutSeconds` | `120` | 生成超时秒数（范围 5–600） |
-| `includeInterrupted` | `false` | 被中断的轮次是否也尝试生成（基于已输出部分） |
 | `includeReasoning` | `true` | 素材是否带上本轮第一条和最后一条思考过程（全文） |
 | `includeRecentContext` | `false` | 素材是否带上本会话最近 3 轮的轻量前情摘要（用户/助手截断单行、工具次数与耗时，不含全文与思考，始终脱敏；默认关闭） |
 | `redact` | `true` | 素材脱敏开关：疑似密钥 / token / 密码替换为 `[redacted]` |
+| `temperature` | `1.2` | 生成温度（范围 0–2）：越低越稳重克制，越高越跳脱爱整活 |
+| `timeoutSeconds` | `120` | 生成超时秒数（范围 5–600） |
+| `includeInterrupted` | `false` | 被中断的轮次是否也尝试生成（基于已输出部分） |
 | `writeSessionLog` | `false` | 是否将新生成的碎碎念与 token 用量以 `plugin:dsh-quip/quip` 写入会话日志（默认关闭，仅存本机生成记录；开启后随 fork / 导出携带并供支持 `plugin:*` 的统计工具读取） |
-| `fallback` | `true` | 失败或无输出时是否使用内置兜底池 |
-| `historyPerSession` | `32` | 每会话在内存 / UI 中保留展示的最近条数（范围 4–512；不影响日志持久化） |
+| `historyPerSession` | `32` | 单个会话最多显示最近的碎碎念条数（范围 4–512；不影响已保存记录） |
 
-其中 `maxChars`、`temperature`、`fallback`、`includeInterrupted`、`historyPerSession` 收在底部的「高级选项」折叠区中。「风格」与「输出语言」下方固定展示实时提示词预览区（按已保存的长度设置渲染，保存后更新）。
+设置页按 **总开关 / 人设与表达 / 模型与生成 / 素材与隐私 / 高级选项** 分组卡片呈现：其中 `temperature`、`timeoutSeconds`、`includeInterrupted`、`writeSessionLog`、`historyPerSession` 收在默认折叠的「高级选项」中；「风格」与「输出语言」下方通过「提示词 / 兜底池」标签页实时预览或编辑当前风格的提示词与兜底句。
 
 ### 使用中文 / 英文以外的其他语言
 
@@ -123,6 +124,13 @@ npm test        # quip-lib 单元测试 + host 集成冒烟（临时目录 mock 
 ```
 
 本地软链调试：在 DSH 插件页「添加插件」填入 `link:/你的克隆目录`。桌面版修改源码后，改动 profile 目录下的 `cordis.patch.yml`（例如加一行注释）即可触发 HMR 重载，或重启 DSH。
+
+## 参与贡献
+
+欢迎提交 PR 贡献新风格、润色提示词或兜底池，以及优化设置页与修复问题！所有内置风格的提示词、兜底池与公共规则均以纯 Markdown 存放在 `prompts/` 目录中。
+
+- 完整贡献流程与**新增内置风格指南**：见 **[CONTRIBUTING.md](./CONTRIBUTING.md)**（[English](./CONTRIBUTING.en.md)）
+- 提示词 Markdown 格式速查：见 **[prompts/README.md](./prompts/README.md)**
 
 ## 致谢与声明
 

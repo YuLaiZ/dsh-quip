@@ -10,6 +10,8 @@
  * 决定（渲染时决定），折叠时两条总是记下。
  */
 
+import { COMMON_PROMPTS } from './styles.js'
+
 /** 键值形态里，末段为 key 的键只有被这些限定词修饰才指向凭据（apiKey、SECRET_KEY、x-api-key）。 */
 const KEY_QUALIFIERS = new Set(['api', 'access', 'auth', 'secret', 'private', 'signing', 'encryption', 'license'])
 /** 多段键的末段是这些凭据词之一时归入对应类别：无论前面挂什么前缀都算（db_password、access_token、AUTH_TOKEN）。 */
@@ -416,7 +418,7 @@ export function renderRecentContext(summaries, options = {}) {
   const lang = options.lang === 'en' ? 'en' : 'zh'
   const clean = options.redact === false ? (text) => (typeof text === 'string' ? text : '') : redactSecrets
   if (lang === 'en') {
-    const lines = ['[Recent turn context (for continuity only—do not recap prior turns; focus the quip on this turn\'s facts)]']
+    const lines = [COMMON_PROMPTS[lang]['recent-context-header']]
     for (const item of summaries) {
       const meta = []
       if (item.toolCalls > 0) meta.push(`${item.toolCalls} tool ${item.toolCalls === 1 ? 'call' : 'calls'}`)
@@ -431,7 +433,7 @@ export function renderRecentContext(summaries, options = {}) {
     }
     return lines.join('\n')
   }
-  const lines = ['【最近几轮前情（仅供把握连贯性，不要复述前情，尾注仍聚焦本轮事实）】']
+  const lines = [COMMON_PROMPTS[lang]['recent-context-header']]
   for (const item of summaries) {
     const meta = []
     if (item.toolCalls > 0) meta.push(`工具 ${item.toolCalls} 次`)
@@ -485,7 +487,7 @@ export function renderMaterial(material, options = {}) {
     if (typeof options.appendix === 'string' && options.appendix !== '') {
       lines.push(options.appendix)
     }
-    lines.push('Based on the material above, follow the system instructions and output the final line.')
+    lines.push(COMMON_PROMPTS[lang]['material-closing'])
     return lines.join('\n\n')
   }
   lines.push(`【本轮用户发言】\n${material.userText === '' ? '（无文本，可能是命令或附件触发）' : material.userText}`)
@@ -512,6 +514,6 @@ export function renderMaterial(material, options = {}) {
   if (typeof options.appendix === 'string' && options.appendix !== '') {
     lines.push(options.appendix)
   }
-  lines.push('请依据以上素材，按系统指令输出最终文本。')
+  lines.push(COMMON_PROMPTS[lang]['material-closing'])
   return lines.join('\n\n')
 }

@@ -59,9 +59,9 @@ Enable the plugin and restart when prompted. Not yet published to npm (once publ
 | `roast` | Gently self-deprecating commentary aimed strictly at the AI itself, never at the user |
 | `narrator` | Deadpan third-person documentary or sports-broadcast narration of the human-AI exchange |
 | `calm` | Objective engineering retrospective highlighting process trade-offs, detours, or unverified risks |
-| `custom` | User-provided persona, perspective, and tone; shared output rules are automatically appended |
+| `custom` | User-provided persona, perspective, tone, and optional fallback lines; shared output rules are automatically appended |
 
-### Settings Card
+### Settings Page
 
 Open the **Whale-chan Quips** section in DSH Settings. All fields support live updates and apply immediately on **Save**; **Restore defaults** resets only the draft until you save:
 
@@ -71,21 +71,22 @@ Open the **Whale-chan Quips** section in DSH Settings. All fields support live u
 | `style` | `bigfish` | Style preset (`bigfish` / `playful` / `roast` / `narrator` / `calm` / `custom`) |
 | `outputLanguage` | `auto` | `auto` follows the DSH interface language (Chinese → `zh`, others → `en`); `zh` forces Chinese; `en` forces English |
 | `customPrompt` | `""` | Custom persona prompt when `style` is `custom` |
+| `customFallbacks` | `""` | Custom fallback pool for `custom` style (one line per entry; leave blank to fall back to the neutral pool) |
+| `fallback` | `true` | Use the selected style's fallback pool when generation fails |
+| `maxChars` | `64` | Line length setting (range 8–200), updating the prompt preview above live. Chinese uses characters; English uses `0.4×` rounded to the nearest word (minimum 6 words). Display is never truncated |
 | `followSessionModel` | `true` | Follow the current session's selected model and reasoning effort |
 | `provider` / `model` | `auto` | Fixed model used when `followSessionModel` is off (`auto` = first registered) |
 | `reasoningEffort` | `auto` | Reasoning effort (`auto` = lowest level offered by the model) |
-| `maxChars` | `64` | Line length setting (range 8–200). Chinese uses characters; English uses `0.4×` rounded to the nearest word (minimum 6 words). Display is never truncated |
-| `temperature` | `1.2` | Sampling temperature (range 0–2) |
-| `timeoutSeconds` | `120` | Generation timeout in seconds (range 5–600) |
-| `includeInterrupted` | `false` | Attempt generation for interrupted turns using partial output |
 | `includeReasoning` | `true` | Include the first and last non-empty reasoning blocks (verbatim) |
 | `includeRecentContext` | `false` | Include brief redacted summaries of up to the 3 previous turns in this session (truncated user/assistant lines, tool count, and duration; no full text or reasoning; off by default) |
 | `redact` | `true` | Replace suspected keys, tokens, and passwords with `[redacted]` before sending and logging |
+| `temperature` | `1.2` | Sampling temperature (range 0–2): lower is steadier and safer, higher is more playful |
+| `timeoutSeconds` | `120` | Generation timeout in seconds (range 5–600) |
+| `includeInterrupted` | `false` | Attempt generation for interrupted turns using partial output |
 | `writeSessionLog` | `false` | Write new quips and token usage into the session log as `plugin:dsh-quip/quip` records (off by default, stored locally in `generations/`; turn on to include in forks/exports and expose usage to `plugin:*`-aware trackers) |
-| `fallback` | `true` | Use the built-in style fallback pool when generation fails |
-| `historyPerSession` | `32` | Max quips kept per session in memory/UI (range 4–512); session and generation logs are unaffected |
+| `historyPerSession` | `32` | Max recent quips shown per session (range 4–512); saved session and generation logs are unaffected |
 
-`maxChars`, `temperature`, `fallback`, `includeInterrupted`, and `historyPerSession` live in the collapsible **Advanced options** drawer at the bottom. A live prompt preview sits directly under **Style** and **Output language** (rendered using the saved length setting and updated after saving).
+Settings are organized into grouped cards (**Master toggle / Persona & expression / Model & generation / Material & privacy / Advanced options**): `temperature`, `timeoutSeconds`, `includeInterrupted`, `writeSessionLog`, and `historyPerSession` live in the collapsible **Advanced options** drawer. Directly under **Style** and **Output language**, **Prompt / Fallback pool** tabs let you inspect built-in prompts & fallbacks or edit custom ones with live length preview.
 
 ### Using Languages Other Than Chinese or English
 
@@ -123,6 +124,13 @@ npm test        # quip-lib unit tests + host mock smoke tests (never touches ~/.
 ```
 
 For local linked development, add `link:/path/to/your/clone` in DSH's Add Plugin dialog. On Desktop, touching the profile's `cordis.patch.yml` (e.g., adding a comment line) triggers HMR reload without a full restart.
+
+## Contributing
+
+Pull requests for new persona styles, prompt/fallback improvements, UI polish, and bug fixes are very welcome! All built-in prompts, fallback pools, and shared output rules live as plain Markdown under `prompts/`.
+
+- Full contributing guide & **how to add a new built-in style**: **[CONTRIBUTING.en.md](./CONTRIBUTING.en.md)** ([中文](./CONTRIBUTING.md))
+- Prompt Markdown format quick reference: **[prompts/README.md](./prompts/README.md)**
 
 ## Acknowledgements & Disclaimer
 

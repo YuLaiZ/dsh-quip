@@ -16,7 +16,7 @@ import { tmpdir } from 'node:os'
 import { join, dirname } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { apply, pluginRecordOf, isCurrentQuipRecord, textOfRecord, PURGED_RECORD_TYPE, candidateSessionModules, probeHostSessionUrl, Config } from '../src/index.js'
-import { NEUTRAL_FALLBACKS, SKIP_SENTINEL, STYLE_IDS, buildOutputRules, buildSystemPrompt, fallbackPoolOf } from '../src/styles.js'
+import { NEUTRAL_FALLBACKS, NEUTRAL_FALLBACKS_EN, SKIP_SENTINEL, STYLE_IDS, buildOutputRules, buildSystemPrompt, fallbackPoolOf } from '../src/styles.js'
 
 // ---- 临时目录：假 dsh-session 包 + 生成记录目录 ----
 const root = mkdtempSync(join(tmpdir(), 'dsh-quip-test-'))
@@ -63,6 +63,7 @@ let sessionQueryReads = 0
 const configEdits = []
 let localePreference = 'zh'
 let settingsDescribeThrows = false
+let applyConfigEdits = false
 
 const okStream = (text) => (async function* () {
   for (const piece of text.match(/./gu) ?? []) {
@@ -236,7 +237,11 @@ const ctx = {
     }
     if (name === 'configEditor') {
       // /config 写回：edit 收到 entry 与 fn(current)，fn 的返回值就是新配置
-      return { edit: async (_entry, fn) => { configEdits.push(fn(config)) } }
+      return { edit: async (_entry, fn) => {
+        const edited = fn(config)
+        configEdits.push(edited)
+        if (applyConfigEdits) Object.assign(config, edited)
+      } }
     }
     if (name === 'settings') {
       return {
@@ -552,6 +557,17 @@ const postConfig = async (payload) => {
   return { status: res.statusCode, body: res.body }
 }
 
+// ---- POST /config 拒绝非对象配置 ----
+{
+  const before = configEdits.length
+  for (const payload of [null, [], 'enabled', 42, { config: [] }]) {
+    const result = await postConfig(payload)
+    assert.equal(result.status, 400)
+    assert.deepEqual(JSON.parse(result.body), { error: 'invalid config payload' })
+  }
+  assert.equal(configEdits.length, before, 'invalid payloads never reach the config editor')
+}
+
 // ---- 流程 1：正常生成 + 写入成功 ----
 emit({ type: 'turn/start', time: Date.now() - 4000, data: { turn: 1 }, seq: 1 })
 emit({ type: 'user/message', time: Date.now() - 4000, data: { source: { kind: 'user' }, content: [{ type: 'text', text: '帮我修一下登录页' }] }, seq: 2 })
@@ -766,7 +782,7 @@ assert.equal(routes.get('/api/quip/v1/status').auth, 'anonymous')
 // 的兜底值一一对应）。host 不另抄常量表，接口数据直接来自 Config({})；
 // 这里先锁死 Config({}) 的行为本身，再断言接口字段
 const schemaDefaults = {
-  enabled: true, style: 'bigfish', outputLanguage: 'auto', customPrompt: '', followSessionModel: true,
+  enabled: true, style: 'bigfish', outputLanguage: 'auto', customPrompt: '', customFallbacks: '', followSessionModel: true,
   provider: 'auto', model: 'auto', reasoningEffort: 'auto',
   maxChars: 64, temperature: 1.2, timeoutSeconds: 120,
   includeInterrupted: false, includeReasoning: true, includeRecentContext: false, redact: true,
@@ -2320,6 +2336,84 @@ const runTurnOn = async (sess, turn, userText) => {
   }
 }
 
+
+// ---- 自定义兜底池从配置写入传到实际生成，并参与双语预览 ----
+{
+  const savedConfig = { ...config }
+  const sess = { id: 'session-custom-fallbacks', header: { origin: null } }
+  const readStatus = async () => {
+    const res = makeRes()
+    await routes.get('/api/quip/v1/status').handler({}, res)
+    assert.equal(res.statusCode, 200)
+    return JSON.parse(res.body)
+  }
+  applyConfigEdits = true
+  streamMode = 'fail'
+  try {
+    const editsBefore = configEdits.length
+    for (const invalid of [null, ['one'], 42]) {
+      const result = await postConfig({ config: { customFallbacks: invalid } })
+      assert.equal(result.status, 400)
+      assert.equal(JSON.parse(result.body).error, 'customFallbacks must be a string')
+    }
+    assert.equal(configEdits.length, editsBefore)
+    const customFallbacks = '   Custom fallback line   \r\n\t'
+    const result = await postConfig({
+      config: { style: 'custom', customPrompt: 'Write one short line.', outputLanguage: 'en', fallback: true, customFallbacks },
+    })
+    assert.equal(result.status, 200)
+    assert.equal(JSON.parse(result.body).config.customFallbacks, customFallbacks)
+    const status = await readStatus()
+    assert.equal(status.config.customFallbacks, customFallbacks)
+    assert.equal(status.defaults.customFallbacks, '')
+    const expected = Object.fromEntries(['zh', 'en'].map((lang) => [
+      lang, Object.fromEntries(STYLE_IDS.map((id) => [id, fallbackPoolOf(id, lang)])),
+    ]))
+    assert.deepEqual(status.styleFallbacksByLang, expected)
+    assert.deepEqual(status.styleFallbacks, expected.en)
+    assert.deepEqual(status.neutralFallbacksByLang, { zh: NEUTRAL_FALLBACKS, en: NEUTRAL_FALLBACKS_EN })
+    assert.deepEqual(status.neutralFallbacks, NEUTRAL_FALLBACKS_EN)
+    assert.ok(status.stylePromptTemplatesByLang.zh.bigfish.includes('{{maxChars}}'), '/status includes zh system prompt template with {{maxChars}}')
+    assert.ok(status.stylePromptTemplatesByLang.en.bigfish.includes('{{maxWords}}'), '/status includes en system prompt template with {{maxWords}}')
+    assert.ok(status.outputRuleTemplatesByLang.zh.includes('{{maxChars}}'), '/status includes forced zh output rule template')
+    assert.ok(status.outputRuleTemplatesAutoByLang.en.includes('{{maxWords}}'), '/status includes auto en output rule template')
+    await runTurnOn(sess, 301, 'Check custom fallback')
+    const customTrace = await fullTraceOf(301, sess.id)
+    assert.equal(customTrace.source, 'fallback')
+    assert.equal(customTrace.text, 'Custom fallback line')
+
+    assert.equal((await postConfig({ customFallbacks: '' })).status, 200)
+    assert.equal((await readStatus()).config.customFallbacks, '')
+    await runTurnOn(sess, 302, 'Check neutral English fallback')
+    assert.ok(NEUTRAL_FALLBACKS_EN.includes((await fullTraceOf(302, sess.id)).text))
+
+    assert.equal((await postConfig({ outputLanguage: 'zh' })).status, 200)
+    const zhStatus = await readStatus()
+    assert.deepEqual(zhStatus.styleFallbacks, expected.zh)
+    assert.deepEqual(zhStatus.neutralFallbacks, NEUTRAL_FALLBACKS)
+    await runTurnOn(sess, 303, '检查中文中性兜底')
+    assert.ok(NEUTRAL_FALLBACKS.includes((await fullTraceOf(303, sess.id)).text))
+
+    // style='custom' 且 customPrompt 被直接留空（绕过 /config 校验）但 customFallbacks 非空时：
+    // effectiveStyle 回退为默认风格（bigfish），失败兜底随之取 bigfish 兜底池，不误用 customFallbacks。
+    config.style = 'custom'
+    config.customPrompt = '   '
+    config.customFallbacks = '不应生效的自定义兜底'
+    config.outputLanguage = 'zh'
+    config.fallback = true
+    await runTurnOn(sess, 304, '检查空 customPrompt 回退默认风格兜底')
+    const degradedTrace = await fullTraceOf(304, sess.id)
+    assert.equal(degradedTrace.style, 'bigfish', 'empty customPrompt degrades effective style to default bigfish')
+    assert.equal(degradedTrace.source, 'fallback')
+    assert.ok(fallbackPoolOf('bigfish', 'zh').includes(degradedTrace.text), 'degraded style uses default bigfish fallback pool rather than customFallbacks')
+    assert.notEqual(degradedTrace.text, '不应生效的自定义兜底')
+  } finally {
+    for (const key of Object.keys(config)) delete config[key]
+    Object.assign(config, savedConfig)
+    streamMode = 'ok'
+    applyConfigEdits = false
+  }
+}
 
 // ---- 写入会话日志默认关闭，实时与冷读的尾注仍由插件提供 ----
 {

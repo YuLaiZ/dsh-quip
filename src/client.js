@@ -31,12 +31,60 @@ window.__ModuleLoader__.load({
     try { primitives = require('@deepseek-ai/dsh-client-ui-primitives') } catch { primitives = null }
     const DisclosureRow = primitives?.DisclosureRow ?? null
     const HostButton = primitives?.Button ?? null
+    const HostMenu = primitives?.Menu ?? null
+    const HostChevronDown = primitives?.IconChevronDownOutlineRegular ?? null
+    const HostTag = primitives?.Tag ?? null
     /** 宿主悬停提示（label prop + 单个可接 ref 的 children）；聚焦时也显示，键盘可达。 */
     const HostTooltip = primitives?.Tooltip ?? null
-    /** 统一按钮工厂：优先宿主 Button，否则原生 button.qp-btn；调用方只关心 props 与文字。 */
-    const makeButton = (props, label) => (HostButton !== null
-      ? h(HostButton, { variant: 'outline', size: 'sm', ...props }, label)
-      : h('button', { type: 'button', className: 'qp-btn', ...props }, label))
+    function makeButton({ variant = 'outline', ...props }, label) {
+      return HostButton !== null
+        ? h(HostButton, { variant, size: 'sm', ...props }, label)
+        : h('button', { type: 'button', className: 'qp-btn', 'data-variant': variant, ...props }, label)
+    }
+
+    /** 降级分段控件保留方向键、Home/End 和单一 Tab 停靠点。 */
+    function segmentKeys(event, items, index, onChange) {
+      let next
+      switch (event.key) {
+        case 'ArrowRight':
+        case 'ArrowDown': next = (index + 1) % items.length; break
+        case 'ArrowLeft':
+        case 'ArrowUp': next = (index + items.length - 1) % items.length; break
+        case 'Home': next = 0; break
+        case 'End': next = items.length - 1; break
+        default: return
+      }
+      event.preventDefault()
+      event.currentTarget.parentElement.children[next].focus()
+      onChange(items[next].value)
+    }
+
+    const Switch = primitives?.Switch ?? function SwitchFallback({ checked, onChange, label, disabled }) {
+      return h('button', {
+        className: 'qp-switch', type: 'button', role: 'switch', disabled,
+        'aria-checked': checked, 'aria-label': label, onClick: () => onChange(!checked),
+      }, h('span', { 'aria-hidden': true }))
+    }
+
+    const SegmentedControl = primitives?.SegmentedControl ?? function SegmentedControlFallback({ id, value, options, onChange, label, disabled }) {
+      return h('div', { id, className: 'qp-segments', role: 'radiogroup', 'aria-label': label, 'aria-disabled': disabled },
+        options.map((option, index) => h('button', {
+          key: option.value, type: 'button', role: 'radio', disabled,
+          'aria-checked': option.value === value, tabIndex: option.value === value ? 0 : -1,
+          onClick: () => onChange(option.value),
+          onKeyDown: (event) => segmentKeys(event, options, index, onChange),
+        }, option.label)))
+    }
+
+    const SegmentedTabs = primitives?.SegmentedTabs ?? function SegmentedTabsFallback({ items, value, onChange, label }) {
+      return h('div', { className: 'qp-segments', role: 'tablist', 'aria-label': label },
+        items.map((item, index) => h('button', {
+          key: item.value, id: item.id, type: 'button', role: 'tab', 'aria-controls': item.panelId,
+          'aria-selected': item.value === value, tabIndex: item.value === value ? 0 : -1,
+          onClick: () => onChange(item.value),
+          onKeyDown: (event) => segmentKeys(event, items, index, onChange),
+        }, item.label)))
+    }
 
     /** API 前缀（与 host 半边一致）。 */
     const API = '/api/quip/v1'
@@ -64,21 +112,41 @@ window.__ModuleLoader__.load({
     const DICTS = {
       zh: {
         settingsNav: '大肥鱼碎碎念',
+        personaGroup: '人设与表达',
+        modelGroup: '模型与生成',
+        materialGroup: '素材与隐私',
+        styleDetails: '风格内容',
+        promptTab: '提示词',
+        fallbackTab: '兜底池',
+        styleFallbackLabel: '{name}的兜底池',
+        styleFallbackHint: '模型调用失败或无输出时，从以下兜底句中随机抽取一句。',
+        unitChars: '字',
+        unitSeconds: '秒',
+        unitItems: '条',
+        fallbackTabCount: '兜底池 ({count})',
+        customFallbacks: '自定义兜底池',
+        customFallbacksHint: '每行一句，空行会自动略过。',
+        fallbackDisabled: '已关闭兜底，模型失败时不会使用兜底池。',
+        neutralFallbackHint: '留空时，使用当前预览语言的默认中性兜底句。',
+        neutralFallbacks: '默认中性兜底池',
+        unsaved: '有未保存的更改',
         settingsHint: '每轮回复结束后，让大肥鱼（或其他风格）在回复末尾顺嘴嘀咕一句心里话，不占主对话上下文。',
         waiting: '大肥鱼正在碎碎念…',
         enabled: '启用大肥鱼碎碎念',
+        disabledStatus: '已停用',
         style: '风格',
         styles: { bigfish: '大肥鱼', playful: '俏皮弹幕', roast: '毒舌自嘲', narrator: '旁白解说', calm: '冷静复盘', custom: '自定义' },
         outputLanguage: '输出语言',
+        outputLanguageAuto: '自动',
         outputLanguageHint: '控制碎碎念与兜底句使用的语言；自定义风格选「自动」时尊重提示词自身语言。插件界面文字仍跟随宿主语言。',
         outputLanguages: { auto: '自动（跟随 DSH 界面语言）', zh: '中文', en: 'English' },
         customPrompt: '自定义提示词',
         customPromptHint: '描述人设、视角与语气（无需写字数上限、禁换行等格式规则，系统会自动附加在末尾）。',
         customRulesLabel: '自动附加的输出规则',
-        customRulesHint: '系统会把这些规则拼接在自定义提示词末尾。长度设置在保存后更新。',
+        customRulesHint: '系统会把这些规则拼接在自定义提示词末尾，随输出语言与长度设置实时预览。',
         customPromptRequired: '自定义风格的提示词不能为空',
-        stylePromptLabel: '{name} 的提示词',
-        stylePromptViewHint: '内置风格的完整提示词。长度设置在保存后更新。',
+        stylePromptLabel: '{name}的提示词',
+        stylePromptViewHint: '内置风格的完整提示词，随长度设置实时预览。',
         includeReasoning: '素材带上思考过程',
         includeReasoningHint: '带上本轮第一个和最近一个思考（全文）；关闭可省输入 token。',
         includeRecentContext: '素材带上轻量前情',
@@ -87,7 +155,7 @@ window.__ModuleLoader__.load({
         redactHint: '把素材里疑似密钥、token、密码替换为 [redacted] 后再发给模型。关闭后密钥会原样进模型，也会明文写进生成记录。',
         writeSessionLog: '写入会话日志',
         writeSessionLogHint: '开启后，将新生成的碎碎念和 token 用量写入会话日志，随 fork / 导出携带并供支持 plugin:* 的统计插件读取。',
-        timeoutSeconds: '生成超时（秒）',
+        timeoutSeconds: '生成超时',
         timeoutSecondsHint: '超过这个时间没生成完就按超时处理并走兜底。范围 5–600。',
         followSession: '跟随会话模型',
         followSessionHint: '用本会话当前选中的模型生成（含思考等级），与你在输入框上方选的保持一致。',
@@ -107,6 +175,7 @@ window.__ModuleLoader__.load({
         loadFailed: '读取失败，稍后重试',
         noProviders: '没有已注册的模型 provider',
         genToggle: '查看生成记录',
+        genDiagnostics: '诊断与日志定位',
         genFolderHint: '记录按 500 条一个文件永久保存在记录目录，不再自动清理；要删历史直接删文件。',
         genOpenFolder: '打开记录文件夹',
         genOpened: '已打开',
@@ -165,33 +234,53 @@ window.__ModuleLoader__.load({
         genFallbackLanguage: '兜底语言',
         advanced: '高级选项',
         advMaxChars: '单句长度设置',
-        advMaxCharsHint: '范围 8–200。中文按字数，英文按 0.4 倍四舍五入为词数，上限最少 6 词。',
+        advMaxCharsHint: '范围 8–200，修改后会实时更新上方提示词预览。中文按字数，英文按 0.4 倍四舍五入为词数，上限最少 6 词。',
         advTemperature: '生成温度',
-        advTemperatureHint: '越高越发散。范围 0–2，步长 0.1。',
+        advTemperatureHint: '控制说话的随机和脑洞程度：越低越稳重克制，越高越跳脱爱整活（过高可能跑偏）。范围 0–2，步长 0.1。',
         advFallback: '失败时用兜底句',
-        advFallbackHint: '模型调用失败或无输出时，改用内置兜底池（按风格）。',
+        advFallbackHint: '模型调用失败或无输出时，改用所选风格的兜底池。',
         advIncludeInterrupted: '中断的轮次也生成',
         advIncludeInterruptedHint: '被中断的轮次也尝试生成（素材为已输出的部分）。',
         advHistoryPerSession: '每会话保留条数',
-        advHistoryPerSessionHint: '每个会话只保留最近这么多条碎碎念，超出的最早条目停止显示；会话日志与生成记录不受影响。调大后需重新打开会话才会读回更多。范围 4–512。',
+        advHistoryPerSessionHint: '单个会话最多显示最近多少条碎碎念，更早的会自动隐藏（不影响已保存的记录）；调大后重新打开会话即可显示更多。范围 4–512。',
       },
       en: {
         settingsNav: 'Whale-chan Quips',
+        personaGroup: 'Persona and expression',
+        modelGroup: 'Model and generation',
+        materialGroup: 'Material and privacy',
+        styleDetails: 'Style details',
+        promptTab: 'Prompt',
+        fallbackTab: 'Fallback pool',
+        styleFallbackLabel: '{name} fallback pool',
+        styleFallbackHint: 'If the model call fails or returns no output, a line is picked at random from this pool.',
+        unitChars: 'chars',
+        unitSeconds: 's',
+        unitItems: 'items',
+        fallbackTabCount: 'Fallback pool ({count})',
+        customFallbacks: 'Custom fallback pool',
+        customFallbacksHint: 'Enter one line per fallback. Blank lines are ignored.',
+        fallbackDisabled: 'Fallbacks are off. The pool is unused when the model fails.',
+        neutralFallbackHint: 'Leave this blank to use the neutral pool in the current preview language.',
+        neutralFallbacks: 'Default neutral fallback pool',
+        unsaved: 'Unsaved changes',
         settingsHint: 'After each completed reply, Whale-chan (or another persona) drops a one-line inner monologue at the turn tail without touching the main context.',
         waiting: 'Whale-chan is mumbling…',
         enabled: 'Enable Whale-chan Quips',
+        disabledStatus: 'Off',
         style: 'Style',
         styles: { bigfish: 'Whale-chan', playful: 'Playful', roast: 'Self-roasting', narrator: 'Narrator', calm: 'Calm review', custom: 'Custom' },
         outputLanguage: 'Output language',
+        outputLanguageAuto: 'Auto',
         outputLanguageHint: 'Language for generated quips and fallbacks; under Custom + Auto, the persona prompt controls its own language. Plugin UI still follows the host.',
         outputLanguages: { auto: 'Auto (follow DSH interface language)', zh: '中文', en: 'English' },
         customPrompt: 'Custom prompt',
         customPromptHint: 'Describe the persona, perspective, and tone (no need to repeat length or formatting rules; they are appended automatically).',
         customRulesLabel: 'Appended output rules',
-        customRulesHint: 'Appended to your custom prompt. The length setting updates after saving.',
+        customRulesHint: 'Appended to your custom prompt, updated live with output language and line length.',
         customPromptRequired: 'Custom prompt cannot be empty when style is Custom.',
         stylePromptLabel: '{name} prompt',
-        stylePromptViewHint: 'The full prompt built into this style. The length setting updates after saving.',
+        stylePromptViewHint: 'The full prompt built into this style, updated live with the line length setting.',
         includeReasoning: 'Include reasoning in material',
         includeReasoningHint: 'Include the first and the latest reasoning of the turn (full text); off saves input tokens.',
         includeRecentContext: 'Include recent turn context',
@@ -200,7 +289,7 @@ window.__ModuleLoader__.load({
         redactHint: 'Replace suspected keys, tokens and passwords in the material with [redacted] before sending. Off sends them as-is and stores them in plain text in the generation log.',
         writeSessionLog: 'Write to session log',
         writeSessionLogHint: 'Write new quips and their token usage to the session log for usage trackers that support plugin:* records.',
-        timeoutSeconds: 'Generation timeout (s)',
+        timeoutSeconds: 'Generation timeout',
         timeoutSecondsHint: 'Give up and fall back after this many seconds. Range 5–600.',
         followSession: 'Follow the session model',
         followSessionHint: 'Generate with the model the session currently uses (including its reasoning effort), matching what you picked above the composer.',
@@ -220,6 +309,7 @@ window.__ModuleLoader__.load({
         loadFailed: 'Load failed; retrying later',
         noProviders: 'No registered model provider',
         genToggle: 'View generation log',
+        genDiagnostics: 'Diagnostics & log lookup',
         genFolderHint: 'Records are kept forever, 500 per file, in the records folder; nothing is pruned automatically—delete files to clear history.',
         genOpenFolder: 'Open records folder',
         genOpened: 'Opened',
@@ -278,15 +368,15 @@ window.__ModuleLoader__.load({
         genFallbackLanguage: 'Fallback language',
         advanced: 'Advanced options',
         advMaxChars: 'Line length setting',
-        advMaxCharsHint: 'Range 8–200. Chinese uses characters. English uses 0.4× this value, rounded to the nearest word, with a minimum budget of 6 words.',
+        advMaxCharsHint: 'Range 8–200; updates the prompt preview above live. Chinese uses characters. English uses 0.4× this value, rounded to the nearest word, with a minimum budget of 6 words.',
         advTemperature: 'Generation temperature',
-        advTemperatureHint: 'Higher is more creative. Range 0–2, step 0.1.',
+        advTemperatureHint: 'Controls how predictable or spontaneous the wording is: lower is steadier and safer, higher is more playful (too high may drift). Range 0–2, step 0.1.',
         advFallback: 'Fallback line on failure',
-        advFallbackHint: 'When the model call fails or returns nothing, use the built-in fallback pool (by style).',
+        advFallbackHint: 'When the model call fails or returns nothing, use the selected style’s fallback pool.',
         advIncludeInterrupted: 'Generate for interrupted turns',
         advIncludeInterruptedHint: 'Also try interrupted turns (the material is what was already output).',
         advHistoryPerSession: 'Kept per session',
-        advHistoryPerSessionHint: 'Each session keeps only this many of its most recent quips in memory; older ones stop showing. Session logs and the generation log are unaffected. Raise it and reopen the session to read more back. Range 4–512.',
+        advHistoryPerSessionHint: 'Maximum recent quips shown per session; older ones are hidden without deleting saved logs. Raise this and reopen the session to show more. Range 4–512.',
       },
     }
 
@@ -342,9 +432,46 @@ window.__ModuleLoader__.load({
     /** 「查看生成记录」标题行前的列表图标（宿主没有 DisclosureRow 时用）。 */
     const GEN_LIST_ICON = h('svg', { viewBox: '0 0 16 16', width: 14, height: 14, 'aria-hidden': 'true', fill: 'none', stroke: 'currentColor', strokeWidth: 1.4, strokeLinecap: 'round' },
       h('path', { d: 'M5.5 4h8M5.5 8h8M5.5 12h8' }), h('circle', { cx: 2.8, cy: 4, r: 0.6, fill: 'currentColor', stroke: 'none' }), h('circle', { cx: 2.8, cy: 8, r: 0.6, fill: 'currentColor', stroke: 'none' }), h('circle', { cx: 2.8, cy: 12, r: 0.6, fill: 'currentColor', stroke: 'none' }))
+    const ADV_SLIDERS_ICON = h('svg', { viewBox: '0 0 14 14', width: 14, height: 14, 'aria-hidden': 'true', fill: 'none', stroke: 'currentColor', strokeWidth: 1.4, strokeLinecap: 'round' },
+      h('path', { d: 'M2 3h3m2 0h5M5 1.5v3M2 7h6m2 0h2M10 5.5v3M2 11h2m2 0h6M4 9.5v3' }))
     /** 折叠行右侧的 chevron（展开时旋转 180°）。 */
     const CHEVRON_ICON = h('svg', { viewBox: '0 0 12 12', width: 12, height: 12, fill: 'none', stroke: 'currentColor', strokeWidth: 1.4, strokeLinecap: 'round', strokeLinejoin: 'round' },
       h('path', { d: 'M2.5 4.5 6 8l3.5-3.5' }))
+
+    function SelectMenu({ label, options, value, onChange, narrow = false, tip }) {
+      const [open, setOpen] = React.useState(false)
+      if (HostMenu === null) {
+        return withTip(h('select', {
+          className: narrow ? 'qp-select qp-select--narrow' : 'qp-select',
+          value, 'aria-label': label,
+          onChange: (event) => onChange(event.target.value),
+        }, options.map((option) => h('option', { key: option.value, value: option.value }, option.label))), tip)
+      }
+
+      const activeLabel = options.find((option) => option.value === value)?.label ?? value
+      const anchor = h('button', {
+        type: 'button',
+        className: narrow ? 'qp-menu-trigger qp-menu-trigger--narrow' : 'qp-menu-trigger',
+        'aria-label': `${label}: ${activeLabel}`, 'aria-haspopup': 'menu', 'aria-expanded': open,
+        onClick: () => setOpen((current) => !current),
+      },
+        h('span', { className: 'qp-menu-label' }, activeLabel),
+        h('span', { className: 'qp-menu-chevron', 'aria-hidden': true },
+          HostChevronDown === null ? CHEVRON_ICON : h(HostChevronDown)))
+      return h(HostMenu, {
+        open,
+        onClose: () => setOpen(false),
+        items: options.map((option) => ({ id: option.value, label: option.label })),
+        selectedId: value,
+        onSelect: (id) => {
+          onChange(id)
+          setOpen(false)
+        },
+        align: 'end',
+        portal: true,
+        anchor: withTip(anchor, tip),
+      })
+    }
 
     const SECTION_CSS = [
       '.qp-settings{display:flex;flex-direction:column;gap:16px;padding:8px 0;',
@@ -357,19 +484,79 @@ window.__ModuleLoader__.load({
       'min-height:40px;padding:6px 0;box-sizing:border-box}',
       // 标签区弹性吸收宽度，控件区不收缩：否则控件区被挤到内部换行（刷新按钮掉到下一行）
       '.qp-row-copy{display:flex;flex-direction:column;min-width:0;flex:1 1 auto}',
-      '.qp-row--top{align-items:flex-start}',
       '.qp-hint{font-size:12px;line-height:18px;color:var(--dsw-alias-label-tertiary)}',
-      '.qp-divider{border-top:0.5px solid var(--dsw-alias-border-l2)}',
-      '.qp-row input[type="checkbox"]{flex:0 0 auto;width:16px;height:16px;margin:0;',
-      'accent-color:var(--dsw-alias-brand-primary);cursor:pointer}',
-      '.qp-select,.qp-text{box-sizing:border-box;width:200px;max-width:100%;height:28px;padding:0 8px;',
-      'border:0.5px solid var(--dsw-alias-border-l3);border-radius:var(--dsw-radius-sm);',
-      'background:transparent;color:var(--dsw-alias-label-primary);font:inherit;}',
-      '.qp-select:disabled,.qp-text:disabled{opacity:.55;cursor:default}',
-      '.qp-select--narrow{width:130px}',
+      '.qp-settings-heading h2{margin:0;font-size:18px;line-height:26px;font-weight:650}',
+      '.qp-settings-heading p{margin:4px 0 0}',
+      '.qp-settings-groups,.qp-group{display:flex;flex-direction:column}',
+      '.qp-settings-groups{gap:20px}',
+      '.qp-group{gap:8px}',
+      '.qp-group-title{margin:0 0 0 2px;font-size:13px;line-height:20px;font-weight:600;',
+      'color:var(--dsw-alias-label-secondary)}',
+      '.qp-settings-groups[data-disabled] .qp-group-title,.qp-settings-groups[data-disabled] .qp-group-card{opacity:.85}',
+      '.qp-group-card{gap:0;padding-block:4px}',
+      '.qp-group-card .qp-row,.qp-advanced-body .qp-row{min-height:46px;padding-block:10px}',
+      '.qp-group-card .qp-row + .qp-row,.qp-group-card .qp-style-details + .qp-row,.qp-advanced-body > .qp-row,.qp-style-details{',
+      'border-top:0.5px solid var(--dsw-alias-border-l2)}',
+      '.qp-adv-head{background:transparent;border:0;color:inherit;font:inherit;text-align:start}',
+      '.qp-model-actions{flex-wrap:wrap}',
+      '.qp-switch{display:inline-flex;align-items:center;flex:none;width:34px;height:20px;padding:2px;',
+      'border:1px solid var(--dsw-alias-border-l3);border-radius:999px;',
+      'background:var(--dsw-alias-interactive-bg-hover);cursor:pointer}',
+      '.qp-switch span{width:14px;height:14px;border-radius:50%;background:var(--dsw-alias-label-tertiary);',
+      'transition:transform .16s ease}',
+      '.qp-switch[aria-checked="true"]{background:var(--dsw-alias-button-primary-fill);border-color:transparent}',
+      '.qp-switch[aria-checked="true"] span{transform:translateX(14px);background:var(--dsw-alias-switch-thumb)}',
+      '.qp-switch:disabled,.qp-segments button:disabled{opacity:.55;cursor:default}',
+      '.qp-segments{display:inline-flex;align-self:flex-start;flex:none;gap:2px;padding:2px;',
+      'border:1px solid var(--dsw-alias-border-l2);border-radius:var(--dsw-radius-sm);',
+      'background:var(--dsw-alias-interactive-bg-hover)}',
+      '.qp-segments button{min-height:26px;padding:2px 10px;border:1px solid transparent;',
+      'border-radius:var(--dsw-radius-sm);background:transparent;color:var(--dsw-alias-label-secondary);',
+      'font:inherit;line-height:18px;white-space:nowrap;cursor:pointer}',
+      '.qp-segments button[aria-checked="true"],.qp-segments button[aria-selected="true"]{',
+      'background:var(--dsw-alias-settings-card-fill);border-color:var(--dsw-alias-border-l2);',
+      'color:var(--dsw-alias-label-primary);font-weight:600}',
+      '.qp-style-details{display:flex;flex-direction:column;align-items:stretch;gap:10px;padding-block:12px}',
+      '.qp-style-details .qp-prompt-view,.qp-style-details .qp-area{margin-top:6px}',
+      '.qp-pool p{margin:0 0 6px}.qp-pool p:not(:first-child){margin-top:8px}',
+      '.qp-fallback-list{margin:0;padding:4px 12px 4px 32px;border:1px solid var(--dsw-alias-border-l2);',
+      'border-radius:var(--dsw-radius-sm);background:var(--dsw-alias-interactive-bg-hover)}',
+      '.qp-pool .qp-row-copy + .qp-fallback-list{margin-top:6px}',
+      '.qp-fallback-list li{padding:4px 0;overflow-wrap:anywhere}',
+      '.qp-fallback-list li + li{border-top:0.5px solid var(--dsw-alias-border-l2)}',
+      '.qp-pool[data-fallback-disabled] .qp-fallback-list{color:var(--dsw-alias-label-secondary)}',
+      '.qp-disabled-tag{padding:0 6px;border-radius:var(--dsw-radius-sm);font-size:12px;',
+      'color:var(--dsw-alias-label-secondary);background:var(--dsw-alias-interactive-bg-hover)}',
+      '.qp-save-bar{flex-wrap:wrap}.qp-save-bar .qp-status{margin-inline-end:auto}',
+      '@container (max-width: 520px){.qp-model-row{flex-direction:column;align-items:stretch;gap:8px}',
+      '.qp-model-actions{justify-content:flex-start}}',
+      '@container (max-width: 420px){.qp-language-row{flex-direction:column;align-items:stretch;gap:8px}}',
+      '@media (prefers-reduced-motion: reduce){.qp-switch span{transition:none}}',
+      '.qp-select,.qp-number-field{box-sizing:border-box;height:30px;',
+      'border:0.5px solid var(--dsw-alias-border-l3);border-radius:var(--dsw-radius-md, var(--dsw-radius-sm));',
+      'color:var(--dsw-alias-label-primary);font:inherit}',
+      '.qp-select,.qp-menu-trigger{width:200px;max-width:100%;min-width:0}',
+      '.qp-select{padding:0 8px;background-color:var(--dsw-alias-bg-layer-1, transparent)}',
+      '.qp-select:disabled{opacity:.55;cursor:default}',
+      '.qp-select--narrow,.qp-menu-trigger--narrow{width:130px}',
+      '.qp-menu-trigger{box-sizing:border-box;display:inline-flex;align-items:center;justify-content:space-between;',
+      'gap:8px;height:30px;padding:0 10px;border:0;border-radius:var(--dsw-radius-md, var(--dsw-radius-sm));',
+      'background:var(--dsw-alias-bg-module-platform, var(--dsw-alias-interactive-bg-hover));',
+      'color:var(--dsw-alias-label-primary);font:inherit;text-align:start;cursor:pointer}',
+      '@media (hover: hover){.qp-menu-trigger:hover{background:var(--dsw-alias-interactive-bg-hover)}}',
+      '.qp-menu-label{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}',
+      '.qp-menu-chevron{display:flex;flex:none;color:var(--dsw-alias-label-secondary)}',
+      '.qp-menu-chevron svg{width:12px;height:12px}',
+      '.qp-number-field{display:inline-flex;align-items:center;gap:4px;flex:none;width:96px;padding:0 8px}',
+      '.qp-number-field input{flex:1;min-width:0;padding:0;border:0;outline:none;',
+      'background:transparent;color:inherit;font:inherit;text-align:right}',
+      '.qp-unit{flex:none;font-size:12px;color:var(--dsw-alias-label-tertiary)}',
       '.qp-area{box-sizing:border-box;width:100%;min-height:64px;padding:6px 8px;resize:vertical;',
       'border:0.5px solid var(--dsw-alias-border-l3);border-radius:var(--dsw-radius-sm);',
       'background:transparent;color:var(--dsw-alias-label-primary);font:inherit}',
+      '.qp-area[aria-invalid="true"]{border-color:var(--dsw-alias-state-error-primary, #e5484d)}',
+      '.qp-error{display:block;margin-top:4px;font-size:12px;line-height:18px;',
+      'color:var(--dsw-alias-state-error-primary, #e5484d)}',
       // 内置风格提示词的只读展示块：视觉与 .qp-area 一致（同样的边框/内边距/继承字体），
       // 但不可编辑；max-height + overflow 让长提示词在块内滚动，pre 保留提示词里的换行
       '.qp-prompt-view{box-sizing:border-box;width:100%;max-height:280px;overflow:auto;margin:0;padding:6px 8px;',
@@ -380,11 +567,15 @@ window.__ModuleLoader__.load({
       'height:28px;min-width:58px;padding:0 12px;border:0.5px solid var(--dsw-alias-border-l3);',
       'border-radius:var(--dsw-radius-sm);background:transparent;color:var(--dsw-alias-label-primary);',
       'font-size:12px;line-height:20px;white-space:nowrap;cursor:pointer}',
+      '.qp-btn[data-variant="primary"]{background:var(--dsw-alias-button-primary-fill);border-color:transparent;',
+      'color:var(--dsw-alias-label-primary-inverted);font-weight:600}',
       '.qp-btn[disabled]{opacity:.55;cursor:default}',
-      '@media (hover: hover){.qp-btn:hover:not([disabled]){background:var(--dsw-alias-interactive-bg-hover)}}',
-      '.qp-select:focus-visible,.qp-text:focus-visible,.qp-area:focus-visible,.qp-prompt-view:focus-visible,.qp-btn:focus-visible,.qp-gen-head:focus-visible,.qp-adv-head:focus-visible{',
+      '@media (hover: hover){.qp-btn:hover:not([disabled]){background:var(--dsw-alias-interactive-bg-hover)}',
+      '.qp-btn[data-variant="primary"]:hover:not([disabled]){background:var(--dsw-alias-button-primary-hover)}}',
+      '.qp-select:focus-visible,.qp-menu-trigger:focus-visible,.qp-area:focus-visible,.qp-prompt-view:focus-visible,.qp-btn:focus-visible,.qp-switch:focus-visible,.qp-segments button:focus-visible,.qp-style-details [role="tabpanel"]:focus-visible,.qp-number-field:focus-within,.qp-gen-head:focus-visible,.qp-adv-head:focus-visible{',
       'outline:var(--dsw-focus-ring-width) solid var(--dsw-focus-ring-color,var(--dsw-alias-state-business-primary));',
       'outline-offset:2px}',
+      '.qp-area[aria-invalid="true"]:focus-visible{outline-color:var(--dsw-alias-state-error-primary, #e5484d)}',
       '.qp-status{font-size:12px;line-height:18px;color:var(--dsw-alias-label-tertiary)}',
       // 折叠标题行（宿主没有 DisclosureRow 时的自绘版）：整行可点，右侧按钮 + chevron
       // qp-gen-head 是生成记录面板的标题行、qp-adv-head 是高级选项分区——共用一套布局样式，
@@ -395,10 +586,14 @@ window.__ModuleLoader__.load({
       'font-size:13px;line-height:22px}',
       '.qp-gen-head-title svg{flex:none;color:var(--dsw-alias-label-tertiary)}',
       '.qp-gen-head-actions{display:flex;align-items:center;gap:8px}',
-      '.qp-gen-chevron{display:inline-flex;color:var(--dsw-alias-label-tertiary);transition:transform .2s ease}',
-      '.qp-gen-chevron[data-open="true"]{transform:rotate(180deg)}',
-      '@media (prefers-reduced-motion: reduce){.qp-gen-chevron{transition:none}}',
-      '.qp-gen-hint{font-size:12px;line-height:18px;color:var(--dsw-alias-label-tertiary);margin:0 0 8px}',
+      '.qp-gen-chevron,.qp-gen-row-chevron{display:inline-flex;color:var(--dsw-alias-label-tertiary);transition:transform .2s ease}',
+      '.qp-gen-chevron[data-open="true"],.qp-gen-row[aria-expanded="true"] .qp-gen-row-chevron{transform:rotate(180deg)}',
+      '@media (prefers-reduced-motion: reduce){.qp-gen-chevron,.qp-gen-row-chevron{transition:none}}',
+      '.qp-gen-hint{font-size:12px;line-height:18px;color:var(--dsw-alias-label-tertiary)}',
+      '.qp-gen-retention{margin:10px 2px 2px}',
+      '.qp-gen-empty{padding:20px 12px;text-align:center;border:1px dashed var(--dsw-alias-border-l3);',
+      'border-radius:var(--dsw-radius-sm);background:var(--dsw-alias-interactive-bg-hover);',
+      'color:var(--dsw-alias-label-secondary);font-size:12px;line-height:18px}',
       // 折叠标题行与内容之间的呼吸空间（宿主 DisclosureRow 与自绘版共用）
       '.qp-gen-body{margin-top:6px}',
       // 列表：一张紧凑的表，行之间用分割线而不是每条一个卡片
@@ -406,10 +601,11 @@ window.__ModuleLoader__.load({
       'border-radius:var(--dsw-radius-sm);overflow:hidden}',
       '.qp-gen-item{border-bottom:0.5px solid var(--dsw-alias-border-l3)}',
       '.qp-gen-item:last-child{border-bottom:0}',
-      '.qp-gen-row{display:flex;align-items:center;gap:10px;width:100%;min-width:0;padding:5px 10px;',
+      '.qp-gen-row{display:flex;align-items:center;gap:10px;width:100%;min-width:0;padding:8px 10px;',
       'border:0;background:transparent;color:var(--dsw-alias-label-primary);font:inherit;',
       'font-size:12px;line-height:20px;text-align:left;cursor:pointer}',
-      '.qp-gen-row:hover{background:var(--dsw-alias-interactive-bg-hover)}',
+      '.qp-gen-row:hover,.qp-gen-row[aria-expanded="true"]{background:var(--dsw-alias-interactive-bg-hover)}',
+      '.qp-gen-row-chevron{flex:none}',
       '.qp-gen-row:focus-visible{outline:var(--dsw-focus-ring-width) solid var(--dsw-focus-ring-color,var(--dsw-alias-state-business-primary));',
       'outline-offset:-2px}',
       // 时间列带月日：记录跨天保存，只看时分像乱序；窄面板（容器查询）下日期部分单独隐藏、列宽收窄
@@ -425,32 +621,44 @@ window.__ModuleLoader__.load({
       // 模型列收缩优先级最高（flex-shrink 3）：窄面板下先把空间让给文件名和文本
       '.qp-gen-model{flex:0 3 150px;min-width:0;overflow:hidden;text-overflow:ellipsis;',
       'white-space:nowrap;color:var(--dsw-alias-label-secondary)}',
-      '.qp-gen-badge{flex:none;padding:0 6px;border-radius:var(--dsw-radius-sm);',
+      '.qp-gen-badge{flex:none;padding:1px 7px;border-radius:999px;',
       'background:var(--dsw-alias-interactive-bg-hover);color:var(--dsw-alias-label-tertiary);',
       'font-size:11px;line-height:16px}',
       '.qp-gen-badge[data-src="model"]{color:var(--dsw-alias-label-secondary)}',
       '.qp-gen-badge[data-outcome]{color:var(--dsw-alias-state-warning-primary, var(--dsw-alias-label-secondary));',
       'background:var(--dsw-alias-state-warning-fill, var(--dsw-alias-interactive-bg-hover))}',
       '.qp-gen-text{flex:1 1 80px;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}',
-      // 窄面板（web 版设置弹窗约 560px）：模型列让位给文本；完整路由仍在 Tooltip 与详情里
-      '@container (max-width: 640px){.qp-gen-model{display:none}}',
-      '@container (max-width: 640px){.qp-gen-session{display:none}}',
-      '@container (max-width: 640px){.qp-gen-turn{display:none}}',
+      // 窄面板给正文让位，路由与文件路径仍可在详情中查看。
+      '@container (max-width: 640px){.qp-gen-model,.qp-gen-session,.qp-gen-turn,.qp-gen-file{display:none}}',
       // 时间列在窄面板下只留时分：日期部分（.qp-gen-when-date）单独隐藏，列宽收窄到时分所需
       '@container (max-width: 640px){.qp-gen-when{width:44px}.qp-gen-when-date{display:none}}',
       '.qp-gen-meta{flex:none;margin-left:auto;color:var(--dsw-alias-label-tertiary);font-size:11px;',
       'font-variant-numeric:tabular-nums;white-space:nowrap}',
-      // 详情：缩进 + 顶部分割线，坐标走两列网格，多行内容走带标签的块
-      '.qp-gen-detail{display:flex;flex-direction:column;gap:10px;padding:10px 12px 12px 20px;',
+      '.qp-gen-detail{display:flex;flex-direction:column;gap:12px;padding:12px;',
       'border-top:0.5px solid var(--dsw-alias-border-l3)}',
       '.qp-gen-kv{display:grid;grid-template-columns:max-content minmax(0,1fr);gap:2px 14px;margin:0;',
       'font-size:12px;line-height:20px}',
+      '.qp-gen-quote{margin:0;padding:8px 12px;border-inline-start:2px solid var(--dsw-alias-state-business-primary);',
+      'border-radius:var(--dsw-radius-sm);background:var(--dsw-alias-interactive-bg-hover)}',
+      '.qp-gen-kv.qp-gen-summary{grid-template-columns:repeat(auto-fit,minmax(min(100%, 144px),1fr));',
+      'gap:6px 14px;padding:6px 10px;border:1px solid var(--dsw-alias-border-l2);border-radius:var(--dsw-radius-sm)}',
+      '.qp-gen-summary > div{min-width:0}',
+      '.qp-gen-process,.qp-gen-error,.qp-gen-diag-body{display:flex;flex-direction:column;gap:8px}',
+      '.qp-gen-error{padding:8px 10px;border:1px solid var(--dsw-alias-border-l3);',
+      'border-color:color-mix(in srgb, var(--dsw-alias-state-error-primary, transparent) 35%, var(--dsw-alias-border-l3));',
+      'border-radius:var(--dsw-radius-sm);background:var(--dsw-alias-interactive-bg-hover);',
+      'background:color-mix(in srgb, var(--dsw-alias-state-error-primary, transparent) 6%, var(--dsw-alias-interactive-bg-hover))}',
+      '.qp-gen-error .qp-gen-block-label{color:var(--dsw-alias-state-error-primary, var(--dsw-alias-label-secondary))}',
+      '.qp-gen-detail .qp-gen-error pre{background:transparent;padding:0}',
+      '.qp-gen-diag{padding:2px 8px;border:1px solid var(--dsw-alias-border-l2);border-radius:var(--dsw-radius-sm)}',
+      '.qp-gen-diag .qp-gen-block-toggle{width:100%;min-height:30px;gap:6px;font-size:12px;color:var(--dsw-alias-label-secondary)}',
+      '.qp-gen-diag-body{padding:4px 4px 8px}',
       '.qp-gen-kv dt{color:var(--dsw-alias-label-tertiary);font-size:11px;line-height:20px}',
       '.qp-gen-kv dd{margin:0;min-width:0;color:var(--dsw-alias-label-primary);overflow-wrap:anywhere;',
       'font-variant-numeric:tabular-nums}',
       '.qp-gen-kv dd.qp-mono{font-family:var(--dsh-font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);font-size:11.5px}',
       '.qp-gen-block-label{font-size:11px;line-height:16px;color:var(--dsw-alias-label-tertiary);margin-bottom:3px}',
-      // 默认折叠的内容块（系统提示词）：标签行可点展开，chevron 随开合旋转
+      // 系统提示词和诊断区共用折叠控件。
       '.qp-gen-block-toggle{display:inline-flex;align-items:center;gap:4px;padding:0;border:0;',
       'background:transparent;color:var(--dsw-alias-label-tertiary);font:inherit;font-size:11px;',
       'line-height:16px;cursor:pointer}',
@@ -858,6 +1066,7 @@ window.__ModuleLoader__.load({
         style: source?.style ?? 'bigfish',
         outputLanguage: source?.outputLanguage === 'zh' || source?.outputLanguage === 'en' ? source.outputLanguage : 'auto',
         customPrompt: source?.customPrompt ?? '',
+        customFallbacks: typeof source?.customFallbacks === 'string' ? source.customFallbacks : '',
         model: source?.provider === 'auto' && source?.model === 'auto'
           ? 'auto'
           : `${source?.provider ?? ''}/${source?.model ?? ''}`.replace(/\/$/, ''),
@@ -914,22 +1123,23 @@ window.__ModuleLoader__.load({
         h('pre', null, typeof value === 'string' ? value : JSON.stringify(value, null, 2)))
     }
 
-    /**
-     * 默认折叠的内容块（系统提示词用）：标签行可点展开。系统提示词是最长且
-     * 变化最少的一块，展开看的人少，默认收起、排在内容块最后，给素材与结论让位置。
-     */
-    function CollapsibleBlock(props) {
+    function GenDisclosure({ className, label, children }) {
       const [open, setOpen] = React.useState(false)
-      if (props.value === null || props.value === undefined || props.value === '') return null
-      return h('div', { className: 'qp-gen-block' },
+      return h('div', { className },
         h('button', {
-          type: 'button', className: 'qp-gen-block-toggle',
-          'aria-expanded': open ? 'true' : 'false',
+          type: 'button', className: 'qp-gen-block-toggle', 'aria-expanded': open,
           onClick: () => setOpen((current) => !current),
         },
           h('span', { className: 'qp-gen-chevron', 'data-open': open ? 'true' : undefined, 'aria-hidden': 'true' }, CHEVRON_ICON),
-          props.label),
-        open ? h('pre', null, typeof props.value === 'string' ? props.value : JSON.stringify(props.value, null, 2)) : null)
+          label),
+        open ? children : null)
+    }
+
+    /** 系统提示词默认折叠，给本轮素材和输出让位。 */
+    function CollapsibleBlock({ label, value }) {
+      if (value === null || value === undefined || value === '') return null
+      return h(GenDisclosure, { className: 'qp-gen-block', label },
+        h('pre', null, typeof value === 'string' ? value : JSON.stringify(value, null, 2)))
     }
 
     /** 用量里已知的三键之外，其余键也要原样展示（host 加字段不丢信息）。 */
@@ -1098,44 +1308,18 @@ window.__ModuleLoader__.load({
           .catch(() => setCopyState(`${key}:fail`))
       }
 
-      const itemOf = (record) => {
-        const key = `${record.ts}:${record.turn}`
-        const usage = record.usage
-        const whenText = whenOf(record.ts)
-        // 行内用缩短格式（1153/892 · 6.5s）把宽度让给文本；完整格式进 hover title
-        const metaBits = []
-        const metaTitle = []
-        if (usage !== null && typeof usage === 'object') {
-          metaBits.push(tr('genMetaTokens', { in: usage.inputTokens ?? 0, out: usage.outputTokens ?? 0 }))
-          metaTitle.push(tr('genTokens', { in: usage.inputTokens ?? 0, out: usage.outputTokens ?? 0 }))
-        }
-        if (Number.isFinite(record.durationMs) && record.durationMs > 0) {
-          metaBits.push(tr('genMetaDuration', { s: (record.durationMs / 1000).toFixed(1) }))
-          metaTitle.push(tr('genDuration', { ms: record.durationMs }))
-        }
-        const isOpen = expanded === key
+      const detailOf = (record, key, filePath) => {
         const command = locateCommandOf(record)
         const buttonState = copyState === `${key}:ok` ? 'ok' : copyState === `${key}:fail` ? 'fail' : ''
-        const filePath = dataDir !== null && typeof record.file === 'string' ? `${dataDir}/${record.file}` : (record.file ?? null)
-        // 结局徽章的失败原因（error）做悬停提示，徽章本身只有短词放不下
-        const outcomeBadge = record.outcome !== undefined && record.outcome !== 'ok'
-          ? withTip(h('span', { className: 'qp-gen-badge', 'data-outcome': record.outcome }, outcomeLabel(record.outcome)),
-              String(record.error ?? ''))
-          : null
         // ---- 详情字段：新契约下列表只带字数，全文（素材/系统提示词/思考等）按需取 ----
         // 单条全文：按行键查缓存；拿到后与列表字段合并渲染，新字段空值经 genKv/genBlock 自然不渲染
         const cachedFull = detailCacheRef.current.get(key)
         const hasFull = cachedFull !== null && cachedFull !== undefined
         const merged = hasFull ? { ...record, ...cachedFull } : record
         const isZh = detectLocale() === 'zh'
-        // 全文未到时的占位：失败过（或拿到了但没这条）显示失败提示，否则显示读取中
-        // 系统提示词不再放在这里：它是默认折叠块，排在内容块最后（见下方 CollapsibleBlock）
-        const bigContent = hasFull
-          ? [
-              // 素材标题随脱敏状态变化（旧记录缺 redacted 字段时保持「已脱敏」默认）
-              h('div', { key: 'qp-gen-material' }, genBlock(merged.redacted === false ? tr('genMaterialRaw') : tr('genMaterial'), merged.material)),
-            ]
-          : h('span', { className: 'qp-gen-hint' },
+        const materialBlock = hasFull
+          ? genBlock(merged.redacted === false ? tr('genMaterialRaw') : tr('genMaterial'), merged.material)
+          : h('span', { className: 'qp-gen-hint', role: 'status' },
               failedDetailKeys[key] === true || detailCacheRef.current.has(key) ? tr('loadFailed') : tr('loading'))
         // 思考等级：配置值与实际值不同 → 「auto → high」；否则只显示实际值
         const configuredEffort = merged.configuredReasoningEffort
@@ -1230,6 +1414,97 @@ window.__ModuleLoader__.load({
         // 响应里的 text 短暂不一致时，按展示的那份（merged）判断才不会误判重复
         const rawTextDuplicate = typeof merged.rawText === 'string'
           && merged.rawText.trim() === String(merged.text ?? record.text ?? '').trim()
+        const detailUsage = merged.usage
+        const summary = [
+          [tr('genRoute'), routeText, true],
+          [tr('genEffort'), effortText],
+          [tr('genUsage'), detailUsage && typeof detailUsage === 'object'
+            ? tr('genUsageFull', {
+                in: detailUsage.inputTokens ?? 0,
+                out: detailUsage.outputTokens ?? 0,
+                total: detailUsage.totalTokens ?? ((detailUsage.inputTokens ?? 0) + (detailUsage.outputTokens ?? 0)),
+              })
+            : null],
+          [tr('genDurationLabel'), Number.isFinite(merged.durationMs) ? tr('genDuration', { ms: merged.durationMs }) : null],
+          [tr('genOutcome'), outcomeLabel(merged.outcome)],
+          [outputLangLabel, outputLangText],
+        ]
+        const errorBlock = genBlock(tr('genError'), merged.error)
+        const failureBlock = genBlock(tr('genFailure'), failureText)
+        const quoteText = String(merged.text ?? '')
+
+        return h('div', { className: 'qp-gen-detail' },
+          quoteText !== ''
+            ? h('blockquote', { className: 'qp-gen-quote' },
+                h('div', { className: 'qp-gen-block-label' }, tr('genText')),
+                h('div', { className: 'qp-gen-main' }, quoteText))
+            : null,
+          h('dl', { className: 'qp-gen-kv qp-gen-summary' },
+            summary.map(([label, value, mono]) => {
+              const entry = genKv(label, value, mono)
+              return entry === null ? null : h('div', { key: label }, entry)
+            })),
+          errorBlock !== null || failureBlock !== null
+            ? h('div', { className: 'qp-gen-error' }, errorBlock, failureBlock)
+            : null,
+          h('div', { className: 'qp-gen-process' },
+            materialBlock,
+            genBlock(tr('genRawText'), rawTextDuplicate ? null : merged.rawText),
+            genBlock(tr('genReasoning'), merged.reasoningText),
+            h(CollapsibleBlock, { label: tr('genPrompt'), value: merged.systemPrompt })),
+          h(GenDisclosure, { className: 'qp-gen-diag', label: tr('genDiagnostics') },
+            h('div', { className: 'qp-gen-diag-body' },
+              h('dl', { className: 'qp-gen-kv' },
+                genKv(tr('genTurnLabel'), record.turn),
+                genKv(tr('genSeq'), record.recordSeq ?? tr(record.writeSessionLog === false ? 'genSessionWriteDisabled' : 'genNotPersisted')),
+                genKv(tr('genStep'), record.step),
+                genKv(tr('genMsgId'), record.messageId, true),
+                genKv(tr('genAfterSeq'), record.afterSeq),
+                genKv(tr('genFile'), filePath, true),
+                ...extraUsage.map(([name, value]) => genKv(name, value)),
+                genKv(tr('genEffortsOffered'), offeredText),
+                genKv(tr('genRouteSource'), merged.routeSource),
+                genKv(tr('genFinishKind'), finishText),
+                genKv(tr('genChunks'), merged.chunks),
+                genKv(tr('genTiming'), timingText),
+                genKv(tr('genTimeout'), timeoutText),
+                genKv(tr('genTurnReason'), merged.turnReason),
+                genKv(tr('genContextWindow'), contextText),
+                genKv(tr('genConfig'), configText),
+                genKv(tr('genHostVersion'), hostText),
+                genKv('session', record.session, true)),
+              command !== ''
+                ? h('div', { className: 'qp-gen-locate' },
+                    h('code', { className: 'qp-gen-cmd' }, command),
+                    makeButton({
+                      'data-copy': buttonState,
+                      onClick: () => { onCopyLocate(key, command) },
+                    }, buttonState === 'ok' ? tr('genCopied') : buttonState === 'fail' ? tr('genCopyFailed') : tr('genLocate')))
+                : null)))
+      }
+
+      const itemOf = (record) => {
+        const key = `${record.ts}:${record.turn}`
+        const usage = record.usage
+        const whenText = whenOf(record.ts)
+        // 行内用缩短格式（1153/892 · 6.5s）把宽度让给文本；完整格式进 hover title
+        const metaBits = []
+        const metaTitle = []
+        if (usage !== null && typeof usage === 'object') {
+          metaBits.push(tr('genMetaTokens', { in: usage.inputTokens ?? 0, out: usage.outputTokens ?? 0 }))
+          metaTitle.push(tr('genTokens', { in: usage.inputTokens ?? 0, out: usage.outputTokens ?? 0 }))
+        }
+        if (Number.isFinite(record.durationMs) && record.durationMs > 0) {
+          metaBits.push(tr('genMetaDuration', { s: (record.durationMs / 1000).toFixed(1) }))
+          metaTitle.push(tr('genDuration', { ms: record.durationMs }))
+        }
+        const isOpen = expanded === key
+        const filePath = dataDir !== null && typeof record.file === 'string' ? `${dataDir}/${record.file}` : (record.file ?? null)
+        // 结局徽章的失败原因（error）做悬停提示，徽章本身只有短词放不下
+        const outcomeBadge = record.outcome !== undefined && record.outcome !== 'ok'
+          ? withTip(h('span', { className: 'qp-gen-badge', 'data-outcome': record.outcome }, outcomeLabel(record.outcome)),
+              String(record.error ?? ''))
+          : null
         // 会话短标识：id 取稳定的前 8 位（uuid 前缀本身稳定）；没有会话 id 就不给这一格
         const sessionTag = typeof record.session === 'string' && record.session !== '' ? record.session.slice(0, 8) : null
         return h('div', { className: 'qp-gen-item', key },
@@ -1261,62 +1536,13 @@ window.__ModuleLoader__.load({
               `${record.provider ?? ''}/${record.model ?? ''}`),
             h('span', { className: 'qp-gen-badge', 'data-src': record.source ?? '' }, sourceLabel(record.source)),
             outcomeBadge,
-            h('span', { className: 'qp-gen-text' }, String(record.text ?? record.error ?? '')),
+            h('span', { className: 'qp-gen-text' }, String((record.text || record.error) ?? '')),
             metaBits.length > 0
               ? withTip(h('span', { className: 'qp-gen-meta' }, metaBits.join(' · ')), metaTitle.join(' · '))
-              : null),
+              : null,
+            h('span', { className: 'qp-gen-row-chevron', 'aria-hidden': true }, CHEVRON_ICON)),
             (String(record.provider ?? '?') + '/' + String(record.model ?? '')).replace(/\/$/, '')),
-          isOpen ? h('div', { className: 'qp-gen-detail' },
-            // 主内容：用户最终看到的那句（模型原文或兜底句），来源看行内徽章
-            h('div', { className: 'qp-gen-block' },
-              h('div', { className: 'qp-gen-block-label' }, tr('genText')),
-              h('div', { className: 'qp-gen-main' }, String(record.text ?? ''))),
-            // 定位坐标：紧凑两列网格
-            h('dl', { className: 'qp-gen-kv' },
-              genKv(tr('genTurnLabel'), record.turn),
-              genKv(tr('genSeq'), record.recordSeq ?? tr(record.writeSessionLog === false ? 'genSessionWriteDisabled' : 'genNotPersisted')),
-              genKv(tr('genStep'), record.step),
-              genKv(tr('genMsgId'), record.messageId, true),
-              genKv(tr('genAfterSeq'), record.afterSeq),
-              genKv(tr('genFile'), filePath, true),
-              genKv(tr('genUsage'), usage && typeof usage === 'object'
-                ? tr('genUsageFull', { in: usage.inputTokens ?? 0, out: usage.outputTokens ?? 0, total: usage.totalTokens ?? ((usage.inputTokens ?? 0) + (usage.outputTokens ?? 0)) })
-                : null),
-              ...extraUsage.map(([name, value]) => genKv(name, value)),
-              genKv(tr('genDurationLabel'), Number.isFinite(record.durationMs) ? tr('genDuration', { ms: record.durationMs }) : null),
-              genKv(tr('genRoute'), routeText, true),
-              genKv(tr('genEffort'), effortText),
-              genKv(tr('genEffortsOffered'), offeredText),
-              genKv(tr('genRouteSource'), merged.routeSource),
-              genKv(outputLangLabel, outputLangText),
-              genKv(tr('genOutcome'), outcomeLabel(merged.outcome)),
-              genKv(tr('genFinishKind'), finishText),
-              genKv(tr('genChunks'), merged.chunks),
-              genKv(tr('genTiming'), timingText),
-              genKv(tr('genTimeout'), timeoutText),
-              genKv(tr('genTurnReason'), merged.turnReason),
-              genKv(tr('genContextWindow'), contextText),
-              genKv(tr('genConfig'), configText),
-              genKv(tr('genHostVersion'), hostText),
-              genKv('session', record.session, true)),
-            // 全文块：未到时占位提示（列表已有的字段已在上面照常渲染）；到货后包一层
-            // div 是为了给数组 children 一个稳定 key
-            bigContent,
-            genBlock(tr('genRawText'), rawTextDuplicate ? null : merged.rawText),
-            genBlock(tr('genReasoning'), merged.reasoningText),
-            genBlock(tr('genError'), record.error),
-            genBlock(tr('genFailure'), failureText),
-            // 系统提示词默认折叠、排在内容块最后：最长且最少展开看的一块
-            h(CollapsibleBlock, { label: tr('genPrompt'), value: merged.systemPrompt }),
-            command !== ''
-              ? h('div', { className: 'qp-gen-locate' },
-                  h('code', { className: 'qp-gen-cmd' }, command),
-                  h('button', {
-                    type: 'button', className: 'qp-btn', 'data-copy': buttonState,
-                    onClick: () => { onCopyLocate(key, command) },
-                  }, buttonState === 'ok' ? tr('genCopied') : buttonState === 'fail' ? tr('genCopyFailed') : tr('genLocate')))
-              : null)
-          : null)
+          isOpen ? detailOf(record, key, filePath) : null)
       }
 
       /** 「刷新记录」：清缓存重新拉列表；加载失败时点它就是重试。 */
@@ -1330,20 +1556,20 @@ window.__ModuleLoader__.load({
 
       const body = open
           ? (failed
-              ? h('span', { className: 'qp-gen-hint' }, tr('loadFailed'))
+              ? h('div', { className: 'qp-gen-empty', role: 'status' }, tr('loadFailed'))
               : records === null
-                ? h('span', { className: 'qp-gen-hint' }, tr('loading'))
+                ? h('div', { className: 'qp-gen-empty', role: 'status' }, tr('loading'))
                 : records.length === 0
-                  ? h('span', { className: 'qp-gen-hint' }, tr('genEmpty'))
+                  ? h('div', { className: 'qp-gen-empty', role: 'status' }, tr('genEmpty'))
                   : h('div', { className: 'qp-gen-list' },
                       records.map(itemOf),
                       records.length >= limit
                         ? h('div', { className: 'qp-gen-more' },
-                            h('button', { type: 'button', className: 'qp-btn', onClick: onMore }, tr('genShowMore')))
+                            makeButton({ onClick: onMore }, tr('genShowMore')))
                         : null))
           : null
       // 展开后说明保留策略：不会自动清理，想删就去目录里删文件
-      const hint = open && records !== null && records.length > 0 ? h('div', { className: 'qp-gen-hint' }, tr('genFolderHint')) : null
+      const hint = open && !failed && records !== null && records.length > 0 ? h('p', { className: 'qp-gen-hint qp-gen-retention' }, tr('genFolderHint')) : null
 
       // 标题行：有宿主的 DisclosureRow 就用它（和对话里「思考过程」折叠行同一套交互与样式），
       // 整行可点、折叠时图标 hover 出 chevron、展开时 chevron 朝上；没有则用本包自绘的等价结构
@@ -1382,26 +1608,39 @@ window.__ModuleLoader__.load({
      * 系统提示词）。同一款布局避免一个左栏一个通栏两副长相；内置风格拿
      * 不到 stylePrompts 时整块不渲染——少展示一块，不能让设置卡崩掉。
      */
-    function promptSectionNodes(draft, status, patch) {
-      const explicitLang = (draft.outputLanguage === 'zh' || draft.outputLanguage === 'en') ? draft.outputLanguage : null
-      const autoLang = (status?.autoLanguage === 'zh' || status?.autoLanguage === 'en') ? status.autoLanguage : detectLocale()
-      const previewLang = explicitLang ?? autoLang
+    /** 按草稿单句长度设置实时替换提示词模板里的 {{maxChars}} / {{maxWords}}，口径与 Host buildOutputRules 一致。 */
+    function renderLengthTemplate(template, rawMaxChars) {
+      const maxChars = Math.min(200, Math.max(8, Math.round(draftNumber(rawMaxChars, 64))))
+      const maxWords = Math.max(6, Math.min(80, Math.round(maxChars * 0.4)))
+      return template.split('{{maxChars}}').join(String(maxChars)).split('{{maxWords}}').join(String(maxWords))
+    }
+
+    function promptSection(draft, status, patch, previewLang, explicitLang, promptInvalid) {
       if (draft.style === 'custom') {
+        const templateByLang = explicitLang !== null
+          ? status?.outputRuleTemplatesByLang
+          : status?.outputRuleTemplatesAutoByLang
+        const ruleTemplate = typeof templateByLang?.[previewLang] === 'string' ? templateByLang[previewLang] : null
         const rulesByLang = explicitLang !== null ? status?.outputRulesByLang : status?.outputRulesAutoByLang
-        const outputRules = (typeof rulesByLang?.[previewLang] === 'string' ? rulesByLang[previewLang] : null)
-          ?? (typeof status?.outputRulesByLang?.[previewLang] === 'string' ? status.outputRulesByLang[previewLang] : null)
-          ?? (typeof status?.outputRules === 'string' ? status.outputRules : null)
-        return [
-          h('div', { key: 'qp-prompt-section' },
+        const outputRules = ruleTemplate !== null
+          ? renderLengthTemplate(ruleTemplate, draft.maxChars)
+          : ((typeof rulesByLang?.[previewLang] === 'string' ? rulesByLang[previewLang] : null)
+            ?? (typeof status?.outputRulesByLang?.[previewLang] === 'string' ? status.outputRulesByLang[previewLang] : null)
+            ?? (typeof status?.outputRules === 'string' ? status.outputRules : null))
+        return h('div', null,
             h('div', { className: 'qp-row-copy' },
               h('label', { htmlFor: 'qp-custom-prompt' }, tr('customPrompt')),
-              h('span', { className: 'qp-hint' }, tr('customPromptHint'))),
+              h('span', { className: 'qp-hint', id: 'qp-custom-prompt-hint' }, tr('customPromptHint'))),
             // rows 取 8：初始观感接近只读块的常用高度；.qp-area 已有 resize:vertical 可拖拽调整
             h('textarea', {
               id: 'qp-custom-prompt', className: 'qp-area', rows: 8,
               value: draft.customPrompt,
+              'aria-invalid': promptInvalid || undefined,
+              'aria-describedby': promptInvalid ? 'qp-custom-prompt-hint qp-custom-prompt-error' : 'qp-custom-prompt-hint',
               onChange: (event) => patch({ customPrompt: event.target.value }),
             }),
+            promptInvalid ? h('span', { className: 'qp-error', role: 'alert', id: 'qp-custom-prompt-error' },
+              tr('customPromptRequired')) : null,
             outputRules === null
               ? null
               : h('div', { className: 'qp-row-copy', style: { marginTop: '10px' } },
@@ -1409,24 +1648,76 @@ window.__ModuleLoader__.load({
                 h('span', { className: 'qp-hint' }, tr('customRulesHint'))),
             outputRules === null
               ? null
-              : h('pre', { className: 'qp-prompt-view', tabIndex: 0, 'aria-label': tr('customRulesLabel') }, outputRules)),
-        ]
+              : h('pre', { className: 'qp-prompt-view', tabIndex: 0, 'aria-label': tr('customRulesLabel') }, outputRules))
       }
+      const promptTemplate = status?.stylePromptTemplatesByLang?.[previewLang]?.[draft.style]
       const stylePrompts = (status?.stylePromptsByLang?.[previewLang] !== null && typeof status?.stylePromptsByLang?.[previewLang] === 'object'
         ? status.stylePromptsByLang[previewLang]
         : null) ?? status?.stylePrompts
-      const promptText = stylePrompts !== null && typeof stylePrompts === 'object'
-        ? stylePrompts[draft.style]
-        : undefined
-      if (typeof promptText !== 'string') return []
-      return [
-        h('div', { key: 'qp-prompt-section' },
+      const promptText = typeof promptTemplate === 'string'
+        ? renderLengthTemplate(promptTemplate, draft.maxChars)
+        : (stylePrompts !== null && typeof stylePrompts === 'object' ? stylePrompts[draft.style] : undefined)
+      if (typeof promptText !== 'string') return null
+      return h('div', null,
           h('div', { className: 'qp-row-copy' },
             h('span', null, tr('stylePromptLabel', { name: tr('styles')[draft.style] ?? draft.style })),
             h('span', { className: 'qp-hint' }, tr('stylePromptViewHint'))),
           // 只读 pre 是文本容器、无内部文本节点语义：可编程关联的名称挂 aria-label
-          h('pre', { className: 'qp-prompt-view', tabIndex: 0, 'aria-label': tr('stylePromptLabel', { name: tr('styles')[draft.style] ?? draft.style }) }, promptText)),
-      ]
+          h('pre', { className: 'qp-prompt-view', tabIndex: 0, 'aria-label': tr('stylePromptLabel', { name: tr('styles')[draft.style] ?? draft.style }) }, promptText))
+    }
+
+    function styleDetails(draft, status, patch, selected, onChange, promptInvalid) {
+      const explicitLang = draft.outputLanguage === 'auto' ? null : draft.outputLanguage
+      const autoLang = (status?.autoLanguage === 'zh' || status?.autoLanguage === 'en') ? status.autoLanguage : detectLocale()
+      const previewLang = explicitLang ?? autoLang
+      const prompt = promptSection(draft, status, patch, previewLang, explicitLang, promptInvalid)
+      const custom = draft.style === 'custom'
+      // 与 Host 的 parseCustomFallbacks 使用相同的分行、trim 和过滤规则。
+      const customCount = custom ? draft.customFallbacks.split(/\r?\n/).map((line) => line.trim()).filter(Boolean).length : 0
+      const lines = custom
+        ? status?.neutralFallbacksByLang?.[previewLang] ?? status?.neutralFallbacks
+        : (status?.styleFallbacksByLang?.[previewLang] ?? status?.styleFallbacks)?.[draft.style]
+      const hasPool = Array.isArray(lines)
+      const count = custom ? customCount : (hasPool ? lines.length : 0)
+      const fallbacks = custom || hasPool
+        ? h('div', { className: 'qp-pool', 'data-fallback-disabled': !draft.fallback || undefined },
+            !custom ? h('div', { className: 'qp-row-copy' },
+              h('span', null, tr('styleFallbackLabel', { name: tr('styles')[draft.style] ?? draft.style })),
+              h('span', { className: 'qp-hint' }, tr('styleFallbackHint'))) : null,
+            !draft.fallback ? h('p', { className: 'qp-hint' }, tr('fallbackDisabled')) : null,
+            custom ? h('div', { className: 'qp-row-copy' },
+              h('label', { htmlFor: 'qp-custom-fallbacks' }, tr('customFallbacks')),
+              h('span', { className: 'qp-hint', id: 'qp-custom-fallbacks-hint' }, tr('customFallbacksHint')),
+              h('textarea', {
+                id: 'qp-custom-fallbacks', className: 'qp-area', rows: 6, value: draft.customFallbacks,
+                'aria-describedby': 'qp-custom-fallbacks-hint',
+                onChange: (event) => patch({ customFallbacks: event.target.value }),
+              })) : null,
+            custom && count === 0 ? h('p', { className: 'qp-hint' }, tr('neutralFallbackHint')) : null,
+            hasPool && (!custom || count === 0) ? h('ol', { className: 'qp-fallback-list', 'aria-label': tr(custom ? 'neutralFallbacks' : 'fallbackTab') },
+              lines.map((line, index) => h('li', { key: index }, line))) : null)
+        : null
+
+      const tabs = [
+        { value: 'prompt', label: tr('promptTab'), body: prompt },
+        { value: 'fallbacks', label: tr('fallbackTabCount', { count }), body: fallbacks },
+      ].filter(({ body }) => body !== null)
+      if (tabs.length === 0) return null
+      if (tabs.length === 1) return h('div', { className: 'qp-style-details' }, tabs[0].body)
+      const items = tabs.map(({ value, label }) => ({
+        value, label, id: `qp-style-tab-${value}`, panelId: `qp-style-panel-${value}`,
+      }))
+      const active = items.some((item) => item.value === selected) ? selected : items[0].value
+      return h('div', { className: 'qp-style-details' },
+        h(SegmentedTabs, { items, value: active, onChange, label: tr('styleDetails'), size: 'sm' }),
+        ...items.map(({ value, id, panelId }, index) => h('div', {
+          key: value, id: panelId, role: 'tabpanel', 'aria-labelledby': id, hidden: value !== active,
+          tabIndex: value === 'fallbacks' && !custom ? 0 : undefined,
+        }, value === active ? tabs[index].body : null)))
+    }
+
+    function focusCustomPrompt() {
+      queueMicrotask(() => document.getElementById('qp-custom-prompt')?.focus())
     }
 
     /** 设置卡组件。 */
@@ -1436,8 +1727,17 @@ window.__ModuleLoader__.load({
       const [draft, setDraft] = React.useState(null)
       const [saving, setSaving] = React.useState(false)
       const [saveNote, setSaveNote] = React.useState('')
+      const [promptInvalid, setPromptInvalid] = React.useState(false)
       // 高级选项折叠区默认收起：低频项不与常用项抢位置
       const [advancedOpen, setAdvancedOpen] = React.useState(false)
+      const [detailTab, setDetailTab] = React.useState('prompt')
+      const focusPromptOnOpen = React.useRef(false)
+
+      React.useEffect(() => {
+        if (detailTab !== 'prompt' || !focusPromptOnOpen.current) return
+        focusPromptOnOpen.current = false
+        focusCustomPrompt()
+      }, [detailTab])
 
       const reload = React.useCallback(() => {
         setFailed(false)
@@ -1454,7 +1754,14 @@ window.__ModuleLoader__.load({
             failed ? tr('loadFailed') : tr('loading'))))
       }
 
-      const patch = (part) => setDraft((current) => ({ ...current, ...part }))
+      const patch = (part) => {
+        setDraft((current) => ({ ...current, ...part }))
+        if ('customPrompt' in part || 'style' in part) setPromptInvalid(false)
+        setSaveNote('')
+      }
+      const refreshModels = () => loadStatus().then((data) => {
+        setStatus((current) => ({ ...current, providers: data.providers }))
+      }).catch(() => setSaveNote(tr('loadFailed')))
       const modelOptions = []
       /** provider/model → 该模型声明的思考等级（容错旧形态：纯字符串 id）。 */
       const effortsByModel = new Map()
@@ -1475,6 +1782,13 @@ window.__ModuleLoader__.load({
       const onSave = () => {
         if (draft.style === 'custom' && (typeof draft.customPrompt !== 'string' || draft.customPrompt.trim() === '')) {
           setSaveNote(tr('customPromptRequired'))
+          setPromptInvalid(true)
+          if (detailTab === 'fallbacks') {
+            focusPromptOnOpen.current = true
+            setDetailTab('prompt')
+          } else {
+            focusCustomPrompt()
+          }
           return
         }
         const next = {
@@ -1482,6 +1796,7 @@ window.__ModuleLoader__.load({
           style: draft.style,
           outputLanguage: draft.outputLanguage,
           customPrompt: draft.customPrompt,
+          customFallbacks: draft.customFallbacks,
           reasoningEffort: draft.reasoningEffort ?? 'auto',
           includeReasoning: draft.includeReasoning !== false,
           includeRecentContext: draft.includeRecentContext === true,
@@ -1489,7 +1804,7 @@ window.__ModuleLoader__.load({
           redact: draft.redact !== false,
           writeSessionLog: draft.writeSessionLog === true,
           // 数字输入的中间态可能是数字字符串：夹到 5–600 并取整，非法输入落回默认 120
-          timeoutSeconds: Math.min(600, Math.max(5, Math.round(Number(draft.timeoutSeconds) || 120))),
+          timeoutSeconds: Math.min(600, Math.max(5, Math.round(draftNumber(draft.timeoutSeconds, 120)))),
           // 高级项同样不把 NaN / 空串发给 host：非法（空、非数字）落回各自默认，越界夹回范围
           maxChars: Math.min(200, Math.max(8, Math.round(draftNumber(draft.maxChars, 64)))),
           temperature: Math.min(2, Math.max(0, Math.round(draftNumber(draft.temperature, 1.2) * 10) / 10)),
@@ -1515,8 +1830,11 @@ window.__ModuleLoader__.load({
         }).then(async (res) => {
           const body = await res.json().catch(() => null)
           if (!res.ok) throw new Error(body?.error ?? `HTTP ${res.status}`)
-          setSaveNote(tr('saved'))
-          reload()
+          const config = body?.config ?? next
+          const updated = await loadStatus().catch(() => null)
+          setStatus((current) => ({ ...(updated ?? current), config }))
+          setDraft((current) => current === draft ? draftFrom(config) : current)
+          setSaveNote((note) => note || tr('saved'))
         }).catch((error) => {
           setSaveNote(tr('saveFailed', { msg: error instanceof Error ? error.message : String(error) }))
         }).finally(() => setSaving(false))
@@ -1531,6 +1849,7 @@ window.__ModuleLoader__.load({
         const defaults = status?.defaults
         if (defaults === null || typeof defaults !== 'object') return
         setDraft(draftFrom(defaults))
+        setPromptInvalid(false)
         setSaveNote(tr('defaultsRestored'))
       }
       // 旧版 host 的 /status 不带 defaults：不渲染按钮、不报错
@@ -1539,227 +1858,121 @@ window.__ModuleLoader__.load({
         : null
 
       const styleIds = Array.isArray(status?.styles) ? status.styles : ['bigfish', 'playful', 'roast', 'narrator', 'calm', 'custom']
-      const styleSelect = h('select', {
-        className: 'qp-select', value: draft.style, 'aria-label': tr('style'),
-        onChange: (event) => patch({ style: event.target.value }),
-      }, styleIds.map((id) => h('option', { key: id, value: id }, tr('styles')[id] ?? id)))
+      const styleSelect = h(SelectMenu, {
+        label: tr('style'), value: draft.style,
+        options: styleIds.map((id) => ({ value: id, label: tr('styles')[id] ?? id })),
+        onChange: (value) => patch({ style: value }),
+      })
       const outputLanguageIds = Array.isArray(status?.outputLanguages) ? status.outputLanguages : ['auto', 'zh', 'en']
-      const outputLanguageSelect = h('select', {
-        className: 'qp-select', value: draft.outputLanguage ?? 'auto', 'aria-label': tr('outputLanguage'),
-        onChange: (event) => patch({ outputLanguage: event.target.value }),
-      }, outputLanguageIds.map((id) => h('option', { key: id, value: id }, tr('outputLanguages')[id] ?? id)))
+      const outputLanguageControl = h(SegmentedControl, {
+        id: 'qp-output-language', value: draft.outputLanguage, label: tr('outputLanguage'), disabled: false,
+        options: outputLanguageIds.map((id) => ({
+          value: id, label: id === 'auto' ? tr('outputLanguageAuto') : tr('outputLanguages')[id] ?? id,
+        })),
+        onChange: (value) => patch({ outputLanguage: value }),
+      })
 
       const modelSelect = modelOptions.length === 0
         ? h('span', { className: 'qp-hint' }, tr('noProviders'))
-        : h('select', {
-          className: 'qp-select', value: draft.model, 'aria-label': tr('model'),
-          onChange: (event) => {
-            const value = event.target.value
+        : h(SelectMenu, {
+          label: tr('model'), value: draft.model,
+          options: [{ value: 'auto', label: tr('modelAuto') }, ...modelOptions],
+          onChange: (value) => {
             const efforts = effortsByModel.get(value) ?? []
-            // 之前为别的模型选的等级在新模型上不存在：回到 auto，避免保存一个无效等级
+            // 切换模型时，只保留新模型也支持的思考等级。
             const keep = draft.reasoningEffort === 'auto' || efforts.some((effort) => effort.id === draft.reasoningEffort)
             patch(keep ? { model: value } : { model: value, reasoningEffort: 'auto' })
           },
-        }, [
-          h('option', { key: 'auto', value: 'auto' }, tr('modelAuto')),
-          ...modelOptions.map((option) => h('option', { key: option.value, value: option.value }, option.label)),
-        ])
+        })
 
-      // 思考等级：与模型同一行；只在选中了具体模型且该模型声明了等级时出现，否则不占位
       const reasoningSelect = selectedEfforts !== null && selectedEfforts.length > 0
-        ? withTip(h('select', {
-            className: 'qp-select qp-select--narrow', value: draft.reasoningEffort ?? 'auto', 'aria-label': tr('reasoning'),
-            onChange: (event) => patch({ reasoningEffort: event.target.value }),
-          }, [
-            h('option', { key: 'auto', value: 'auto' }, tr('reasoningAuto')),
-            ...selectedEfforts.map((effort) => h('option', { key: effort.id, value: effort.id }, effort.name ?? effort.id)),
-          ]), tr('reasoning'))
+        ? h(SelectMenu, {
+          label: tr('reasoning'), value: draft.reasoningEffort ?? 'auto', narrow: true, tip: tr('reasoning'),
+          options: [
+            { value: 'auto', label: tr('reasoningAuto') },
+            ...selectedEfforts.map((effort) => ({ value: effort.id, label: effort.name ?? effort.id })),
+          ],
+          onChange: (value) => patch({ reasoningEffort: value }),
+        })
         : null
-      // 提示词区：固定紧跟「风格」行（同一组，中间不加分隔线）。
-      // 两种风格同一款布局：custom 在此编辑自定义提示词（通栏 textarea），
-      // 内置风格只读展示完整提示词（通栏 pre）
-      const promptSection = promptSectionNodes(draft, status, patch)
+      const row = (label, control, hint, className = '') => h('div', { className: `qp-row ${className}` },
+        h('div', { className: 'qp-row-copy' },
+          h('span', null, tr(label)),
+          hint ? h('span', { className: 'qp-hint' }, tr(hint)) : null),
+        control)
+      const switchOf = (key, label) => h(Switch, {
+        checked: draft[key], onChange: (value) => patch({ [key]: value }), label: tr(label), disabled: false,
+      })
+      const toggleRow = (key, label, hint) => row(label, switchOf(key, label), hint)
+      const numberRow = (key, label, hint, min, max, step, unit) => {
+        const unitId = unit ? `qp-${key}-unit` : undefined
+        return row(label, h('label', { className: 'qp-number-field' },
+          h('input', {
+            type: 'number', min, max, step, value: draft[key],
+            'aria-label': tr(label), 'aria-describedby': unitId,
+            onChange: (event) => patch({ [key]: event.target.value === '' ? '' : Number(event.target.value) }),
+          }),
+          unit ? h('span', { className: 'qp-unit', id: unitId }, tr(unit)) : null), hint)
+      }
+      const group = (id, label, ...children) => h('section', { className: 'qp-group', 'aria-labelledby': id },
+        h('h3', { className: 'qp-group-title', id }, tr(label)),
+        h('div', { className: 'qp-card qp-group-card' }, ...children))
 
-      const saveButton = h('button', {
-        type: 'button', className: 'qp-btn', disabled: saving, onClick: onSave,
-      }, saving ? '…' : tr('save'))
-
-      // ---- 高级选项：低频配置收进默认折叠的分区，控件风格与卡片其它行一致 ----
       const advancedToggle = () => setAdvancedOpen((current) => !current)
-      const advancedBody = advancedOpen
-        ? h('div', { className: 'qp-gen-body' },
-            // 数字输入的中间态允许数字字符串/空串（清空保留空串，Number('') 是 0 会顶框）；
-            // 非法值在保存时落回默认，不把 NaN / 空串发给 host
-            h('div', { className: 'qp-row', key: 'qp-adv-maxchars' },
-              h('div', { className: 'qp-row-copy' },
-                h('span', null, tr('advMaxChars')),
-                h('span', { className: 'qp-hint' }, tr('advMaxCharsHint'))),
-              h('input', {
-                type: 'number', min: 8, max: 200, step: 1,
-                className: 'qp-text', style: { width: '120px' },
-                value: draft.maxChars, 'aria-label': tr('advMaxChars'),
-                onChange: (event) => patch({ maxChars: event.target.value === '' ? '' : Number(event.target.value) }),
-              })),
-            h('div', { className: 'qp-row', key: 'qp-adv-temperature' },
-              h('div', { className: 'qp-row-copy' },
-                h('span', null, tr('advTemperature')),
-                h('span', { className: 'qp-hint' }, tr('advTemperatureHint'))),
-              h('input', {
-                type: 'number', min: 0, max: 2, step: 0.1,
-                className: 'qp-text', style: { width: '120px' },
-                value: draft.temperature, 'aria-label': tr('advTemperature'),
-                onChange: (event) => patch({ temperature: event.target.value === '' ? '' : Number(event.target.value) }),
-              })),
-            h('div', { className: 'qp-row', key: 'qp-adv-fallback' },
-              h('div', { className: 'qp-row-copy' },
-                h('span', null, tr('advFallback')),
-                h('span', { className: 'qp-hint' }, tr('advFallbackHint'))),
-              h('input', {
-                type: 'checkbox', checked: draft.fallback, 'aria-label': tr('advFallback'),
-                onChange: (event) => patch({ fallback: event.target.checked }),
-              })),
-            h('div', { className: 'qp-row', key: 'qp-adv-interrupted' },
-              h('div', { className: 'qp-row-copy' },
-                h('span', null, tr('advIncludeInterrupted')),
-                h('span', { className: 'qp-hint' }, tr('advIncludeInterruptedHint'))),
-              h('input', {
-                type: 'checkbox', checked: draft.includeInterrupted, 'aria-label': tr('advIncludeInterrupted'),
-                onChange: (event) => patch({ includeInterrupted: event.target.checked }),
-              })),
-            h('div', { className: 'qp-row', key: 'qp-adv-history' },
-              h('div', { className: 'qp-row-copy' },
-                h('span', null, tr('advHistoryPerSession')),
-                h('span', { className: 'qp-hint' }, tr('advHistoryPerSessionHint'))),
-              h('input', {
-                type: 'number', min: 4, max: 512, step: 1,
-                className: 'qp-text', style: { width: '120px' },
-                value: draft.historyPerSession, 'aria-label': tr('advHistoryPerSession'),
-                onChange: (event) => patch({ historyPerSession: event.target.value === '' ? '' : Number(event.target.value) }),
-              })))
-        : null
-      // 折叠行：宿主 DisclosureRow 与生成记录面板同一套；没有时用自绘标题行
-      const advancedNodes = DisclosureRow !== null
-        ? [h(DisclosureRow, {
-            title: tr('advanced'), open: advancedOpen, expandable: true, expandOnRowClick: true,
-            onToggle: advancedToggle,
-          }, advancedBody)]
-        : [
-            h('div', {
-              className: 'qp-adv-head', role: 'button', tabIndex: 0, key: 'qp-adv-head',
-              'aria-expanded': advancedOpen ? 'true' : 'false', 'aria-label': tr('advanced'),
-              onClick: advancedToggle,
-              onKeyDown: (event) => {
-                if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); advancedToggle() }
-              },
-            },
-              h('span', { className: 'qp-gen-head-title' }, tr('advanced')),
-              h('span', { className: 'qp-gen-chevron', 'data-open': advancedOpen ? 'true' : undefined, 'aria-hidden': 'true' }, CHEVRON_ICON)),
-            advancedBody,
-          ]
+      const advancedBody = advancedOpen ? h('div', { className: 'qp-advanced-body' },
+        numberRow('temperature', 'advTemperature', 'advTemperatureHint', 0, 2, 0.1),
+        numberRow('timeoutSeconds', 'timeoutSeconds', 'timeoutSecondsHint', 5, 600, 5, 'unitSeconds'),
+        toggleRow('includeInterrupted', 'advIncludeInterrupted', 'advIncludeInterruptedHint'),
+        toggleRow('writeSessionLog', 'writeSessionLog', 'writeSessionLogHint'),
+        numberRow('historyPerSession', 'advHistoryPerSession', 'advHistoryPerSessionHint', 4, 512, 1, 'unitItems')) : null
+      const advanced = DisclosureRow !== null
+        ? h(DisclosureRow, {
+          icon: ADV_SLIDERS_ICON, title: tr('advanced'), open: advancedOpen, expandable: true, expandOnRowClick: true, onToggle: advancedToggle,
+        }, advancedBody)
+        : h(React.Fragment, null,
+          h('button', {
+            type: 'button', className: 'qp-adv-head', 'aria-expanded': advancedOpen,
+            'aria-label': tr('advanced'), onClick: advancedToggle,
+          },
+            h('span', { className: 'qp-gen-head-title' }, ADV_SLIDERS_ICON, tr('advanced')),
+            h('span', { className: 'qp-gen-chevron', 'data-open': advancedOpen ? 'true' : undefined, 'aria-hidden': true }, CHEVRON_ICON)),
+          advancedBody)
 
+      const disabledTag = draft.enabled ? null : HostTag !== null
+        ? h(HostTag, { tone: 'neutral' }, tr('disabledStatus'))
+        : h('span', { className: 'qp-disabled-tag' }, tr('disabledStatus'))
+      const savedDraft = draftFrom(status?.config)
+      const dirty = Object.keys(savedDraft).some((key) => draft[key] !== savedDraft[key])
+      const statusNote = dirty && saveNote === tr('saved') ? tr('unsaved') : saveNote || (dirty ? tr('unsaved') : '')
       return h('div', { className: 'qp-settings' },
         h('style', null, SECTION_CSS),
-        h('div', { className: 'qp-card' },
-          h('div', { className: 'qp-row' },
-            h('div', { className: 'qp-row-copy' },
-              h('span', null, tr('settingsNav')),
-              h('span', { className: 'qp-hint' }, tr('settingsHint'))),
-            h('input', {
-              type: 'checkbox', checked: draft.enabled,
-              'aria-label': tr('enabled'),
-              onChange: (event) => patch({ enabled: event.target.checked }),
-            })),
-          h('div', { className: 'qp-divider' }),
-          h('div', { className: 'qp-row' }, h('span', null, tr('style')), styleSelect),
-          h('div', { className: 'qp-row' },
-            h('div', { className: 'qp-row-copy' },
-              h('span', null, tr('outputLanguage')),
-              h('span', { className: 'qp-hint' }, tr('outputLanguageHint'))),
-            outputLanguageSelect),
-          // 提示词区固定在风格/语言下方：custom 在此编辑，内置风格只读展示完整提示词
-          ...promptSection,
-          // 跟随会话模型（默认）：用会话当前选中的模型生成，口径与用户看到的一致
-          h('div', { className: 'qp-row' },
-            h('div', { className: 'qp-row-copy' },
-              h('span', null, tr('followSession')),
-              h('span', { className: 'qp-hint' }, tr('followSessionHint'))),
-            h('input', {
-              type: 'checkbox', checked: draft.followSessionModel !== false,
-              'aria-label': tr('followSession'),
-              onChange: (event) => patch({ followSessionModel: event.target.checked }),
-            })),
-          // 固定模型行只在关闭跟随时出现（跟随时由会话决定，配置值不参与）
-          draft.followSessionModel === false
-            ? h('div', { className: 'qp-row qp-row--top' },
-                h('div', { className: 'qp-row-copy' },
-                  h('span', null, tr('model')),
-                  h('span', { className: 'qp-hint' }, tr('modelFixedHint'))),
-                h('div', { className: 'qp-actions' },
-                  modelSelect,
-                  reasoningSelect,
-                  withTip(makeButton({ onClick: reload, 'aria-label': tr('reload') }, tr('genRefresh')), tr('reload'))))
-            : null,
-          h('div', { className: 'qp-divider' }),
-          h('div', { className: 'qp-row' },
-            h('div', { className: 'qp-row-copy' },
-              h('span', null, tr('includeReasoning')),
-              h('span', { className: 'qp-hint' }, tr('includeReasoningHint'))),
-            h('input', {
-              type: 'checkbox', checked: draft.includeReasoning !== false,
-              'aria-label': tr('includeReasoning'),
-              onChange: (event) => patch({ includeReasoning: event.target.checked }),
-            })),
-          h('div', { className: 'qp-row' },
-            h('div', { className: 'qp-row-copy' },
-              h('span', null, tr('includeRecentContext')),
-              h('span', { className: 'qp-hint' }, tr('includeRecentContextHint'))),
-            h('input', {
-              type: 'checkbox', checked: draft.includeRecentContext === true,
-              'aria-label': tr('includeRecentContext'),
-              onChange: (event) => patch({ includeRecentContext: event.target.checked }),
-            })),
-          // 脱敏开关：疑似密钥替换成 [redacted] 再发模型；关了会明文进模型与生成记录
-          h('div', { className: 'qp-row' },
-            h('div', { className: 'qp-row-copy' },
-              h('span', null, tr('redact')),
-              h('span', { className: 'qp-hint' }, tr('redactHint'))),
-            h('input', {
-              type: 'checkbox', checked: draft.redact !== false,
-              'aria-label': tr('redact'),
-              onChange: (event) => patch({ redact: event.target.checked }),
-            })),
-          h('div', { className: 'qp-row' },
-            h('div', { className: 'qp-row-copy' },
-              h('span', null, tr('writeSessionLog')),
-              h('span', { className: 'qp-hint' }, tr('writeSessionLogHint'))),
-            h('input', {
-              type: 'checkbox', checked: draft.writeSessionLog,
-              'aria-label': tr('writeSessionLog'),
-              onChange: (event) => patch({ writeSessionLog: event.target.checked }),
-            })),
-          // 生成超时（秒）：超时就按超时处理走兜底；输入中间态允许数字或数字字符串
-          h('div', { className: 'qp-row' },
-            h('div', { className: 'qp-row-copy' },
-              h('span', null, tr('timeoutSeconds')),
-              h('span', { className: 'qp-hint' }, tr('timeoutSecondsHint'))),
-            h('input', {
-              type: 'number', min: 5, max: 600, step: 5,
-              className: 'qp-text', style: { width: '120px' },
-              value: draft.timeoutSeconds,
-              'aria-label': tr('timeoutSeconds'),
-              // 清空输入时保留空串（Number('') 是 0，会把框顶成 0、出现「05」这类中间态）
-              onChange: (event) => patch({ timeoutSeconds: event.target.value === '' ? '' : Number(event.target.value) }),
-            })),
-          h('div', { className: 'qp-divider' }),
-          ...advancedNodes,
-          h('div', { className: 'qp-divider' }),
-          h('div', { className: 'qp-actions' },
-            saveNote !== '' ? h('span', { className: 'qp-status', role: 'status' }, saveNote) : null,
-            restoreButton,
-            saveButton)),
-        // 必须作为元素渲染而不是直接调用：GenLogPanel 自带 hooks，直接调用
-        // 会让它的 hooks 挂进 QuipSettings 的渲染，loading 态提前 return 时
-        // hooks 缺失 → 顺序违规 → 设置卡崩溃空白（0.2.2 修复）
+        h('header', { className: 'qp-settings-heading' },
+          h('h2', null, tr('settingsNav')),
+          h('p', { className: 'qp-hint' }, tr('settingsHint'))),
+        h('div', { className: 'qp-card qp-group-card' },
+          row('enabled', h('div', { className: 'qp-actions' }, disabledTag, switchOf('enabled', 'enabled')))),
+        h('div', { className: 'qp-settings-groups', 'data-disabled': !draft.enabled || undefined },
+          group('qp-persona-heading', 'personaGroup',
+            row('style', styleSelect),
+            row('outputLanguage', outputLanguageControl, 'outputLanguageHint', 'qp-language-row'),
+            styleDetails(draft, status, patch, detailTab, setDetailTab, promptInvalid),
+            toggleRow('fallback', 'advFallback', 'advFallbackHint'),
+            numberRow('maxChars', 'advMaxChars', 'advMaxCharsHint', 8, 200, 1, 'unitChars')),
+          group('qp-model-heading', 'modelGroup',
+            toggleRow('followSessionModel', 'followSession', 'followSessionHint'),
+            !draft.followSessionModel ? row('model', h('div', { className: 'qp-actions qp-model-actions' },
+              modelSelect, reasoningSelect,
+              withTip(makeButton({ onClick: refreshModels, 'aria-label': tr('reload') }, tr('genRefresh')), tr('reload'))),
+            'modelFixedHint', 'qp-model-row') : null),
+          group('qp-material-heading', 'materialGroup',
+            toggleRow('includeReasoning', 'includeReasoning', 'includeReasoningHint'),
+            toggleRow('includeRecentContext', 'includeRecentContext', 'includeRecentContextHint'),
+            toggleRow('redact', 'redact', 'redactHint')),
+          h('section', { className: 'qp-card qp-advanced', 'aria-label': tr('advanced') }, advanced)),
+        h('div', { className: 'qp-actions qp-save-bar' },
+          h('span', { className: 'qp-status', role: 'status' }, statusNote),
+          restoreButton,
+          makeButton({ variant: 'primary', disabled: saving, onClick: onSave }, saving ? '…' : tr('save'))),
         h(GenLogPanel, { status, remote: props.remote ?? null }))
     }
 

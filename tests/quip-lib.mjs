@@ -5,6 +5,12 @@
  * 耗时的终点应取 turn/end 事件自己的 time，而不是把生成前的路由查询也算进本轮。
  */
 import assert from 'node:assert/strict'
+import { cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { pathToFileURL } from 'node:url'
+import { loadPromptPresets, parseFallbackList, parsePromptSections, renderPromptTemplate } from '../src/prompt-loader.js'
+import { generationTimeoutMs } from '../src/config.js'
 import {
   redactSecrets,
   freshTurnMaterial,
@@ -16,8 +22,12 @@ import {
   renderRecentContext,
 } from '../src/quip-lib.js'
 import {
+  COMMON_PROMPTS, NEUTRAL_FALLBACKS, NEUTRAL_FALLBACKS_EN, STYLE_IDS, STYLES, STYLES_EN,
+  parseCustomFallbacks,
   buildOutputRules,
+  buildOutputRulesTemplate,
   buildSystemPrompt,
+  buildSystemPromptTemplate,
   fallbackPoolOf,
   isSkipSentinel,
   resolveOutputLanguage,
@@ -318,6 +328,105 @@ assert.equal(redactSecrets(123), '', '非字符串入参返回空串')
   assert.equal(withEmptyCtx, withoutCtx, 'empty recentContext keeps renderMaterial byte-identical')
   const withCtx = renderMaterial(m, { lang: 'zh', recentContext: zhCtx })
   assert.ok(withCtx.startsWith(`${zhCtx}\n\n【本轮用户发言】`), 'recentContext is placed right before current turn material')
+}
+
+// ---- Markdown 段落、兜底池与模板 ----
+{
+  const sections = parsePromptSections(
+    '# Test\r\n\r\n## zh:system\r\n\r\n第一行\r\n\r\n第二行\r\n## zh:fallbacks\r\n- 一句\r\n\r\n- 再一句\r\n',
+    ['zh:system', 'zh:fallbacks'], 'fixture.md',
+  )
+  assert.equal(sections['zh:system'], '第一行\n\n第二行')
+  assert.deepEqual(parseFallbackList(sections['zh:fallbacks'], 'fixture.md'), ['一句', '再一句'])
+  assert.deepEqual(parseFallbackList('-  首尾空白  \n- 结尾带空格   \n', 'fixture.md'), ['首尾空白', '结尾带空格'])
+  assert.throws(() => parsePromptSections('## other\ntext', ['zh:system'], 'fixture.md'), /fixture\.md: missing or empty section zh:system/)
+  assert.throws(() => parsePromptSections('## zh:system\n  \n## other\ntext', ['zh:system']), /missing or empty/)
+  assert.throws(() => parsePromptSections('## same\na\n## same\nb', []), /duplicate section same/)
+  for (const malformed of ['', '  ', '- ', '- valid\nnot a list item']) {
+    assert.throws(() => parseFallbackList(malformed, 'fixture.md'), /non-empty list/)
+  }
+  assert.equal(renderPromptTemplate('{{maxChars}} / {{maxWords}} / {{skipSentinel}}', {
+    maxChars: 64, maxWords: 26, skipSentinel: 'skip',
+  }), '64 / 26 / skip')
+
+  // buildOutputRules 的 0 值夹断与非法值兜底口径（与设置页实时预览对齐）
+  assert.ok(buildOutputRules({ lang: 'zh', maxChars: 0 }).includes('不超过 8 个字'), 'maxChars=0 clamps to 8 chars')
+  assert.ok(buildOutputRules({ lang: 'en', maxChars: 0 }).includes('at most 6 words'), 'maxChars=0 clamps to 6 words in en')
+  assert.ok(buildOutputRules({ lang: 'zh', maxChars: '0' }).includes('不超过 8 个字'), 'maxChars="0" clamps to 8 chars')
+  for (const fallbackVal of [undefined, null, '', '   ', Number.NaN, 'abc']) {
+    assert.ok(buildOutputRules({ lang: 'zh', maxChars: fallbackVal }).includes('不超过 64 个字'), `invalid maxChars (${String(fallbackVal)}) falls back to 64`)
+    assert.ok(buildOutputRules({ lang: 'en', maxChars: fallbackVal }).includes('at most 26 words'), `invalid maxChars (${String(fallbackVal)}) falls back to 26 words`)
+  }
+
+  // generationTimeoutMs 的 0 值夹断与空串/非数值兜底口径（与 buildOutputRules / 前端一致）
+  const savedTimeoutEnv = process.env.QUIP_TIMEOUT_MS
+  delete process.env.QUIP_TIMEOUT_MS
+  try {
+    assert.equal(generationTimeoutMs({ timeoutSeconds: 0 }), 5000, 'timeoutSeconds=0 clamps to 5s')
+    assert.equal(generationTimeoutMs({ timeoutSeconds: '0' }), 5000, 'timeoutSeconds="0" clamps to 5s')
+    assert.equal(generationTimeoutMs({ timeoutSeconds: 999 }), 600_000, 'timeoutSeconds>600 clamps to 600s')
+    for (const fallbackVal of [undefined, null, '', '   ', false, Number.NaN, 'abc']) {
+      assert.equal(generationTimeoutMs({ timeoutSeconds: fallbackVal }), 120_000, `invalid timeoutSeconds (${String(fallbackVal)}) falls back to 120s`)
+    }
+  } finally {
+    if (savedTimeoutEnv !== undefined) process.env.QUIP_TIMEOUT_MS = savedTimeoutEnv
+  }
+
+  // loadPromptPresets 校验公共模板必需占位符（{{maxChars}} / {{maxWords}} / {{skipSentinel}}）
+  const promptFixtureDir = mkdtempSync(join(tmpdir(), 'dsh-quip-prompts-'))
+  try {
+    cpSync(new URL('../prompts', import.meta.url), promptFixtureDir, { recursive: true })
+    const fixtureBase = pathToFileURL(join(promptFixtureDir, '/'))
+    const zhCommonPath = join(promptFixtureDir, 'common', 'zh.md')
+    const enCommonPath = join(promptFixtureDir, 'common', 'en.md')
+    const origZh = readFileSync(zhCommonPath, 'utf8')
+    const origEn = readFileSync(enCommonPath, 'utf8')
+
+    writeFileSync(zhCommonPath, origZh.replace('{{maxChars}}', '64'))
+    assert.throws(() => loadPromptPresets(['bigfish'], fixtureBase), /common\/zh\.md: section output-rule-length requires \{\{maxChars\}\}/)
+
+    writeFileSync(zhCommonPath, origZh.replace('{{skipSentinel}}', '(skip)'))
+    assert.throws(() => loadPromptPresets(['bigfish'], fixtureBase), /common\/zh\.md: section output-rule-skip requires \{\{skipSentinel\}\}/)
+    writeFileSync(zhCommonPath, origZh)
+
+    writeFileSync(enCommonPath, origEn.replace('{{maxWords}}', '26'))
+    assert.throws(() => loadPromptPresets(['bigfish'], fixtureBase), /common\/en\.md: section output-rule-length requires \{\{maxWords\}\}/)
+  } finally {
+    rmSync(promptFixtureDir, { recursive: true, force: true })
+  }
+}
+
+assert.deepEqual(parseCustomFallbacks('  第一句  \r\n\r\n 第二句\n \t'), ['第一句', '第二句'])
+assert.deepEqual(parseCustomFallbacks([' first ', '', ' second', null]), ['first', 'second'])
+assert.deepEqual(parseCustomFallbacks(undefined), [])
+assert.deepEqual(fallbackPoolOf('custom', 'zh', ' 特制兜底 \n '), ['特制兜底'])
+assert.deepEqual(fallbackPoolOf('custom', 'en', [' Custom line ']), ['Custom line'])
+assert.deepEqual(fallbackPoolOf('custom', 'zh', ' \n '), NEUTRAL_FALLBACKS)
+assert.deepEqual(fallbackPoolOf('custom', 'en'), NEUTRAL_FALLBACKS_EN)
+assert.deepEqual(STYLE_IDS, ['bigfish', 'playful', 'roast', 'narrator', 'calm'])
+for (const [lang, presets, neutral] of [['zh', STYLES, NEUTRAL_FALLBACKS], ['en', STYLES_EN, NEUTRAL_FALLBACKS_EN]]) {
+  assert.deepEqual(Object.keys(presets), STYLE_IDS)
+  assert.equal(neutral.length, 4)
+  for (const id of STYLE_IDS) {
+    const markdown = readFileSync(new URL(`../prompts/styles/${id}.md`, import.meta.url), 'utf8')
+    const section = `${lang}:system`
+    const paragraphs = parsePromptSections(markdown, [section], `${id}.md`)[section].split('\n\n')
+    assert.ok(paragraphs.length > 1, `${lang}/${id} separates the persona into Markdown paragraphs`)
+    assert.ok(paragraphs.every((paragraph) => paragraph !== '' && !paragraph.includes('\n')),
+      `${lang}/${id} has one non-empty line per paragraph`)
+    assert.deepEqual(presets[id].system, paragraphs, `${lang}/${id} ignores Markdown paragraph spacing`)
+    assert.equal(presets[id].fallbacks.length, 6, `${lang}/${id} keeps its fallback entries`)
+    assert.deepEqual(fallbackPoolOf(id, lang, 'unused'), presets[id].fallbacks)
+    assert.equal(buildSystemPrompt(id, '', { lang }), presets[id].system.join('\n') + '\n\n' + buildOutputRules({ lang }))
+    const tpl = buildSystemPromptTemplate(id, { lang })
+    assert.ok(tpl.includes(lang === 'en' ? '{{maxWords}}' : '{{maxChars}}'), `${lang}/${id} template preserves length placeholder`)
+    assert.equal(renderPromptTemplate(tpl, { maxChars: 128, maxWords: 51 }), buildSystemPrompt(id, '', { lang, maxChars: 128 }))
+  }
+  const forcedRuleTpl = buildOutputRulesTemplate({ lang, forceLanguage: true })
+  assert.equal(renderPromptTemplate(forcedRuleTpl, { maxChars: 128, maxWords: 51 }), buildOutputRules({ lang, maxChars: 128, forceLanguage: true }))
+  for (const key of ['recent-quips-preamble', 'recent-context-header', 'material-closing']) {
+    assert.ok(COMMON_PROMPTS[lang][key].trim().length > 0, `${lang}/${key} has text`)
+  }
 }
 
 console.log('quip-lib unit: ALL OK')

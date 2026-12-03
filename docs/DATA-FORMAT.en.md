@@ -10,14 +10,23 @@ This document covers the repository file layout, the three persisted data layers
 
 | Path | Role | Published |
 |---|---|---|
-| `src/index.js` | **Host plugin**: `session/event` folding, output language resolution (per-session client fallback), session model tracking, host `dsh-session` writer probing, `ctx.llm.stream` execution, stream finish classification, optional session log writing & `generations/` persistence, merged cold-read recovery, mid-turn reload reconstruction, HTTP/SSE routes, and `Config` schema | Yes |
-| `src/client.js` | **Client plugin**: `conversation.chat.turnTail` renderer (SSE state-driven pending indicator, accent-bar caption, host `Tooltip`), `conversation.input.dock` early session subscription & UI language reporting (with `locale/change` listener), `settings.section` card (style/language prompt preview, advanced options), generation log panel; built-in `zh`/`en` UI strings | Yes |
-| `src/quip-lib.js` | **Pure material utilities**: event folding, 5-rule secret redaction (idempotent, non-destructive to regular identifiers/integers), bilingual material rendering | Yes |
-| `src/styles.js` | **Styles & language helpers**: `zh`/`en` presets and fallback pools for all 5 built-in styles (`bigfish`, `playful`, `roast`, `narrator`, `calm`), neutral fallbacks, bilingual output rules, skip-sentinel detection, output language mapping | Yes |
+| `prompts/common/{zh,en}.md` | Bilingual shared prompt templates (output rules, skip sentinel, neutral fallbacks, dedupe preamble, recent-context header, material closing instruction) | Yes |
+| `prompts/styles/<id>.md` | Standalone Markdown persona & bilingual fallback pools for each of the 5 built-in styles (`bigfish`, `playful`, `roast`, `narrator`, `calm`) | Yes |
+| `prompts/README.md` | Quick reference for prompt Markdown sections and placeholders | Yes |
+| `src/index.js` | **Host entry**: `session/event` folding, output language resolution, session model tracking, generation orchestration, merged cold-read recovery, mid-turn reload reconstruction, and HTTP/SSE routes | Yes |
+| `src/config.js` | **Configuration module**: Schemastery `Config` schema (including `customFallbacks`), `currentConfig`, `CONFIG_DEFAULTS`, timeout clamping, and `POST /config` patch validation | Yes |
+| `src/generation-store.js` | **Generation log store**: 500-line rolling JSONL writer under `generations/`, legacy single-file migration, directory signature reload, slimmed list projection, and local cold-read recovery | Yes |
+| `src/session-record.js` | **Session record protocol**: `plugin:dsh-quip/quip` v1 builders/validators and host `dsh-session` writer URL probing & resolution | Yes |
+| `src/llm-stream.js` | **LLM stream consumer**: `collectStreamResult`, timeout abort racing, failure normalization, and safe JSON snapshotting | Yes |
+| `src/prompt-loader.js` | **Markdown loader**: zero-dependency parser & startup validator for `prompts/` sections, paragraphs, fallback lists, and template placeholders | Yes |
+| `src/styles.js` | **Styles & rule assembly**: loads presets from `prompts/`, builds output rules and placeholder templates, skip-sentinel checks, custom fallback parsing, and fallback pool lookup | Yes |
+| `src/quip-lib.js` | **Pure material utilities**: event folding, 5-rule secret redaction (idempotent, non-destructive to regular identifiers/integers), recent-turn summaries, and bilingual material rendering | Yes |
+| `src/client.js` | **Client plugin**: `conversation.chat.turnTail` renderer, `conversation.input.dock` early session subscription & UI language reporting, grouped `settings.section` UI (host `Switch` / `Menu` / `SegmentedControl` / `SegmentedTabs` / `DisclosureRow` with clean fallbacks, Prompt/Fallback tabs with live length preview), and tiered generation log panel; built-in `zh`/`en` UI strings | Yes |
 | `locale/zh.json` / `locale/en.json` | Plugin marketplace metadata (`meta.title` / `meta.description` / `meta.detail`) | Yes |
 | `cordis.patch.yml` | Bundle patch inserting `{ id: quip, name: '@yulaiz/dsh-quip' }` | Yes |
 | `package.json` | `@yulaiz/dsh-quip` manifest and `dsh.client` injection targets; sole runtime dependency `@deepseek-ai/schemastery` | Yes |
 | `README.md` / `README.en.md` | Bilingual main guides (installation, usage, settings, and marketplace detail pages) | Yes |
+| `CONTRIBUTING.md` / `CONTRIBUTING.en.md` | Bilingual contributing guides (adding new styles, prompt format rules, isolated `dsh web` preview, and PR checklist) | No |
 | `docs/DATA-FORMAT.md` / `docs/DATA-FORMAT.en.md` | Bilingual technical reference (project layout, data formats, and API contract) | Yes |
 | `icon.png` / `LICENSE` | Plugin icon and MIT license | Yes |
 | `tests/quip-lib.mjs` | Unit tests for `quip-lib` and bilingual styles/language mapping | No |
@@ -124,7 +133,7 @@ Each JSON line mirrors the trace object:
 | Endpoint | Auth | Purpose |
 |---|---|---|
 | `GET /api/quip/v1/health` | Anonymous | Version & persistence diagnostics (`persistence.enabled` and `persistence.ok`; `enabled: false, ok: true` when session writing is off; when enabled, `writerLabel: 'host-probed'` and `instanceMatch: 'match'` indicate healthy probing, `'pending'` before first write) |
-| `GET /api/quip/v1/status` | Anonymous | Current `config`, `providers`, `styles`, `outputLanguages`, `autoLanguage`, `stylePrompts`, `stylePromptsByLang`, `outputRules`, `outputRulesByLang`, `outputRulesAutoByLang`, `defaults`, `sessions`, `sessionModels`, `dataDir`. Optional `?uiLanguage=zh\|en` supplies the preview language for that response when DSH has no explicit preference |
+| `GET /api/quip/v1/status` | Anonymous | Current `config`, `providers`, `styles`, `outputLanguages`, `autoLanguage`, `stylePrompts`, `stylePromptsByLang`, `stylePromptTemplatesByLang`, `styleFallbacks`, `styleFallbacksByLang`, `neutralFallbacks`, `neutralFallbacksByLang`, `outputRules`, `outputRulesByLang`, `outputRulesAutoByLang`, `outputRuleTemplatesByLang`, `outputRuleTemplatesAutoByLang`, `defaults`, `sessions`, `sessionModels`, `dataDir`. Optional `?uiLanguage=zh\|en` supplies the preview language for that response when DSH has no explicit preference |
 | `GET /api/quip/v1/quips?session=<id>` | Required | Session quip list (cold read merges session log records and local `generations/` records) and `watch: { enabled, subagent, includeInterrupted, generating }`. Optional `uiLanguage=zh\|en` is stored per session for `auto` when DSH has no explicit preference |
 | `GET /api/quip/v1/watch?session=<id>` | Required | SSE stream emitting quip frames (`data` + `text`/`source`/`time`) and state frames `{ state: 'generating' \| 'done', turn }` |
 | `GET /api/quip/v1/generations` | Required | `?limit=` returns slimmed list (up to 500, replacing large fields with `*Chars` lengths); `?session=<id>&ts=<ms>` returns the full entry |

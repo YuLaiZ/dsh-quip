@@ -1,0 +1,205 @@
+import { createRequire } from 'node:module'
+import { CUSTOM_STYLE_ID, DEFAULT_STYLE_ID, OUTPUT_LANGUAGES, STYLE_IDS } from './styles.js'
+
+/** 生成超时配置项 `timeoutSeconds` 的默认值与合法范围（秒）。 */
+const DEFAULT_TIMEOUT_SECONDS = 120
+const TIMEOUT_SECONDS_MIN = 5
+const TIMEOUT_SECONDS_MAX = 600
+
+/** 把秒数夹进合法范围；空串或不是有限数字时取默认值。 */
+function clampTimeoutSeconds(value) {
+  const raw = typeof value === 'number'
+    ? value
+    : (typeof value === 'string' && value.trim() !== '' ? Number(value) : Number.NaN)
+  return Number.isFinite(raw)
+    ? Math.min(TIMEOUT_SECONDS_MAX, Math.max(TIMEOUT_SECONDS_MIN, Math.round(raw)))
+    : DEFAULT_TIMEOUT_SECONDS
+}
+
+/**
+ * 读当前生效的生成超时（毫秒）。环境变量 `QUIP_TIMEOUT_MS` 优先（测试用短超时走到 timeout 路径），
+ * 否则用配置项 `timeoutSeconds`。运行时读：配置是 volatile 的，GUI 改完即生效。
+ * @param {Record<string, unknown>} [conf] - 当前配置（`currentConfig` 的结果）。
+ * @returns {number}
+ */
+export function generationTimeoutMs(conf) {
+  const raw = Number(process.env.QUIP_TIMEOUT_MS)
+  if (Number.isFinite(raw) && raw > 0) return raw
+  return clampTimeoutSeconds(conf?.timeoutSeconds) * 1000
+}
+
+// ---- schemastery ----
+
+// dsh 运行时依赖，零包声明解析；失败则无表单、用默认值
+const requireDsh = createRequire(import.meta.url)
+let Schema = null
+try {
+  const mod = requireDsh('@deepseek-ai/schemastery')
+  const candidate = mod && mod.default ? mod.default : mod
+  if (candidate && typeof candidate === 'function' && typeof candidate.object === 'function') {
+    Schema = candidate
+  }
+} catch {
+  /* 无表单环境：插件仍以默认配置运行 */
+}
+
+/** 配置 schema：全部 volatile（GUI 改动即时生效，不重启 entry）。 */
+export const Config = Schema === null ? undefined : Schema.object({
+  enabled: Schema.boolean().default(true).volatile().description('总开关：关闭后不再生成新的碎碎念'),
+  style: Schema.union(STYLE_IDS.concat([CUSTOM_STYLE_ID])).default(DEFAULT_STYLE_ID).volatile()
+    .description('风格：bigfish 大肥鱼 / playful 俏皮弹幕 / roast 毒舌自嘲 / narrator 旁白解说 / calm 冷静复盘 / custom 自定义'),
+  outputLanguage: Schema.union(OUTPUT_LANGUAGES).default('auto').volatile()
+    .description('输出语言：auto 跟随 DSH 界面语言（中文用中文，其余用英文）/ zh 强制中文 / en 强制英文'),
+  customPrompt: Schema.string().default('').volatile().role('textarea')
+    .description('custom 风格的自定义提示词（描述人设、视角与语气；输出规则会自动附加在末尾）'),
+  customFallbacks: Schema.string().default('').volatile().role('textarea')
+    .description('custom 风格失败时使用的兜底句，每行一句；留空使用中性兜底池'),
+  followSessionModel: Schema.boolean().default(true).volatile()
+    .description('跟随会话：用本会话当前选中的模型生成（含思考等级）；关闭后改用下面的 provider/model'),
+  provider: Schema.string().default('auto').volatile()
+    .description('固定 provider（仅 followSessionModel 关闭时生效）：auto（第一个已注册）或 provider id'),
+  model: Schema.string().default('auto').volatile()
+    .description('生成用的模型：auto、provider/model 或裸 model id'),
+  reasoningEffort: Schema.string().default('auto').volatile()
+    .description('思考等级：auto（取该模型可选的最低等级）或模型声明的具体等级 id'),
+  maxChars: Schema.number().default(64).volatile().min(8).max(200)
+    .description('单句长度设置。中文按字数，英文按 0.4 倍四舍五入为词数，上限最少 6 词。'),
+  temperature: Schema.number().default(1.2).volatile().step(0.1).min(0).max(2)
+    .description('控制说话的随机和脑洞程度：越低越稳重克制，越高越跳脱爱整活（过高可能跑偏）。范围 0–2，步长 0.1。'),
+  timeoutSeconds: Schema.number().default(DEFAULT_TIMEOUT_SECONDS).volatile()
+    .min(TIMEOUT_SECONDS_MIN).max(TIMEOUT_SECONDS_MAX).step(5)
+    .description('生成超时（秒）：超过后按超时处理并走兜底，范围 5–600'),
+  includeInterrupted: Schema.boolean().default(false).volatile()
+    .description('被中断的轮次也尝试生成（素材为已输出的部分）'),
+  includeReasoning: Schema.boolean().default(true).volatile()
+    .description('素材带上本轮第一个和最近一个思考（全文）；关闭可省输入 token'),
+  includeRecentContext: Schema.boolean().default(false).volatile()
+    .description('素材带上本会话最近 3 轮的轻量前情摘要（不含全文与思考，始终脱敏）；默认关闭'),
+  redact: Schema.boolean().default(true).volatile()
+    .description('素材脱敏：把疑似密钥 / token / 密码替换为 [redacted] 后再发给模型；关闭后密钥会原样进模型，也会明文写进生成记录'),
+  writeSessionLog: Schema.boolean().default(false).volatile()
+    .description('将后续生成的碎碎念和 token 用量写入会话日志，供支持 plugin:* 的统计工具读取'),
+  fallback: Schema.boolean().default(true).volatile()
+    .description('模型调用失败时从所选风格的兜底池取一句'),
+  historyPerSession: Schema.number().default(32).volatile().min(4).max(512)
+    .description('单个会话最多显示最近的碎碎念条数（不影响已保存记录）'),
+})
+
+/**
+ * 读一个 volatile 或普通配置字段。
+ * schemastery 的 volatile 字段在 config 上是带 `get()` 的盒子；无 schema
+ * 环境下 config 是普通对象，字段可能缺省。
+ * @template T
+ * @param {Record<string, unknown>} config - 插件配置。
+ * @param {string} key - 字段名。
+ * @param {T} fallback - 缺省值。
+ * @returns {T}
+ */
+export function readConfig(config, key, fallback) {
+  const value = config?.[key]
+  if (value !== null && typeof value === 'object' && typeof value.get === 'function') {
+    try {
+      const inner = value.get()
+      return (inner === undefined || inner === null) ? fallback : inner
+    } catch {
+      return fallback
+    }
+  }
+  return value === undefined || value === null ? fallback : value
+}
+
+/** 当前生效配置的快照。 */
+export function currentConfig(config) {
+  const rawLang = readConfig(config, 'outputLanguage', 'auto')
+  const outputLanguage = OUTPUT_LANGUAGES.includes(rawLang) ? rawLang : 'auto'
+  return {
+    enabled: readConfig(config, 'enabled', true),
+    style: readConfig(config, 'style', DEFAULT_STYLE_ID),
+    outputLanguage,
+    customPrompt: readConfig(config, 'customPrompt', ''),
+    customFallbacks: readConfig(config, 'customFallbacks', ''),
+    followSessionModel: readConfig(config, 'followSessionModel', true),
+    provider: readConfig(config, 'provider', 'auto'),
+    model: readConfig(config, 'model', 'auto'),
+    reasoningEffort: readConfig(config, 'reasoningEffort', 'auto'),
+    maxChars: readConfig(config, 'maxChars', 64),
+    temperature: readConfig(config, 'temperature', 1.2),
+    timeoutSeconds: clampTimeoutSeconds(readConfig(config, 'timeoutSeconds', DEFAULT_TIMEOUT_SECONDS)),
+    includeInterrupted: readConfig(config, 'includeInterrupted', false),
+    includeReasoning: readConfig(config, 'includeReasoning', true),
+    includeRecentContext: readConfig(config, 'includeRecentContext', false) === true,
+    // 只有显式 false 才关脱敏：缺省、null、无法识别的值都按「开」处理，宁可多脱
+    redact: readConfig(config, 'redact', true) !== false,
+    writeSessionLog: readConfig(config, 'writeSessionLog', false) === true,
+    fallback: readConfig(config, 'fallback', true),
+    historyPerSession: readConfig(config, 'historyPerSession', 32),
+  }
+}
+
+/**
+ * 全部配置字段的默认值（/status 的 defaults 字段，设置卡「恢复默认」用）。
+ * 来源必须是 Schema 本身：Config({}) 按定义返回各字段，volatile 字段是带
+ * get() 的盒子，解出即为 Schema 里 .default(...) 写的值——不在前端或 host
+ * 另抄一份常量表，Schema 改默认值时接口自动跟上、不会漂移。
+ * 模块加载时算一次即可：默认值不随运行时配置变化。
+ * 无 schema 环境下为 undefined，JSON 序列化后响应自然不带该字段，
+ * client 据此不渲染「恢复默认」按钮。
+ */
+export const CONFIG_DEFAULTS = Config === undefined ? undefined : (() => {
+  const raw = Config({})
+  const defaults = {}
+  for (const key of Object.keys(raw)) {
+    const box = raw[key]
+    defaults[key] = box !== null && typeof box === 'object' && typeof box.get === 'function' ? box.get() : box
+  }
+  return defaults
+})()
+
+export const ALLOWED_CONFIG_KEYS = [
+  'enabled', 'style', 'outputLanguage', 'customPrompt', 'customFallbacks',
+  'followSessionModel', 'provider', 'model', 'reasoningEffort',
+  'maxChars', 'temperature', 'timeoutSeconds', 'includeInterrupted',
+  'includeReasoning', 'includeRecentContext', 'redact', 'writeSessionLog',
+  'fallback', 'historyPerSession',
+]
+
+export function validateConfigPatch(patch, config) {
+  if (patch === null || typeof patch !== 'object' || Array.isArray(patch)) {
+    throw new Error('invalid config payload')
+  }
+  const next = {}
+  for (const key of ALLOWED_CONFIG_KEYS) {
+    if (Object.prototype.hasOwnProperty.call(patch, key)) next[key] = patch[key]
+  }
+  if (Object.keys(next).length === 0) {
+    throw new Error('no recognized fields')
+  }
+  if ('outputLanguage' in next && !OUTPUT_LANGUAGES.includes(next.outputLanguage)) {
+    throw new Error(`outputLanguage must be one of: ${OUTPUT_LANGUAGES.join(', ')}`)
+  }
+  if ('customFallbacks' in next && typeof next.customFallbacks !== 'string') {
+    throw new Error('customFallbacks must be a string')
+  }
+  if ('includeRecentContext' in next && typeof next.includeRecentContext !== 'boolean') {
+    throw new Error('includeRecentContext must be a boolean')
+  }
+  if ('writeSessionLog' in next && typeof next.writeSessionLog !== 'boolean') {
+    throw new Error('writeSessionLog must be a boolean')
+  }
+  // custom 风格不允许保存空提示词：否则运行时只能静默回退成其他风格，导致配置与行为不一致
+  const cur = currentConfig(config)
+  const effectiveStyle = 'style' in next ? next.style : cur.style
+  const effectiveCustomPrompt = 'customPrompt' in next ? next.customPrompt : cur.customPrompt
+  if (effectiveStyle === CUSTOM_STYLE_ID
+    && (typeof effectiveCustomPrompt !== 'string' || effectiveCustomPrompt.trim() === '')) {
+    throw new Error('customPrompt must not be empty when style is custom')
+  }
+  // 超时秒数必须是数字并落在合法范围内（设置卡已夹过，这里是接口自己的兜底）
+  if ('timeoutSeconds' in next) {
+    if (typeof next.timeoutSeconds !== 'number' || !Number.isFinite(next.timeoutSeconds)) {
+      throw new Error('timeoutSeconds must be a number')
+    }
+    next.timeoutSeconds = clampTimeoutSeconds(next.timeoutSeconds)
+  }
+  return next
+}
