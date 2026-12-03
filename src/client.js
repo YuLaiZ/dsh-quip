@@ -64,7 +64,7 @@ window.__ModuleLoader__.load({
     const DICTS = {
       zh: {
         settingsNav: '大肥鱼碎碎念',
-        settingsHint: '每轮回复完成后，用独立模型生成一句自评小字，显示在该轮回复末尾。',
+        settingsHint: '每轮回复结束后，让大肥鱼（或其他风格）在回复末尾顺嘴嘀咕一句心里话，不占主对话上下文。',
         waiting: '大肥鱼正在碎碎念…',
         enabled: '启用大肥鱼碎碎念',
         style: '风格',
@@ -86,7 +86,7 @@ window.__ModuleLoader__.load({
         redact: '素材脱敏',
         redactHint: '把素材里疑似密钥、token、密码替换为 [redacted] 后再发给模型。关闭后密钥会原样进模型，也会明文写进生成记录。',
         writeSessionLog: '写入会话日志',
-        writeSessionLogHint: '开启后，将新尾注和 token 用量写入会话日志，供支持 plugin:* 的统计插件读取。',
+        writeSessionLogHint: '开启后，将新生成的碎碎念和 token 用量写入会话日志，随 fork / 导出携带并供支持 plugin:* 的统计插件读取。',
         timeoutSeconds: '生成超时（秒）',
         timeoutSecondsHint: '超过这个时间没生成完就按超时处理并走兜底。范围 5–600。',
         followSession: '跟随会话模型',
@@ -173,11 +173,11 @@ window.__ModuleLoader__.load({
         advIncludeInterrupted: '中断的轮次也生成',
         advIncludeInterruptedHint: '被中断的轮次也尝试生成（素材为已输出的部分）。',
         advHistoryPerSession: '每会话保留条数',
-        advHistoryPerSessionHint: '每个会话只保留最近这么多条小字，超出的最早小字停止显示；会话日志与生成记录不受影响。调大后需重新打开会话才会读回更多。范围 4–512。',
+        advHistoryPerSessionHint: '每个会话只保留最近这么多条碎碎念，超出的最早条目停止显示；会话日志与生成记录不受影响。调大后需重新打开会话才会读回更多。范围 4–512。',
       },
       en: {
         settingsNav: 'Whale-chan Quips',
-        settingsHint: 'After each completed reply, generates a one-line self-review with an independent model call, shown at the end of that turn.',
+        settingsHint: 'After each completed reply, Whale-chan (or another persona) drops a one-line inner monologue at the turn tail without touching the main context.',
         waiting: 'Whale-chan is mumbling…',
         enabled: 'Enable Whale-chan Quips',
         style: 'Style',

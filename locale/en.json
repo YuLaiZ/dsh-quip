@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "Whale-chan Quips",
-    "description": "After each completed reply, an independent registered-model call writes a one-line comment shown at the end of that turn; stored in local generation logs for reload recovery by default, with an optional toggle to write plugin records into the session log for forks/exports and plugin:* usage trackers. Built-in styles: Whale-chan (default), playful, self-roasting, narrator, calm review, or custom; model and output language selectable.",
+    "description": "Done with the task—time to mumble about it. After every AI reply, let Whale-chan (our snack-loving, slacking-prone cyber blue whale) drop a one-line aside at the turn tail: bragging on clean fixes, groaning over detours, and never nibbling on your main context. Ships with 5 personas, custom prompts, and selectable models & languages.",
     "detail": "README.en.md"
   }
 }

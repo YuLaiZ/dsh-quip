@@ -1,8 +1,8 @@
 [中文](./DATA-FORMAT.md) | English · [Back to README](../README.en.md)
 
-# dsh-quip · Project Layout, Data Formats & API Contract
+# Whale-chan Quips (dsh-quip) · Project Layout, Data Formats & API Contract
 
-This document covers the repository file layout, the three persisted data layers, the HTTP/SSE endpoints, and the host writer probing mechanism for `@yulaiz/dsh-quip`. For installation and usage, see [README.en.md](../README.en.md).
+This document covers the repository file layout, the three persisted data layers, the HTTP/SSE endpoints, and the host writer probing mechanism for `@yulaiz/dsh-quip` (Whale-chan Quips). For installation and usage, see [README.en.md](../README.en.md).
 
 ---
 
@@ -13,7 +13,7 @@ This document covers the repository file layout, the three persisted data layers
 | `src/index.js` | **Host plugin**: `session/event` folding, output language resolution (per-session client fallback), session model tracking, host `dsh-session` writer probing, `ctx.llm.stream` execution, stream finish classification, optional session log writing & `generations/` persistence, merged cold-read recovery, mid-turn reload reconstruction, HTTP/SSE routes, and `Config` schema | Yes |
 | `src/client.js` | **Client plugin**: `conversation.chat.turnTail` renderer (SSE state-driven pending indicator, accent-bar caption, host `Tooltip`), `conversation.input.dock` early session subscription & UI language reporting (with `locale/change` listener), `settings.section` card (style/language prompt preview, advanced options), generation log panel; built-in `zh`/`en` UI strings | Yes |
 | `src/quip-lib.js` | **Pure material utilities**: event folding, 5-rule secret redaction (idempotent, non-destructive to regular identifiers/integers), bilingual material rendering | Yes |
-| `src/styles.js` | **Styles & language helpers**: `zh`/`en` presets and fallback pools for all 4 built-in styles, neutral fallbacks, bilingual output rules, skip-sentinel detection, output language mapping | Yes |
+| `src/styles.js` | **Styles & language helpers**: `zh`/`en` presets and fallback pools for all 5 built-in styles (`bigfish`, `playful`, `roast`, `narrator`, `calm`), neutral fallbacks, bilingual output rules, skip-sentinel detection, output language mapping | Yes |
 | `locale/zh.json` / `locale/en.json` | Plugin marketplace metadata (`meta.title` / `meta.description` / `meta.detail`) | Yes |
 | `cordis.patch.yml` | Bundle patch inserting `{ id: quip, name: '@yulaiz/dsh-quip' }` | Yes |
 | `package.json` | `@yulaiz/dsh-quip` manifest and `dsh.client` injection targets; sole runtime dependency `@deepseek-ai/schemastery` | Yes |

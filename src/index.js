@@ -493,11 +493,11 @@ export const Config = Schema === null ? undefined : Schema.object({
   redact: Schema.boolean().default(true).volatile()
     .description('素材脱敏：把疑似密钥 / token / 密码替换为 [redacted] 后再发给模型；关闭后密钥会原样进模型，也会明文写进生成记录'),
   writeSessionLog: Schema.boolean().default(false).volatile()
-    .description('将后续俏皮话和 token 用量写入会话日志，供支持 plugin:* 的统计工具读取'),
+    .description('将后续生成的碎碎念和 token 用量写入会话日志，供支持 plugin:* 的统计工具读取'),
   fallback: Schema.boolean().default(true).volatile()
     .description('模型调用失败时改用内置兜底池（按风格）'),
   historyPerSession: Schema.number().default(32).volatile().min(4).max(512)
-    .description('每个会话在内存中保留的俏皮话条数'),
+    .description('每个会话在内存中保留的碎碎念条数'),
 })
 
 // ---- 工具函数 ----

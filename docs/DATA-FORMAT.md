@@ -1,8 +1,8 @@
 中文 | [English](./DATA-FORMAT.en.md) · [返回 README](../README.md)
 
-# dsh-quip · 文件清单、数据格式与接口契约
+# 大肥鱼碎碎念（dsh-quip）· 文件清单、数据格式与接口契约
 
-本文档记录 `@yulaiz/dsh-quip` 的仓库文件清单、三类落盘数据的格式契约、HTTP / SSE 端点说明以及宿主写入器探测机制。用户安装与设置说明见 [README.md](../README.md)。
+本文档记录 `@yulaiz/dsh-quip`（大肥鱼碎碎念）的仓库文件清单、三类落盘数据的格式契约、HTTP / SSE 端点说明以及宿主写入器探测机制。用户安装与设置说明见 [README.md](../README.md)。
 
 ---
 
@@ -13,7 +13,7 @@
 | `src/index.js` | **Host 半边**：`session/event` 折叠、输出语言解析（按会话隔离客户端回退）、会话模型跟踪、宿主 `dsh-session` 写入器探测、`ctx.llm.stream` 调用、结束判定、可选会话日志写入与 `generations/` 持久化、冷读合并恢复、重载补折、HTTP / SSE 路由、`Config` schema | 是 |
 | `src/client.js` | **Client 半边**：`conversation.chat.turnTail` 尾注渲染（SSE 状态驱动等待态、竖线旁白、宿主 `Tooltip`）、`conversation.input.dock` 提前订阅会话并上报界面语言（联动 `locale/change`）、`settings.section` 设置卡（风格 / 语言提示词预览、高级选项）、生成记录面板；内置 `zh` / `en` UI 词典 | 是 |
 | `src/quip-lib.js` | **素材纯逻辑**：事件折叠、5 条规则密钥脱敏（幂等、不误杀普通标识符与纯整数）、中英双语素材渲染 | 是 |
-| `src/styles.js` | **风格与语言工具**：4 套内置风格的中 / 英预设与兜底池、中性兜底池、双语公共输出规则、跳过哨兵识别、输出语言解析 | 是 |
+| `src/styles.js` | **风格与语言工具**：5 套内置风格（大肥鱼 / 俏皮弹幕 / 毒舌自嘲 / 旁白解说 / 冷静复盘）的中 / 英预设与兜底池、中性兜底池、双语公共输出规则、跳过哨兵识别、输出语言解析 | 是 |
 | `locale/zh.json` / `locale/en.json` | 插件市场元信息（`meta.title` / `meta.description` / `meta.detail`） | 是 |
 | `cordis.patch.yml` | Bundle patch，向 profile 插入 `{ id: quip, name: '@yulaiz/dsh-quip' }` | 是 |
 | `package.json` | `@yulaiz/dsh-quip` 包定义与 `dsh.client` 注入目标；唯一运行时依赖 `@deepseek-ai/schemastery` | 是 |
@@ -124,7 +124,7 @@ DSH 要求会话日志 `seq === 行号 - 1` 严格连续，且 `.jsonl.zstd` 为
 | `maxChars` / `includeReasoning` / `includeRecentContext` / `fallbackEnabled` / `writeSessionLog` / `redacted` | 当次生成生效的配置快照（`writeSessionLog === false` 的记录在冷读时由插件回读恢复；旧记录可省略 `includeRecentContext`） |
 | `pluginVersion` / `hostVersion` | 插件版本与宿主版本（来自 `DSH_CLIENT_VERSION`） |
 | `material` / `systemPrompt` | 发送给模型的完整素材与系统提示词 |
-| `text` / `rawText` / `reasoningText` | 最终展示文本、模型原始输出（未 `trim`）、俏皮话模型自身思考全文 |
+| `text` / `rawText` / `reasoningText` | 最终展示文本、模型原始输出（未 `trim`）、碎碎念模型自身思考全文 |
 | `outcome` / `source` | 模型调用结局（`ok` / `empty` / `timeout` / `aborted` / `error` / `skip` / `no-provider`）与最终文本来源（`model` / `fallback` / `skip` / `no-provider` / `error`） |
 | `usage` / `durationMs` / `chunks` / `timing` | 原样 token 用量、总耗时、chunk 数、6 段耗时明细（`routeMs` / `rebuildMs` / `firstChunkMs` / `firstTextMs` / `streamMs` / `persistMs`） |
 | `finishKind` / `failure` / `replayState` / `timedOut` / `timeoutMs` / `turnReason` / `error` | 结束原因、结构化失败事实（含 `session-disposed`）、provider 回放元数据、超时标志与阈值、轮次结束原因、错误摘要 |
@@ -137,8 +137,8 @@ DSH 要求会话日志 `seq === 行号 - 1` 严格连续，且 `.jsonl.zstd` 为
 |---|---|---|
 | `GET /api/quip/v1/health` | 匿名 | 版本与持久化诊断（含 `persistence.enabled` 与 `persistence.ok`；关闭写入时 `enabled` 为 `false`、`ok` 为 `true`；开启后 `writerLabel: 'host-probed'` 且 `instanceMatch: 'match'` 表示正常，首次写入前为 `pending`） |
 | `GET /api/quip/v1/status` | 匿名 | 当前 `config`、`providers`、`styles`、`outputLanguages`、`autoLanguage`、`stylePrompts`、`stylePromptsByLang`、`outputRules`、`outputRulesByLang`、`outputRulesAutoByLang`、`defaults`、`sessions`、`sessionModels`、`dataDir`（目录 realpath）。无 DSH 语言偏好时可用 `?uiLanguage=zh\|en` 为本次响应提供自动预览语言 |
-| `GET /api/quip/v1/quips?session=<id>` | 需认证 | 会话俏皮话列表（冷读合并会话日志与本机 `generations/` 记录）与 `watch: { enabled, subagent, includeInterrupted, generating }`。可选 `uiLanguage=zh\|en` 在 DSH 未显式设置语言偏好时按会话隔离保存供 `auto` 使用 |
-| `GET /api/quip/v1/watch?session=<id>` | 需认证 | SSE 增量推送：俏皮话帧（record `data` + `text`/`source`/`time`）与状态帧 `{ state: 'generating' \| 'done', turn }` |
+| `GET /api/quip/v1/quips?session=<id>` | 需认证 | 会话碎碎念列表（冷读合并会话日志与本机 `generations/` 记录）与 `watch: { enabled, subagent, includeInterrupted, generating }`。可选 `uiLanguage=zh\|en` 在 DSH 未显式设置语言偏好时按会话隔离保存供 `auto` 使用 |
+| `GET /api/quip/v1/watch?session=<id>` | 需认证 | SSE 增量推送：碎碎念帧（record `data` + `text`/`source`/`time`）与状态帧 `{ state: 'generating' \| 'done', turn }` |
 | `GET /api/quip/v1/generations` | 需认证 | `?limit=` 取最近记录列表（上限 500，裁剪大字段改带 `*Chars` 字数）；`?session=<id>&ts=<ms>` 取单条完整记录 |
 | `POST /api/quip/v1/config` | 需认证 | 校验并写回插件配置 |
 
@@ -148,4 +148,4 @@ DSH 要求会话日志 `seq === 行号 - 1` 严格连续，且 `.jsonl.zstd` 为
 
 - 最低要求 DeepSeek Harness `0.2.0-rc.1`（以 `engines.dsh` 为准）。
 - **写入器探测原理**：DSH 的 `appendPluginRecord` 通过 `Session` 私有方法写入，V8 私有方法品牌检查绑定到宿主加载的那份 `dsh-session` 类定义。插件对宿主 Session 实例调 `session.append(null)` 触发无副作用 `TypeError`，通过 `Error.prepareStackTrace` 获取宿主 `dsh-session` 模块 URL 并 `import()` 命中同一模块缓存。
-- 若未来 DSH 变更 `Session` 内部结构导致探测失效，俏皮话仍可正常生成并实时展示，但不会写入会话日志；可通过 `/api/quip/v1/health` 的 `persistence` 字段诊断。
+- 若未来 DSH 变更 `Session` 内部结构导致探测失效，碎碎念仍可正常生成并实时展示，但不会写入会话日志；可通过 `/api/quip/v1/health` 的 `persistence` 字段诊断。
