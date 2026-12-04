@@ -172,6 +172,7 @@ let defaultsMock = {
 }
 // 状态驱动等待态的 watch 夹具：按 session 前缀 s-(gen|sub|…) 的 /quips 响应返回它
 let watchQuips = []
+let pendingSettledRead
 let watchFixture = { enabled: true, subagent: false, includeInterrupted: true, generating: [] }
 
 globalThis.fetch = dom.window.fetch = async (url, init) => {
@@ -244,6 +245,10 @@ globalThis.fetch = dom.window.fetch = async (url, init) => {
     // 计数进 fetchCalls（现有断言都按 /generations 过滤，不受影响）：
     // SSE onopen 补拉全量的测试要数 /quips 的请求次数
     fetchCalls.push(target)
+    if (target.includes('/quips?session=s-settled&') && pendingSettledRead !== undefined) {
+      const snapshot = pendingSettledRead
+      return { ok: true, json: () => snapshot }
+    }
     // s-empty / s-stale：该轮没有俏皮话、响应不带 watch（旧版 host 形态，等待态回退时间窗）
     if (/session=s-(empty|stale)/.test(target)) {
       return { ok: true, json: async () => ({ quips: [] }) }
@@ -1235,6 +1240,7 @@ assert.notEqual(tailEntry.options.id, settingsEntry.options.id, 'tail and settin
   const container = document.createElement('div')
   document.body.appendChild(container)
   const root = createRoot(container)
+  const staleRead = Promise.withResolvers()
   try {
     // 刚结束 0.5 秒：正常时间窗内没有 done 帧会显示占位
     const tailFor = (turn) => container.querySelector(`[data-quip-turn="${turn}"]`)
@@ -1269,17 +1275,36 @@ assert.notEqual(tailEntry.options.id, settingsEntry.options.id, 'tail and settin
     assert.match(tailFor(12).textContent, /旧分支第十二轮/)
     assert.equal(tailFor(13)?.hasAttribute('data-quip-waiting'), true, 'older turn waits only while pending')
 
+    pendingSettledRead = staleRead.promise
+    const readsBefore = fetchCalls.length
+    await actFn(async () => { es.onopen?.() })
+    assert.equal(fetchCalls.length, readsBefore + 1, 'reconnect has a refresh awaiting its response')
     await actFn(async () => { es.emit({ state: 'rewind', turn: 11 }) })
     assert.match(tailFor(10).textContent, /回退点之前的尾注/)
     assert.doesNotMatch(container.textContent, /旧分支第十[一二]轮/)
     assert.equal(tailFor(11)?.hasAttribute('data-quip-waiting'), true, 'rewind clears the settled state at the rewind point')
     assert.equal(tailFor(12)?.hasAttribute('data-quip-waiting'), true, 'rewind clears the next turn’s settled state')
     assert.equal(tailFor(13), null, 'rewind clears the later turn’s pending state')
+    await actFn(async () => {
+      staleRead.resolve({
+        quips: [{ turn: 11, text: '刷新响应里的旧尾注' }],
+        watch: watchFixture,
+      })
+    })
+    assert.doesNotMatch(container.textContent, /刷新响应里的旧尾注/)
+    assert.match(tailFor(10).textContent, /回退点之前的尾注/, 'rewind invalidates the pending refresh snapshot')
     await actFn(async () => { es.emit({ state: 'done', turn: 11 }) })
     assert.equal(tailFor(11), null)
     await actFn(async () => { es.emit({ state: 'generating', turn: 11 }) })
     assert.equal(tailFor(11)?.hasAttribute('data-quip-waiting'), true, 'same-turn generation clears the earlier done state')
+    await actFn(async () => { es.emit({ turn: 11, text: '这一轮已有尾注' }) })
+    assert.match(tailFor(11).textContent, /这一轮已有尾注/)
+    await actFn(async () => { es.emit({ state: 'generating', turn: 11 }) })
+    assert.doesNotMatch(container.textContent, /这一轮已有尾注/)
+    assert.equal(tailFor(11)?.hasAttribute('data-quip-waiting'), true, 'generating replaces an existing tail immediately')
   } finally {
+    pendingSettledRead = undefined
+    staleRead.resolve({ quips: [] })
     await actFn(async () => root.unmount())
     container.remove()
     watchFixture = { enabled: true, subagent: false, includeInterrupted: true, generating: [] }

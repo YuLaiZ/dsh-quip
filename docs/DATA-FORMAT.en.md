@@ -166,7 +166,7 @@ With session log writing enabled, `persistence.ok` is true once the writer is re
 
 ## 4. Writer Probing & Compatibility
 
-- Minimum Node.js version is `22.15.0` (see `engines.node`).
+- The plugin follows the DSH host’s Node.js requirements. The repository maintenance scripts in `scripts/` use built-in zstd and require Node.js `22.15.0` or later.
 - Minimum DSH version: `0.2.0-rc.1` (see `engines.dsh`).
 - **How persistence works**: DSH's `appendPluginRecord` accesses private `#` fields on `Session`, so V8 brand checks bind to the exact `dsh-session` module instance loaded by the host process. The plugin calls `session.append(null)` to trigger a harmless `TypeError`, extracts the host `dsh-session` module URL via `Error.prepareStackTrace`, and `import()`s that exact URL to hit the host's module cache.
 - If a future DSH change alters `Session` internals and breaks probing, quip generation and live UI rendering continue to work, while session log persistence is skipped; check `/api/quip/v1/health` (`persistence`) to diagnose.

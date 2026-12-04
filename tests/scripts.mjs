@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import fs, { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import fs, { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { syncBuiltinESMExports } from 'node:module'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { constants, zstdCompressSync, zstdDecompressSync } from 'node:zlib'
+import { collectLogs } from '../scripts/maintenance-files.mjs'
 import { purgeLog } from '../scripts/purge-legacy-records.mjs'
 import { headerFrameOk, inspect, repairLog, repack, scanFrames } from '../scripts/repair-zstd-frames.mjs'
 import { hasUserMessage, restoreMembership } from '../scripts/restore-workspace-membership.mjs'
@@ -179,6 +180,13 @@ const testPurgeFailures = (home) => {
     if (mode === '--dry-run') assert.deepEqual(readFileSync(goodFile), original)
     else assertTwoFrames(readFileSync(goodFile), header, userEvent + purgedEvent + currentEvent)
   }
+
+  const malformed = framed(header, userEvent + legacyEvent + '{"seq":\n')
+  writeFixture(badFile, malformed)
+  assert.throws(() => purgeLog(badFile), /invalid JSON at line 4 \(seq 2\)/)
+  const { stderr } = runCliExpectFail(home, 'purge-legacy-records', '--apply')
+  assert.match(stderr, /session-bad.*invalid JSON at line 4 \(seq 2\)/)
+  assert.deepEqual(readFileSync(badFile), malformed)
 }
 
 const testRepair = (home) => {
@@ -220,7 +228,10 @@ const testRepair = (home) => {
 const testRestore = (home) => {
   const workspace = join(home, 'workspace')
   mkdirSync(workspace, { recursive: true })
-  const header = headerFor(workspace)
+  const alias = join(home, 'workspace-link')
+  symlinkSync(workspace, alias, 'junction')
+  const storedPath = alias + '/'
+  const header = headerFor(workspace + '/')
   const fakeUser = jsonLine({ type: 'user/message', data: { source: { kind: 'agent' }, nested: { kind: 'user' } } })
   assert.ok(hasUserMessage(userEvent))
   assert.ok(hasUserMessage(jsonLine({ type: 'user/message', data: userData })))
@@ -228,11 +239,11 @@ const testRestore = (home) => {
   assert.equal(hasUserMessage(jsonLine({ data: { type: 'user/message', ...userData } })), false)
 
   const storage = join(home, 'storages', 'workspace.json')
-  const opts = { storage, sessionsRoot: join(home, 'sessions'), onlyWorkspace: workspace }
+  const opts = { storage, sessionsRoot: join(home, 'sessions'), onlyWorkspace: workspace + '/' }
   const document = {
     unit: { name: 'workspace' },
     tables: { workspaces: {
-      main: { path: workspace, sessionIds: ['session-accounted'] },
+      main: { path: storedPath, sessionIds: ['session-accounted'] },
       other: { path: '/fixture/other', sessionIds: [] },
     } },
     global: { archivedSessionIds: ['session-archived'] },
@@ -240,7 +251,7 @@ const testRestore = (home) => {
   const before = jsonLine(document)
   writeFixture(storage, before)
   for (const id of ['session-missing', 'session-accounted', 'session-archived', 'agent-child']) {
-    writeFixture(sessionFile(home, id), framed(header, userEvent))
+    writeFixture(sessionFile(home, id), framed(id === 'session-archived' ? headerFor(alias) : header, userEvent))
   }
   writeFixture(sessionFile(home, 'session-empty'), framed(header))
   writeFixture(sessionFile(home, 'session-other'), framed(headerFor('/fixture/other'), userEvent))
@@ -250,14 +261,14 @@ const testRestore = (home) => {
     scanned: 6, orphaned: 4, emptyShells: 1, archivedRestored: 1, needsRepair: 0, unresolved: [],
   })
   assert.deepEqual(new Set(assignments.map(({ sessionId, path }) => {
-    assert.equal(path, workspace)
+    assert.equal(path, storedPath)
     return sessionId
   })), new Set(['session-archived', 'session-missing']))
-  assert.match(runCli(home, 'restore-workspace-membership', '--only-workspace', workspace), /2 would restore \(1 archived\)/)
+  assert.match(runCli(home, 'restore-workspace-membership', '--only-workspace', workspace + '/'), /2 would restore \(1 archived\)/)
   assert.equal(readFileSync(storage, 'utf8'), before)
   assertRenameFailureCleans(storage, '.restore-tmp', () => restoreMembership({ ...opts, dryRun: false }))
 
-  assert.match(runCli(home, 'restore-workspace-membership', '--apply', '--only-workspace', workspace), /2 restored \(1 archived\)/)
+  assert.match(runCli(home, 'restore-workspace-membership', '--apply', '--only-workspace', alias), /2 restored \(1 archived\)/)
   const backupRoot = join(home, 'workspace-restore-backup')
   const [timestamp] = readdirSync(backupRoot)
   assert.equal(readFileSync(join(backupRoot, timestamp, 'workspace.json.before-restore'), 'utf8'), before)
@@ -271,6 +282,20 @@ const testRestore = (home) => {
   assert.deepEqual(after, document)
   assert.deepEqual(restoreMembership(opts).assignments, [])
   assert.ok(!existsSync(storage + '.restore-tmp'))
+
+  // 已不存在的目录在账本与会话日志尾斜杠不一致时同样归一化匹配
+  const goneStorage = join(home, 'storages', 'workspace-gone.json')
+  writeFixture(goneStorage, jsonLine({
+    unit: { name: 'workspace' },
+    tables: { workspaces: { gone: { path: '/fixture/gone-dir/', sessionIds: [] } } },
+  }))
+  const goneSessions = join(home, 'sessions-gone')
+  writeFixture(join(goneSessions, 'bucket', 'session-gone', 'session.v4.jsonl.zstd'), framed(headerFor('/fixture/gone-dir'), userEvent))
+  const goneReport = restoreMembership({ storage: goneStorage, sessionsRoot: goneSessions })
+  assert.deepEqual(goneReport.unresolved, [])
+  assert.deepEqual(goneReport.assignments.map(({ sessionId, path }) => ({ sessionId, path })), [
+    { sessionId: 'session-gone', path: '/fixture/gone-dir/' },
+  ])
 }
 
 const testRestoreFailure = (home) => {
@@ -338,6 +363,10 @@ try {
   testRestore(join(root, 'restore'))
   testRestoreFailure(join(root, 'restore-failure'))
   testInvalidPaths(join(root, 'invalid-paths'))
+  const plainFile = join(root, 'not-a-log-directory')
+  writeFileSync(plainFile, '')
+  assert.deepEqual(collectLogs(join(root, 'missing-log-directory')), [])
+  assert.throws(() => collectLogs(plainFile), { code: 'ENOTDIR' })
 } finally {
   rmSync(root, { recursive: true, force: true })
 }

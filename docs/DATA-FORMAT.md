@@ -166,7 +166,7 @@ DSH 要求会话日志 `seq === 行号 - 1` 严格连续，且 `.jsonl.zstd` 为
 
 ## 4. 写入器探测与兼容性
 
-- 最低要求 Node.js `22.15.0`（以 `engines.node` 为准）。
+- 插件运行所需的 Node.js 版本跟随 DSH 宿主。仓库内 `scripts/` 运维脚本使用内置 zstd，需 Node.js `22.15.0` 或更高版本。
 - 最低要求 DeepSeek Harness `0.2.0-rc.1`（以 `engines.dsh` 为准）。
 - **写入器探测原理**：DSH 的 `appendPluginRecord` 通过 `Session` 私有方法写入，V8 私有方法品牌检查绑定到宿主加载的那份 `dsh-session` 类定义。插件对宿主 Session 实例调 `session.append(null)` 触发无副作用 `TypeError`，通过 `Error.prepareStackTrace` 获取宿主 `dsh-session` 模块 URL 并 `import()` 命中同一模块缓存。
 - 若未来 DSH 变更 `Session` 内部结构导致探测失效，碎碎念仍可正常生成并实时展示，但不会写入会话日志；可通过 `/api/quip/v1/health` 的 `persistence` 字段诊断。

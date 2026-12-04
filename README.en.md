@@ -34,9 +34,9 @@ User: Fix the scrollbar on the login page
 
 ### Material redaction
 
-With `redact` enabled, pattern matching covers passwords embedded in connection strings and URLs, credential words in non-final segments of keys, plural and Chinese credential keys, and bracket-index assignments. It also covers common prefixed credentials, authorization values and key blocks, plus long hex or Base64 strings next to credential terms. Standalone 40-digit hex SHAs, ordinary paths, and integer-only token counts are preserved.
+With `redact` enabled, pattern matching covers passwords embedded in connection strings and URLs, credential words in non-final segments of keys, plural and Chinese credential keys, and bracket-index assignments. It also covers common prefixed credentials, authorization values and key blocks, plus long hex or Base64 strings next to credential terms. Values under `auth` / `*_auth` (except common auth scheme/mode names such as `none`, `basic`, or `login`) and credential-related `*_header` keys (except HTTP header names such as `Set-Cookie`, `x-api-key`, or `WWW-Authenticate`), as well as slash-prefixed values under password, secret, and similar keys, are redacted. The patterns preserve file path fields, recognizable local paths under token or credential keys, standalone 40-digit hex SHAs, integer-only token counts, and ordinary lowercase or title-case words following standalone Basic or Bearer.
 
-The matcher does not decode or parse input. An unquoted multiword value may be redacted only up to its first word. Bare values starting with non-ASCII characters, Markdown tables, and multiline YAML may escape detection.
+The matcher does not decode or parse input. An unquoted multiword value may be redacted only up to its first word. Bare values starting with non-ASCII characters, Markdown tables, and multiline YAML may escape detection; auth scheme names or directories outside the built-in lists may be over-redacted, while letter-only header-shaped tokens and colon-containing `Basic` / `Bearer` values remain known boundaries of pattern matching.
 
 ---
 

@@ -15,38 +15,52 @@ import { COMMON_PROMPTS } from './styles.js'
 /** key 只有紧邻凭据限定词才敏感，保留 cacheKey 等普通键。 */
 const KEY_QUALIFIERS = new Set(['api', 'access', 'auth', 'secret', 'private', 'signing', 'encryption', 'license'])
 const CREDENTIAL_WORDS = new Set(['token', 'secret', 'password', 'passwd', 'authorization', 'credential', 'cookie'])
+const PATH_COMPATIBLE_CREDENTIALS = new Set(['token', 'credential'])
 const CHINESE_CREDENTIAL_KEY = /^(?:密码|密钥|口令|令牌|私钥|凭据)$/
 const COMPOUND_CREDENTIAL = /(?:token|secret|password|passwd|authorization|credential|cookie)$/
-const METADATA_SUFFIX = /^(?:count|size|len|length|max|min|ttl|timeout|days|limit|enabled|cache|type|name|header|prefix|file|path|dir)$/
-const LOCAL_FILE_PATH = /^(?:\.{1,2}[/\\]|~\/|[A-Za-z]:[/\\]|\/(?!\/)[^/\r\n]+\/)/
+const METADATA_SUFFIX = /^(?:count|size|len|length|max|min|ttl|timeout|days|limit|enabled|cache|type|name|prefix|file|path|dir)$/
+const LOCAL_FILE_PATH = /^(?:\.{1,2}[/\\]|~\/|[A-Za-z]:[/\\]|\/(?:home|Users|var|etc|tmp|opt|usr|root|private|srv|app|data|workspace|mnt|secrets|run)\/)/
+const HTTP_HEADER_NAME = /^(?:authorization|Authorization|AUTHORIZATION|cookie|Cookie|COOKIE|(?:x|set|www|proxy|sec)(?:-[a-z]{1,16}){1,4}|(?:X|[A-Z]{2,16}|[A-Z][a-z]{1,15})(?:-(?:[A-Z]{2,16}|[A-Z][a-z]{1,15})){1,4})$/
+const AUTH_MODES = new Set([
+  'none', 'off', 'on', 'auto', 'enabled', 'disabled', 'required', 'optional', 'anonymous', 'public', 'private',
+  'basic', 'bearer', 'digest', 'token', 'jwt', 'oauth', 'oauth2', 'oidc', 'saml', 'apikey', 'api_key', 'api-key',
+  'login', 'plain', 'ntlm', 'negotiate', 'kerberos', 'mtls', 'cert', 'pam', 'ldap', 'trust', 'peer', 'ident',
+  'md5', 'sha256', 'cram-md5', 'scram-sha-256', 'scram-sha-512',
+])
 
 function isSensitiveKey(key, value) {
   const literal = value.replace(/^(["'`])([\s\S]*)\1$/, '$2')
-  if (/^(?:true|false|yes|no|null|undefined)$/i.test(literal) || LOCAL_FILE_PATH.test(literal)) return false
+  if (/^(?:true|false|yes|no|null|undefined)$/i.test(literal)) return false
   const parts = key.replace(/([a-z0-9])([A-Z])/g, '$1 $2')
     .replace(/([A-Z]+)([A-Z][a-z])/g, '$1 $2')
     .toLowerCase()
     .split(/[_-]+|\s+/)
     .map((part) => part.replace(/(key|token|secret|password|passwd|authorization|credential|cookie)s$/, '$1'))
-  if (METADATA_SUFFIX.test(parts.at(-1))) return false
+  const suffix = parts.at(-1)
+  if (METADATA_SUFFIX.test(suffix)) return false
+  if (suffix === 'header' && HTTP_HEADER_NAME.test(literal)) return false
   if (/^cookies$/i.test(key) && /^\d{1,3}$/.test(literal)) return false
   if (CHINESE_CREDENTIAL_KEY.test(key)) return true
-  let hasToken = false
+  if (suffix === 'auth') return !AUTH_MODES.has(literal.toLowerCase())
+  if (suffix === 'header' && parts.includes('auth')) return true
+  let credentialKey = false
   for (const [index, part] of parts.entries()) {
     if ((part === 'key' && KEY_QUALIFIERS.has(parts[index - 1]))
       || (part.endsWith('key') && KEY_QUALIFIERS.has(part.slice(0, -3)))) return true
     const credential = CREDENTIAL_WORDS.has(part) ? part : COMPOUND_CREDENTIAL.exec(part)?.[0]
-    if (credential === 'token') hasToken = true
-    else if (credential !== undefined) return true
+    if (credential === undefined) continue
+    if (suffix === 'header' || !PATH_COMPATIBLE_CREDENTIALS.has(credential)) return true
+    if (credential === 'credential' || !/^\d+$/.test(literal)) credentialKey = true
   }
-  return hasToken && !/^\d+$/.test(literal)
+  return credentialKey && !LOCAL_FILE_PATH.test(literal)
 }
 
+const TITLE_CASE_WORD = /^[A-Z][a-z]+$/
 const hasCredentialCharacters = (value) => /[^A-Za-z]/.test(value) || (/[a-z]/.test(value) && /[A-Z]/.test(value))
 
 function isBasicCredential(value) {
-  if (/^[a-z]+$/.test(value)) return false
-  if (value.endsWith('=') || (value.length >= 12 && hasCredentialCharacters(value))) return true
+  if (/^[a-z]+$/.test(value) || TITLE_CASE_WORD.test(value)) return false
+  if (value.endsWith('=') || (value.length >= 12 && /[^A-Z]/.test(value))) return true
   // 短凭据也可能有效，例如 dTpw 解码为 u:p。
   return /^[^:\x00-\x1f\x7f]*:[^\x00-\x1f\x7f]*$/.test(Buffer.from(value, 'base64').toString('latin1'))
 }
@@ -57,7 +71,7 @@ function isBasicCredential(value) {
  * 引号值支持单行闭合与反斜杠转义。裸值遇空白、标点或非 ASCII 即停止，
  * 因此无引号的多词值只处理首段，非 ASCII 开头的裸值、Markdown 表格及 YAML 多行值
  * 也可能无法识别。长十六进制与 base64 需邻接凭据词，独立的 40 位十六进制 SHA 放过；
- * 含斜杠的无标签长串及上下文中以斜杠开头的绝对路径保留。替换结果可重复脱敏。
+ * 保留文件路径字段和 token / credential 键下有明确路径特征的值。替换结果可重复脱敏。
  * @param {string} text - 原文。
  * @returns {string}
  */
@@ -67,7 +81,7 @@ export function redactSecrets(text) {
   let copied = 0
   // 同一次扫描优先匹配 URL userinfo，避免把用户名误当作凭据键并吞掉主机。
   // 非凭据键只跳过键本身，让 URL 查询串等值内部的键仍可匹配。
-  const credentials = /(\b[A-Za-z][A-Za-z0-9+.-]*:\/\/[^:/@?#\s"'<>]*:)(?:\[redacted\]|[^/?#\s"'<>]*)(@)|(\b[A-Za-z0-9][A-Za-z0-9_-]*|密码|密钥|口令|令牌|私钥|凭据)([ \t]*(?:["'][ \t]*\]?[ \t]*)?[=:：][ \t]*)("(?:[^"\\\r\n]|\\.)*"|'(?:[^'\\\r\n]|\\.)*'|`(?:[^`\\\r\n]|\\.)*`|["'`][^\s"'`,;&|)\]}\u0080-\uFFFF]+|(?:[Bb]earer|[Bb]asic)[ \t]+[^\s"'`,;&|)\]}\u0080-\uFFFF]+|[^\s"'`,;&|)\]}\u0080-\uFFFF]+)/gi
+  const credentials = /(\b[A-Za-z][A-Za-z0-9+.-]*:\/\/[^:/@?#\s"'<>]*:)(?:\[redacted\]|[^/?#\s"'<>]*)(@)|(\b[A-Za-z0-9][A-Za-z0-9_-]*|密码|密钥|口令|令牌|私钥|凭据)([ \t]*(?:["'][ \t]*\]?[ \t]*)?[=:：][ \t]*)("(?:[^"\\\r\n]|\\.)*"|'(?:[^'\\\r\n]|\\.)*'|`(?:[^`\\\r\n]|\\.)*`|["'`][^\s"'`,;&|)\]}\u0080-\uFFFF]+|(?:[Bb]earer|[Bb]asic)[ \t]+(?![^\s"'`,;&|)\]}:：\u0080-\uFFFF]+[:：])[^\s"'`,;&|)\]}\u0080-\uFFFF]+|[^\s"'`,;&|)\]}\u0080-\uFFFF]+)/gi
   let match
   while ((match = credentials.exec(text)) !== null) {
     const [, userinfo, at, key, separator, value] = match
@@ -89,7 +103,10 @@ export function redactSecrets(text) {
     .replace(/\b((?:ssh-(?:rsa|dss|ed25519)|ecdsa-sha2-nistp(?:256|384|521)))[ \t]+[A-Za-z0-9+/]{16,}={0,2}/g, '$1 [redacted]')
     .replace(/\b(?:(?:(?:sk|pk|rk|ghp|gho|ghu|ghs|ghr|xox[baprs])[_-]|github_pat_)[A-Za-z0-9_-]{16,}|AKIA[A-Z0-9]{16}|AIza[A-Za-z0-9_-]{16,}|eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*)\b/g, '[redacted]')
     .replace(/\b(Bearer[ \t]+)([A-Za-z0-9._~+/-]{8,}={0,2})(?![A-Za-z0-9._~+/=-]|[ \t]*[:：])/gi,
-      (whole, scheme, value) => hasCredentialCharacters(value.replace(/\.+$/, '')) ? scheme + '[redacted]' : whole)
+      (whole, scheme, value) => {
+        const word = value.replace(/\.+$/, '')
+        return !TITLE_CASE_WORD.test(word) && hasCredentialCharacters(word) ? scheme + '[redacted]' : whole
+      })
     .replace(/\b(Basic[ \t]+)((?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{4}|[A-Za-z0-9+/]{3}=|[A-Za-z0-9+/]{2}==))(?![A-Za-z0-9+/=])/gi,
       (whole, scheme, value) => isBasicCredential(value) ? scheme + '[redacted]' : whole)
     .replace(/(?<![\w-])((?:key|tokens?|secrets?|auth|passwords?|credentials?|apikey|sign)(?:[ \t]*[:=：][ \t]*|[ \t]+))([A-Za-z0-9+][A-Za-z0-9+/]{31,}={0,2})(?![\w+/=.-])/gi,

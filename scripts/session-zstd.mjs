@@ -84,7 +84,13 @@ export const validateSessionPlaintext = (plaintext) => {
   const lines = plaintext.subarray(headerEnd).toString('utf8').split('\n')
   if (lines.at(-1) === '') lines.pop()
   for (const [index, line] of lines.entries()) {
-    const seq = JSON.parse(line)?.seq
+    let event
+    try {
+      event = JSON.parse(line)
+    } catch (error) {
+      throw new Error(`invalid JSON at line ${index + 2} (seq ${index}): ${error.message}`, { cause: error })
+    }
+    const seq = event?.seq
     if (seq !== index) throw new Error(`seq not contiguous at line ${index + 2} (seq ${seq})`)
   }
   return headerEnd

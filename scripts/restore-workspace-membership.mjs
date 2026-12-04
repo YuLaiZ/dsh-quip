@@ -18,7 +18,7 @@
  *
  * 写回前会把原 workspace.json 备份到 ~/.dsh/workspace-restore-backup/<时间戳>/。
  */
-import { readFileSync } from 'node:fs'
+import { readFileSync, realpathSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { basename, dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -41,6 +41,24 @@ export const readSummary = (file) => {
   return { header, hasUserMessage: hasUserMessage(events.toString('utf8')) }
 }
 
+const trimTrailingSeparators = (path) => {
+  const trimmed = path.replace(/[\\/]+$/, '')
+  if (trimmed === '') return path[0]
+  if (/^[A-Za-z]:$/.test(trimmed)) return trimmed + path[trimmed.length]
+  return trimmed
+}
+
+/** realpathSync 同时消解符号链接和尾斜杠；已移走的目录同样去掉尾斜杠后再匹配。 */
+const workspacePath = (path) => {
+  if (typeof path !== 'string' || path === '') return path
+  try {
+    return realpathSync(path)
+  } catch (error) {
+    if (error.code !== 'ENOENT' && error.code !== 'ENOTDIR') throw error
+    return trimTrailingSeparators(path)
+  }
+}
+
 export const restoreMembership = ({ storage, sessionsRoot, onlyWorkspace, dryRun = true, backupFile }) => {
   const original = readFileSync(storage)
   const document = JSON.parse(original.toString('utf8'))
@@ -48,11 +66,11 @@ export const restoreMembership = ({ storage, sessionsRoot, onlyWorkspace, dryRun
   const workspaces = document.tables?.workspaces ?? {}
   const archived = new Set(document.global?.archivedSessionIds ?? [])
   const accounted = new Set()
-  // 用账本里所有工作区的原始路径精确匹配 cwd，不检查路径是否仍存在。
+  const selectedPath = workspacePath(onlyWorkspace)
   const byPath = new Map()
   for (const [workspaceId, record] of Object.entries(workspaces)) {
     for (const sessionId of record.sessionIds ?? []) accounted.add(sessionId)
-    byPath.set(record.path, workspaceId)
+    byPath.set(workspacePath(record.path), workspaceId)
   }
 
   const files = collectLogs(sessionsRoot)
@@ -78,13 +96,14 @@ export const restoreMembership = ({ storage, sessionsRoot, onlyWorkspace, dryRun
       emptyShells += 1
       continue
     }
-    const workspaceId = header.cwd === undefined ? undefined : byPath.get(header.cwd)
+    const cwd = workspacePath(header.cwd)
+    const workspaceId = cwd === undefined ? undefined : byPath.get(cwd)
     if (workspaceId === undefined) {
       unresolved.push({ sessionId, reason: `no workspace owns cwd ${JSON.stringify(header.cwd)}` })
       continue
     }
     const record = workspaces[workspaceId]
-    if (onlyWorkspace !== undefined && record.path !== onlyWorkspace) continue
+    if (selectedPath !== undefined && cwd !== selectedPath) continue
     if (!dryRun) {
       record.sessionIds = [...(record.sessionIds ?? []), sessionId]
       record.updatedAt = new Date().toISOString()

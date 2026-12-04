@@ -156,7 +156,7 @@ function validTurn(turn) {
 }
 
 /** 保留有效分支上的回退起点，按轮号升序排列。 */
-function recordRewind(branch, turn, event) {
+export function recordRewind(branch, turn, event) {
   while (branch.rewinds.at(-1)?.turn >= turn) branch.rewinds.pop()
   branch.rewinds.push({ turn, time: event.time, seq: event.seq })
 }

@@ -53,7 +53,7 @@ process.env.QUIP_TIMEOUT_MS = '150'
 process.env.QUIP_DATA_DIR = dataDir
 const {
   apply, pluginRecordOf, isCurrentQuipRecord, textOfRecord, PURGED_RECORD_TYPE,
-  candidateSessionModules, probeHostSessionUrl, resolveSessionWriter, Config,
+  candidateSessionModules, probeHostSessionUrl, resolveSessionWriter, recordRewind, Config,
 } = await import('../src/index.js')
 const fakeSession = await import(pathToFileURL(join(fakeSessionDir, 'lib', 'index.js')).href)
 
@@ -74,6 +74,7 @@ let onStreamStart = null
 const liveSessions = new Map()
 /** readSession 调用计数：证明「不为判断子代理读日志」。 */
 let sessionQueryReads = 0
+const rewindLogFixtures = new Map()
 /** POST /config 走到的编辑函数（fn(current) 的返回值），验证写回路径。 */
 const configEdits = []
 let localePreference = 'zh'
@@ -395,6 +396,7 @@ const modelLiveEvents = [
 /** volatile 夹具的快照 header：测试中途可改，用来验证 dispose 后冷读重新判定（表已清）。 */
 let volatileSubagentHeader = { origin: 'subagent', delegationDepth: 1 }
 function logFixtureOf(id) {
+  if (rewindLogFixtures.has(id)) return rewindLogFixtures.get(id)
   if (id === 'session-rewind-quips') return { events: rewindEvents }
   if (id === 'session-fresh' || id.startsWith('session-regression-')) return { events: [] }
   if (id === 'session-lang-auto') return { events: [], session: { origin: null, delegationDepth: 0 } }
@@ -592,6 +594,11 @@ const postConfig = async (payload) => {
 
 for (const temperature of [0.3, 0.7, 1.1]) {
   assert.deepEqual(validateConfigPatch({ temperature }, config), { temperature })
+  const before = configEdits.length
+  const result = await postConfig({ config: { temperature } })
+  assert.equal(result.status, 200, result.body)
+  assert.equal(configEdits.length, before + 1)
+  assert.equal(configEdits.at(-1).temperature, temperature)
 }
 
 // ---- POST /config 拒绝非对象配置 ----
@@ -1348,7 +1355,7 @@ await wait(500) // > QUIP_TIMEOUT_MS(150) + 余量
 
 // ---- 结束形态按宿主协议判定 ----
 {
-  let seq = 64
+  let seq = 70
   const runTurn = async (turn) => {
     emit({ type: 'turn/start', time: Date.now() - 1000, data: { turn }, seq: seq++ })
     emit({ type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: `第${turn}轮` }] }, seq: seq++ })
@@ -1831,13 +1838,14 @@ const disposeSession = (sess) => {
     if (name === 'session/disposed') listener(sess)
   }
 }
-/** GET /quips 的 watch 概览字段。 */
-const watchOf = async (sessionId) => {
+/** GET /quips 的列表与 watch 概览。 */
+const readQuips = async (sessionId) => {
   const res = makeRes()
   await routes.get('/api/quip/v1/quips').handler({ url: `/api/quip/v1/quips?session=${encodeURIComponent(sessionId)}` }, res)
   assert.equal(res.statusCode, 200)
-  return JSON.parse(res.body).watch
+  return JSON.parse(res.body)
 }
+const watchOf = async (sessionId) => (await readQuips(sessionId)).watch
 /** 一轮完整事件（turn/start → user → assistant → turn/end）。 */
 const emitTurnOn = (sess, turn, userText, reason = 'completed') => {
   emit({ type: 'turn/start', time: Date.now() - 1000, data: { turn }, seq: 9000 + turn }, sess)
@@ -1853,13 +1861,7 @@ const runTurnOn = async (...args) => {
 // ---- 批次 H：保留上限的补读——上限管展示条数，内存只是缓存，不足时回日志补齐 ----
 {
   streamMode = 'ok'
-  /** GET /quips 拿列表。 */
-  const quipsOf = async (sessionId) => {
-    const res = makeRes()
-    await routes.get('/api/quip/v1/quips').handler({ url: `/api/quip/v1/quips?session=${encodeURIComponent(sessionId)}` }, res)
-    assert.equal(res.statusCode, 200)
-    return JSON.parse(res.body).quips
-  }
+  const quipsOf = async (sessionId) => (await readQuips(sessionId)).quips
 
   // 1. 上限 4：首次冷读只留最新的 4 条（截断发生，标记）
   config.historyPerSession = 4
@@ -2188,12 +2190,7 @@ const runTurnOn = async (...args) => {
 // ---- 实时回退：从轮 3 回到轮 2，缓存中仅保留回退点之前的尾注 ----
 {
   const sess = { id: 'session-regression-live-rewind', header: {} }
-  const getTurns = async () => {
-    const res = makeRes()
-    await routes.get('/api/quip/v1/quips').handler({ url: `/api/quip/v1/quips?session=${sess.id}` }, res)
-    assert.equal(res.statusCode, 200)
-    return JSON.parse(res.body).quips.map(({ turn }) => turn)
-  }
+  const getTurns = async () => (await readQuips(sess.id)).quips.map(({ turn }) => turn)
   assert.deepEqual(await getTurns(), [])
   const watcher = attachWatcher(sess.id)
   try {
@@ -2209,6 +2206,180 @@ const runTurnOn = async (...args) => {
     assert.equal(sessionQueryReads, readsBeforeRewind, 'the result comes from the live cache')
   } finally {
     disposeSession(sess)
+  }
+}
+
+// ---- 冷读与实时回退的交界：按测试控制快照和轮次事件 ----
+{
+  const base = Date.now() - 1000
+  const session = (name) => ({ id: 'session-regression-' + name, header: {} })
+  const start = (turn, seq) => ({ type: 'turn/start', time: base + seq, seq, data: { turn } })
+  const user = (seq) => ({ type: 'user/message', time: base + seq, seq,
+    data: { source: { kind: 'user' }, content: [{ type: 'text', text: '补折轮次的发言' }] } })
+  const end = (turn, seq) => ({ type: 'turn/end', time: base + seq, seq, data: { turn, reason: { kind: 'completed' } } })
+  const record = (turn, seq, text) => ({ type: 'plugin:dsh-quip/quip', time: base + seq, seq, ignorable: true,
+    data: { ...currentRecord(turn, 1, 'model', text), after: { turnEndSeq: seq - 1 } } })
+  const turns = async (sess) => (await readQuips(sess.id)).quips.map(({ turn }) => turn)
+  const endAndWaitForStream = async (sess, turn, seq) => {
+    const { promise, resolve, reject } = Promise.withResolvers()
+    onStreamStart = resolve
+    const timer = setTimeout(() => reject(new Error(`no model stream for ${sess.id} turn ${turn}`)), 1000)
+    try {
+      emit(end(turn, seq), sess)
+      const call = await promise
+      assert.equal(call.sessionId, sess.id)
+      return call
+    } finally {
+      clearTimeout(timer)
+      onStreamStart = null
+    }
+  }
+  const close = (sess) => {
+    disposeSession(sess)
+    rewindLogFixtures.delete(sess.id)
+    liveSessions.delete(sess.id)
+  }
+
+  // 重载后只有 /quips 恢复的缓存，高轮次尚未出现在实时分支里。
+  {
+    const sess = session('rewind-cold-cache')
+    rewindLogFixtures.set(sess.id, { events: [record(1, 10, '保留轮次'), record(5, 20, '缓存的旧轮次')] })
+    try {
+      assert.deepEqual(await turns(sess), [1, 5])
+      const watcher = attachWatcher(sess.id)
+      emit(start(2, 30), sess)
+      assert.deepEqual(dataFramesOf(watcher), [{ state: 'rewind', turn: 2 }], 'the cold cache alone triggers rewind')
+      assert.deepEqual(await turns(sess), [1], 'rewind trims the existing cold cache')
+    } finally {
+      close(sess)
+    }
+  }
+
+  // 直接从 turn/end 补折启动任务，尚无实时分支，也未请求 /quips。
+  {
+    const sess = session('rewind-in-flight')
+    rewindLogFixtures.set(sess.id, { events: [start(5, 10), user(11)] })
+    const watcher = attachWatcher(sess.id)
+    streamMode = 'hang'
+    try {
+      const call = await endAndWaitForStream(sess, 5, 12)
+      assert.equal(call.signal.aborted, false)
+      emit(start(2, 20), sess)
+      assert.deepEqual(dataFramesOf(watcher), [{ state: 'generating', turn: 5 }, { state: 'rewind', turn: 2 }],
+        'the in-flight task alone triggers rewind')
+      assert.equal(call.signal.aborted, true)
+      await drain()
+      assert.equal((await fullTraceOf(5, sess.id)).failure?.code, 'turn-rewound')
+    } finally {
+      close(sess)
+      streamMode = 'ok'
+    }
+  }
+
+  // 两次回退使较高的边界出栈，旧分支迟到的结束事件仍不能生成。
+  {
+    const sess = session('rewind-twice')
+    const watcher = attachWatcher(sess.id)
+    const branch = { rewinds: [] }
+    try {
+      assert.deepEqual(await turns(sess), [])
+      emit(start(5, 10), sess)
+      const first = start(3, 20)
+      const second = start(1, 30)
+      for (const event of [first, second]) {
+        emit(event, sess)
+        recordRewind(branch, event.data.turn, event)
+      }
+      assert.deepEqual(dataFramesOf(watcher), [{ state: 'rewind', turn: 3 }, { state: 'rewind', turn: 1 }])
+      // 外部读回看不见这条冗余边界，因为最新边界会先命中。直接验证栈的内容。
+      assert.deepEqual(branch.rewinds, [{ turn: 1, time: second.time, seq: second.seq }])
+      emit(start(2, 40), sess)
+      emit(user(41), sess)
+      const before = generatedCalls.length
+      emit(end(2, 29), sess)
+      await drain()
+      assert.equal(generatedCalls.length, before, 'a delayed end from the discarded branch cannot generate')
+
+      // 旧 turn/end 已消费折叠态，新分支的 turn/end 从日志补折。
+      rewindLogFixtures.set(sess.id, { events: [start(2, 40), user(41)] })
+      emit(end(2, 42), sess)
+      await drain()
+      emit(start(3, 50), sess)
+      emit(user(51), sess)
+      emit(end(3, 52), sess)
+      await drain()
+      assert.deepEqual(await turns(sess), [2, 3], 'new turns survive successive rewinds')
+    } finally {
+      close(sess)
+    }
+  }
+
+  // /quips 已开始读旧日志，实时回退发生后才收到旧快照。
+  {
+    const sess = session('rewind-during-read')
+    const snapshot = Promise.withResolvers()
+    rewindLogFixtures.set(sess.id, snapshot.promise)
+    try {
+      emit(start(5, 20), sess)
+      const before = sessionQueryReads
+      const pending = turns(sess)
+      assert.equal(sessionQueryReads, before + 1)
+      emit(start(2, 30), sess)
+      snapshot.resolve({ events: [
+        record(1, 10, '保留轮次'), record(2, 15, '回退点的旧尾注'), record(5, 25, '被回退的旧尾注'),
+      ] })
+      assert.deepEqual(await pending, [1], 'the merged read applies the rewind that arrived during restoration')
+      assert.deepEqual(await turns(sess), [1], 'the warm cache only contains the current branch')
+    } finally {
+      snapshot.resolve({ events: [] })
+      close(sess)
+    }
+  }
+
+  // 两次仅发送 turn/end，第二次补折出同一轮的新分支。
+  {
+    const sess = session('rewind-generate-replacement')
+    const watcher = attachWatcher(sess.id)
+    rewindLogFixtures.set(sess.id, { events: [start(2, 10), user(11)] })
+    streamMode = 'hang'
+    try {
+      const oldCall = await endAndWaitForStream(sess, 2, 12)
+      assert.equal(oldCall.signal.aborted, false)
+      rewindLogFixtures.set(sess.id, { events: [start(2, 20), user(21)] })
+      streamMode = 'ok'
+      await endAndWaitForStream(sess, 2, 22)
+      await drain()
+      assert.equal(oldCall.signal.aborted, true, 'generate cancels an in-flight attempt with a different turn anchor')
+      const frames = dataFramesOf(watcher)
+      assert.deepEqual(frames.map((frame) => frame.state ?? 'quip'), ['generating', 'rewind', 'generating', 'quip'])
+      assert.equal(frames.at(-1).after.turnEndSeq, 22, 'the replacement completed and owns the new tail')
+    } finally {
+      close(sess)
+      streamMode = 'ok'
+    }
+  }
+
+  // 关闭会话后，先前发起的恢复请求不能写回缓存。
+  {
+    const sess = session('dispose-during-read')
+    const snapshot = Promise.withResolvers()
+    rewindLogFixtures.set(sess.id, snapshot.promise)
+    liveSessions.set(sess.id, sess)
+    try {
+      const before = sessionQueryReads
+      const pending = turns(sess)
+      assert.equal(sessionQueryReads, before + 1)
+      disposeSession(sess)
+      liveSessions.delete(sess.id)
+      snapshot.resolve({ events: [record(5, 20, '关闭前的旧快照')] })
+      assert.deepEqual(await pending, [5], 'the waiting request really received a nonempty snapshot')
+      rewindLogFixtures.set(sess.id, { events: [] })
+      assert.deepEqual(await turns(sess), [], 'a new read sees no cache from the disposed session')
+      assert.equal(sessionQueryReads, before + 2)
+    } finally {
+      snapshot.resolve({ events: [] })
+      close(sess)
+    }
   }
 }
 
@@ -2867,6 +3038,9 @@ const regressionSession = (name) => ({
     const samples = [
       [40, '鲸'.repeat(400), '鲸'.repeat(400)],
       [40, '鲸'.repeat(401), '鲸'.repeat(399) + '…'],
+      [150, '鲸'.repeat(599), '鲸'.repeat(599)],
+      [150, '鲸'.repeat(600), '鲸'.repeat(600)],
+      [150, '鲸'.repeat(601), '鲸'.repeat(599) + '…'],
       [200, '鲸'.repeat(800), '鲸'.repeat(800)],
       [200, '鲸'.repeat(801), '鲸'.repeat(799) + '…'],
       [40, '鲸'.repeat(399) + '🐋', '鲸'.repeat(399) + '🐋'],
