@@ -53,12 +53,12 @@
     "LICENSE"
   ],
   "engines": {
-    "node": ">=22",
+    "node": ">=22.15.0",
     "dsh": ">=0.2.0-rc.1"
   },
   "scripts": {
-    "check": "for file in src/*.js; do node --check \"$file\" || exit 1; done",
-    "test": "rm -rf /tmp/dsh-quip-test && node tests/quip-lib.mjs && QUIP_DATA_DIR=/tmp/dsh-quip-test node tests/host-smoke.mjs && node tests/client-render.mjs 2>/dev/null"
+    "check": "for file in src/*.js tests/*.mjs scripts/*.mjs; do node --check \"$file\" || exit 1; done",
+    "test": "node tests/quip-lib.mjs && node tests/host-smoke.mjs && node tests/client-render.mjs && node tests/scripts.mjs"
   },
   "dependencies": {
     "@deepseek-ai/schemastery": "^3.18.2 || >=3.18.6-alpha.2 <4.0.0"

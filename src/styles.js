@@ -24,7 +24,9 @@ export const RECENT_QUIPS_PREAMBLE_EN = COMMON_PROMPTS.en['recent-quips-preamble
  * @returns {boolean}
  */
 export function isSkipSentinel(text) {
-  return typeof text === 'string' && (text.includes(SKIP_SENTINEL) || text.includes(SKIP_SENTINEL_EN))
+  if (typeof text !== 'string') return false
+  const normalized = text.replace(/\s+/g, '')
+  return normalized === SKIP_SENTINEL || normalized === SKIP_SENTINEL_EN.replace(/\s+/g, '')
 }
 
 /**
@@ -80,7 +82,7 @@ export function buildOutputRules(options) {
 export function buildSystemPromptTemplate(styleId, options) {
   const lang = options?.lang === 'en' ? 'en' : 'zh'
   const dict = lang === 'en' ? STYLES_EN : STYLES
-  const preset = dict[styleId] ?? dict[DEFAULT_STYLE_ID]
+  const preset = Object.hasOwn(dict, styleId) ? dict[styleId] : dict[DEFAULT_STYLE_ID]
   return [
     preset.system.join('\n'),
     '',
@@ -103,7 +105,7 @@ export function buildSystemPrompt(styleId, customPrompt, options) {
     ? (typeof customPrompt === 'string' && customPrompt.trim() !== ''
       ? customPrompt.trim()
       : defaultPreset.system.join('\n'))
-    : (dict[styleId] ?? defaultPreset).system.join('\n')
+    : (Object.hasOwn(dict, styleId) ? dict[styleId] : defaultPreset).system.join('\n')
   return [
     persona,
     '',

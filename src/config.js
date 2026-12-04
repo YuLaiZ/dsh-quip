@@ -62,7 +62,7 @@ export const Config = Schema === null ? undefined : Schema.object({
     .description('生成用的模型：auto、provider/model 或裸 model id'),
   reasoningEffort: Schema.string().default('auto').volatile()
     .description('思考等级：auto（取该模型可选的最低等级）或模型声明的具体等级 id'),
-  maxChars: Schema.number().default(64).volatile().min(8).max(200)
+  maxChars: Schema.number().default(64).volatile().min(8).max(200).step(1)
     .description('单句长度设置。中文按字数，英文按 0.4 倍四舍五入为词数，上限最少 6 词。'),
   temperature: Schema.number().default(1.2).volatile().step(0.1).min(0).max(2)
     .description('控制说话的随机和脑洞程度：越低越稳重克制，越高越跳脱爱整活（过高可能跑偏）。范围 0–2，步长 0.1。'),
@@ -81,7 +81,7 @@ export const Config = Schema === null ? undefined : Schema.object({
     .description('将后续生成的碎碎念和 token 用量写入会话日志，供支持 plugin:* 的统计工具读取'),
   fallback: Schema.boolean().default(true).volatile()
     .description('模型调用失败时从所选风格的兜底池取一句'),
-  historyPerSession: Schema.number().default(32).volatile().min(4).max(512)
+  historyPerSession: Schema.number().default(32).volatile().min(4).max(512).step(1)
     .description('单个会话最多显示最近的碎碎念条数（不影响已保存记录）'),
 })
 
@@ -108,30 +108,36 @@ export function readConfig(config, key, fallback) {
   return value === undefined || value === null ? fallback : value
 }
 
+/** 非布尔值按该字段的默认值处理，兼容无 Schema 的运行环境。 */
+function readBoolean(config, key, fallback) {
+  const value = readConfig(config, key, fallback)
+  return typeof value === 'boolean' ? value : fallback
+}
+
 /** 当前生效配置的快照。 */
 export function currentConfig(config) {
   const rawLang = readConfig(config, 'outputLanguage', 'auto')
   const outputLanguage = OUTPUT_LANGUAGES.includes(rawLang) ? rawLang : 'auto'
   return {
-    enabled: readConfig(config, 'enabled', true),
+    enabled: readBoolean(config, 'enabled', true),
     style: readConfig(config, 'style', DEFAULT_STYLE_ID),
     outputLanguage,
     customPrompt: readConfig(config, 'customPrompt', ''),
     customFallbacks: readConfig(config, 'customFallbacks', ''),
-    followSessionModel: readConfig(config, 'followSessionModel', true),
+    followSessionModel: readBoolean(config, 'followSessionModel', true),
     provider: readConfig(config, 'provider', 'auto'),
     model: readConfig(config, 'model', 'auto'),
     reasoningEffort: readConfig(config, 'reasoningEffort', 'auto'),
     maxChars: readConfig(config, 'maxChars', 64),
     temperature: readConfig(config, 'temperature', 1.2),
     timeoutSeconds: clampTimeoutSeconds(readConfig(config, 'timeoutSeconds', DEFAULT_TIMEOUT_SECONDS)),
-    includeInterrupted: readConfig(config, 'includeInterrupted', false),
-    includeReasoning: readConfig(config, 'includeReasoning', true),
-    includeRecentContext: readConfig(config, 'includeRecentContext', false) === true,
+    includeInterrupted: readBoolean(config, 'includeInterrupted', false),
+    includeReasoning: readBoolean(config, 'includeReasoning', true),
+    includeRecentContext: readBoolean(config, 'includeRecentContext', false),
     // 只有显式 false 才关脱敏：缺省、null、无法识别的值都按「开」处理，宁可多脱
-    redact: readConfig(config, 'redact', true) !== false,
-    writeSessionLog: readConfig(config, 'writeSessionLog', false) === true,
-    fallback: readConfig(config, 'fallback', true),
+    redact: readBoolean(config, 'redact', true),
+    writeSessionLog: readBoolean(config, 'writeSessionLog', false),
+    fallback: readBoolean(config, 'fallback', true),
     historyPerSession: readConfig(config, 'historyPerSession', 32),
   }
 }
@@ -155,37 +161,49 @@ export const CONFIG_DEFAULTS = Config === undefined ? undefined : (() => {
   return defaults
 })()
 
-export const ALLOWED_CONFIG_KEYS = [
-  'enabled', 'style', 'outputLanguage', 'customPrompt', 'customFallbacks',
-  'followSessionModel', 'provider', 'model', 'reasoningEffort',
-  'maxChars', 'temperature', 'timeoutSeconds', 'includeInterrupted',
-  'includeReasoning', 'includeRecentContext', 'redact', 'writeSessionLog',
-  'fallback', 'historyPerSession',
+const CONFIG_ENUMS = {
+  style: [...STYLE_IDS, CUSTOM_STYLE_ID],
+  outputLanguage: OUTPUT_LANGUAGES,
+}
+const CONFIG_STRINGS = ['customPrompt', 'customFallbacks', 'provider', 'model', 'reasoningEffort']
+const CONFIG_BOOLEANS = [
+  'enabled', 'followSessionModel', 'includeInterrupted', 'includeReasoning',
+  'includeRecentContext', 'redact', 'writeSessionLog', 'fallback',
 ]
+const CONFIG_RANGES = {
+  maxChars: [8, 200, 1],
+  temperature: [0, 2, 0.1],
+  timeoutSeconds: [TIMEOUT_SECONDS_MIN, TIMEOUT_SECONDS_MAX, 5],
+  historyPerSession: [4, 512, 1],
+}
 
 export function validateConfigPatch(patch, config) {
   if (patch === null || typeof patch !== 'object' || Array.isArray(patch)) {
     throw new Error('invalid config payload')
   }
   const next = {}
-  for (const key of ALLOWED_CONFIG_KEYS) {
-    if (Object.prototype.hasOwnProperty.call(patch, key)) next[key] = patch[key]
+  for (const [key, values] of Object.entries(CONFIG_ENUMS)) {
+    if (!Object.hasOwn(patch, key)) continue
+    if (!values.includes(patch[key])) throw new Error(`${key} must be one of: ${values.join(', ')}`)
+    next[key] = patch[key]
   }
-  if (Object.keys(next).length === 0) {
-    throw new Error('no recognized fields')
+  for (const [keys, type] of [[CONFIG_STRINGS, 'string'], [CONFIG_BOOLEANS, 'boolean']]) {
+    for (const key of keys) {
+      if (!Object.hasOwn(patch, key)) continue
+      if (typeof patch[key] !== type) throw new Error(`${key} must be a ${type}`)
+      next[key] = patch[key]
+    }
   }
-  if ('outputLanguage' in next && !OUTPUT_LANGUAGES.includes(next.outputLanguage)) {
-    throw new Error(`outputLanguage must be one of: ${OUTPUT_LANGUAGES.join(', ')}`)
+  for (const [key, [min, max, step]] of Object.entries(CONFIG_RANGES)) {
+    if (!Object.hasOwn(patch, key)) continue
+    const value = patch[key]
+    if (!Number.isFinite(value)) throw new Error(`${key} must be a number`)
+    if (value < min || value > max) throw new Error(`${key} must be between ${min} and ${max}`)
+    const steps = value / step
+    if (Math.abs(steps - Math.round(steps)) > 1e-9) throw new Error(`${key} must use a step of ${step}`)
+    next[key] = value
   }
-  if ('customFallbacks' in next && typeof next.customFallbacks !== 'string') {
-    throw new Error('customFallbacks must be a string')
-  }
-  if ('includeRecentContext' in next && typeof next.includeRecentContext !== 'boolean') {
-    throw new Error('includeRecentContext must be a boolean')
-  }
-  if ('writeSessionLog' in next && typeof next.writeSessionLog !== 'boolean') {
-    throw new Error('writeSessionLog must be a boolean')
-  }
+  if (Object.keys(next).length === 0) throw new Error('no recognized fields')
   // custom 风格不允许保存空提示词：否则运行时只能静默回退成其他风格，导致配置与行为不一致
   const cur = currentConfig(config)
   const effectiveStyle = 'style' in next ? next.style : cur.style
@@ -193,13 +211,6 @@ export function validateConfigPatch(patch, config) {
   if (effectiveStyle === CUSTOM_STYLE_ID
     && (typeof effectiveCustomPrompt !== 'string' || effectiveCustomPrompt.trim() === '')) {
     throw new Error('customPrompt must not be empty when style is custom')
-  }
-  // 超时秒数必须是数字并落在合法范围内（设置卡已夹过，这里是接口自己的兜底）
-  if ('timeoutSeconds' in next) {
-    if (typeof next.timeoutSeconds !== 'number' || !Number.isFinite(next.timeoutSeconds)) {
-      throw new Error('timeoutSeconds must be a number')
-    }
-    next.timeoutSeconds = clampTimeoutSeconds(next.timeoutSeconds)
   }
   return next
 }

@@ -7,20 +7,38 @@ import assert from 'node:assert/strict'
 import { createRequire } from 'node:module'
 import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
-import { JSDOM } from 'jsdom'
+import { JSDOM, VirtualConsole } from 'jsdom'
 
+globalThis.IS_REACT_ACT_ENVIRONMENT = true
 const require = createRequire(import.meta.url)
 const React = require('react')
 
 // ---- jsdom 全局 ----
-const dom = new JSDOM('<!doctype html><html lang="zh-CN"><body><div id="root"></div></body></html>', { url: 'http://127.0.0.1:65412/' })
+const virtualConsole = new VirtualConsole().forwardTo(console, { jsdomErrors: 'none' })
+virtualConsole.on('jsdomError', (error) => {
+  if (error.type === 'css-parsing' && error.message === 'Could not parse CSS stylesheet') return
+  console.error(error)
+  if (error.type === 'unhandled-exception') process.exitCode = 1
+})
+const dom = new JSDOM('<!doctype html><html lang="zh-CN"><body><div id="root"></div></body></html>', {
+  url: 'http://127.0.0.1:65412/',
+  virtualConsole,
+})
 globalThis.window = dom.window
 globalThis.document = dom.window.document
 
-// ReactDOM 在加载时探测浏览器事件能力。
+// ReactDOM 在加载时探测浏览器事件能力，所以要先安装 jsdom 全局。
 const { createRoot } = require('react-dom/client')
-const actUtils = require('react-dom/test-utils')
-const actFn = typeof React.act === 'function' ? React.act : actUtils.act
+const actFn = React.act
+
+function changeValue(node, value) {
+  const setter = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(node), 'value').set
+  return actFn(async () => {
+    setter.call(node, value)
+    node.dispatchEvent(new dom.window.Event('input', { bubbles: true }))
+    node.dispatchEvent(new dom.window.Event('change', { bubbles: true }))
+  })
+}
 
 // ---- 捕获 ModuleLoader ----
 let loaded = null
@@ -77,6 +95,7 @@ const fullRecord = {
   redacted: true, pluginVersion: '0.1.0', hostVersion: '0.2.2-rc.5',
 }
 // 故障注入：只让下一次对应请求失败（各场景块置位，消费一次自动复位）
+let nextSaveResponse = null
 let failListOnce = false
 let generationListMock = null
 let pendingGenerationList = null
@@ -130,6 +149,7 @@ let defaultsMock = {
   fallback: true, historyPerSession: 32, writeSessionLog: false,
 }
 // 状态驱动等待态的 watch 夹具：按 session 前缀 s-(gen|sub|…) 的 /quips 响应返回它
+let watchQuips = []
 let watchFixture = { enabled: true, subagent: false, includeInterrupted: true, generating: [] }
 
 globalThis.fetch = dom.window.fetch = async (url, init) => {
@@ -169,7 +189,7 @@ globalThis.fetch = dom.window.fetch = async (url, init) => {
         // 全部配置字段的默认值（旧版 host 场景由 defaultsMock = null 模拟）
         defaults: defaultsMock,
         // 记录目录的真实路径：面板「打开记录文件夹」把它交给宿主
-        dataDir: '/tmp/dsh-quip-test/generations',
+        dataDir: '/mock/quip/generations',
       }),
     }
   }
@@ -177,7 +197,10 @@ globalThis.fetch = dom.window.fetch = async (url, init) => {
     // 记录保存请求的 body：设置卡测试断言写回的 timeoutSeconds / redact
     fetchCalls.push(target)
     postBodies.push({ url: target, body: JSON.parse(init.body) })
-    return { ok: true, json: async () => ({ config: postBodies[postBodies.length - 1]?.body?.config ?? {} }) }
+    const response = nextSaveResponse
+    nextSaveResponse = null
+    const config = postBodies.at(-1).body.config
+    return response === null ? { ok: true, json: async () => ({ config }) } : response()
   }
   if (target.includes('/generations')) {
     fetchCalls.push(target)
@@ -204,11 +227,11 @@ globalThis.fetch = dom.window.fetch = async (url, init) => {
       return { ok: true, json: async () => ({ quips: [] }) }
     }
     // 状态驱动等待态的夹具会话：响应带 watch（对象每次浅拷贝，测试块改 watchFixture 不影响已返回的旧值）
-    if (/session=s-(gen|dock|sub|restore|aborted-off|aborted-on|off|gap|degraded|reconnect)/.test(target)) {
+    if (/session=s-(gen|dock|sub|restore|aborted-off|aborted-on|off|gap|degraded|reconnect|settled|switch-)/.test(target)) {
       return {
         ok: true,
         json: async () => ({
-          quips: [],
+          quips: [...watchQuips],
           watch: { ...watchFixture, generating: [...watchFixture.generating] },
         }),
       }
@@ -379,7 +402,7 @@ assert.notEqual(tailEntry.options.id, settingsEntry.options.id, 'tail and settin
   assert.ok(fetchCalls.includes('/api/quip/v1/quips?session=s1&uiLanguage=zh'), 'the session read carries the active Chinese UI language')
   // 旁白风格：不再有气泡图标（竖线由 CSS ::before 画）
   assert.ok(!html.includes('qp-tail-mark'), 'tail has no icon mark')
-  root.unmount()
+  await actFn(async () => root.unmount())
 }
 
 // ---- 兜底句渲染：来源标记进 data 属性与悬停明细；尝试过的路由仍可见 ----
@@ -398,9 +421,10 @@ assert.notEqual(tailEntry.options.id, settingsEntry.options.id, 'tail and settin
   assert.ok(container.textContent.includes('中间手滑了一下'), 'fallback text shown')
   assert.equal(tail.getAttribute('data-quip-source'), 'fallback', 'data-quip-source marks the line as fallback')
   const title = tail.getAttribute('title') ?? ''
+  assert.ok(title.includes('438 进 / 128 出'), 'Chinese hover usage uses the Chinese dictionary')
   assert.ok(title.includes('兜底池'), 'hover detail names the fallback pool: ' + title)
   assert.ok(title.includes('zai-coding-cn/glm-5.4'), 'hover detail keeps the attempted route: ' + title)
-  root.unmount()
+  await actFn(async () => root.unmount())
 }
 
 // ---- 等待态：轮次刚结束、俏皮话还没到 → 显示占位 ----
@@ -422,7 +446,7 @@ assert.notEqual(tailEntry.options.id, settingsEntry.options.id, 'tail and settin
   const waitNode = container.querySelector('[data-quip-waiting="true"]')
   assert.ok(waitNode !== null, 'waiting node found')
   assert.ok((waitNode.getAttribute('aria-label') ?? '').includes('碎碎念'), 'placeholder is labelled for assistive tech')
-  root.unmount()
+  await actFn(async () => root.unmount())
 }
 
 // ---- 历史轮次：早已结束且没有俏皮话 → 不占位（翻历史不闪） ----
@@ -437,7 +461,7 @@ assert.notEqual(tailEntry.options.id, settingsEntry.options.id, 'tail and settin
   await actFn(async () => { await new Promise((resolve) => setImmediate(resolve)) })
   await actFn(async () => { await new Promise((resolve) => setImmediate(resolve)) })
   assert.equal(container.innerHTML, '', 'stale turn without a quip renders nothing')
-  root.unmount()
+  await actFn(async () => root.unmount())
 }
 
 // ---- 真渲染设置卡：loading → 控件态 → 生成记录展开 ----
@@ -548,12 +572,14 @@ assert.notEqual(tailEntry.options.id, settingsEntry.options.id, 'tail and settin
   assert.equal(toggle.getAttribute('aria-expanded'), 'true', 'toggle row reports expanded')
   assert.ok(afterOpen.includes('qp-gen-chevron'), 'self-drawn chevron rendered without host primitives')
   // 刷新模型列表是带文字的按钮，不再是字符图标
-  assert.ok([...container.querySelectorAll('button')].some((b) => /刷新|Refresh/.test(b.textContent)), 'refresh is a labelled button')
+  assert.ok([...container.querySelectorAll('button')].some((b) => b.textContent === '刷新'), 'refresh is a labelled button')
   assert.ok(afterOpen.includes('（叉腰）稳了'), 'generation record text visible')
 
   // 点开一条记录详情（素材全文来自单条 ?ts= 请求，点击后等它落地再断言）
   const row = container.querySelector('.qp-gen-row')
   assert.ok(row !== null, 'generation row exists')
+  assert.equal(row.getAttribute('aria-expanded'), 'false')
+  assert.equal(document.getElementById(row.getAttribute('aria-controls')).hidden, true)
   assert.ok(row.lastElementChild.matches('.qp-gen-row-chevron[aria-hidden="true"]'))
   assert.ok(row.lastElementChild.querySelector('svg'))
   // 时间列带月日（MM-dd HH:mm）：记录跨天分散在同一个文件里，只看时分像乱序；
@@ -573,6 +599,9 @@ assert.notEqual(tailEntry.options.id, settingsEntry.options.id, 'tail and settin
   assert.ok(detail.includes('素材正文'), 'record detail expanded')
 
   assert.equal(row.getAttribute('aria-expanded'), 'true')
+  const detailRegion = document.getElementById(row.getAttribute('aria-controls'))
+  assert.equal(detailRegion.hidden, false)
+  assert.ok(detailRegion.contains(container.querySelector('.qp-gen-detail')))
   const diagnostics = container.querySelector('.qp-gen-diag button')
   assert.equal(diagnostics.textContent, '诊断与日志定位')
   assert.equal(diagnostics.getAttribute('aria-expanded'), 'false')
@@ -594,7 +623,7 @@ assert.notEqual(tailEntry.options.id, settingsEntry.options.id, 'tail and settin
   assert.ok(command.includes('zstd -dc'), 'locate command decodes the zstd log')
   const copyBtn = locate.querySelector('button[data-copy]')
   assert.ok(copyBtn !== null, 'copy button exists')
-  assert.ok(/复制|Copy/.test(copyBtn.textContent), 'copy button is labelled: ' + copyBtn.textContent)
+  assert.equal(copyBtn.textContent, '复制定位命令')
   const detailText = container.querySelector('.qp-gen-detail').textContent
   const entries = Object.fromEntries([...container.querySelectorAll('.qp-gen-diag-body dt')]
     .map((label) => [label.textContent, label.nextElementSibling.textContent]))
@@ -619,20 +648,20 @@ assert.notEqual(tailEntry.options.id, settingsEntry.options.id, 'tail and settin
   assert.equal(container.querySelectorAll('.qp-gen-file').length, 1, 'row shows the record file name')
   // 宽面板行内显示时间戳短名，完整路径在悬停提示和诊断区。
   assert.equal(container.querySelector('.qp-gen-file').textContent, '20261124-172100')
-  assert.equal(container.querySelector('.qp-gen-file').getAttribute('title'), '/tmp/dsh-quip-test/generations/generations-20261124-172100.jsonl')
-  assert.ok(detailText.includes('/tmp/dsh-quip-test/generations/generations-20261124-172100.jsonl'), 'detail shows the full record path')
+  assert.equal(container.querySelector('.qp-gen-file').getAttribute('title'), '/mock/quip/generations/generations-20261124-172100.jsonl')
+  assert.ok(detailText.includes('/mock/quip/generations/generations-20261124-172100.jsonl'), 'detail shows the full record path')
   // 「打开记录文件夹」：宿主能打开 → 按钮可用；点击把目录路径交给 session Remote（不带 action = 直接进入目录）
   const openBtn = [...container.querySelectorAll('.qp-gen-head-actions .qp-btn')].find((b) => /打开记录文件夹/.test(b.textContent))
   assert.ok(openBtn !== null, 'open-folder button rendered when the panel is open')
   assert.equal(openBtn.disabled, false, 'open-folder button is enabled when the host can open paths')
   await actFn(async () => { openBtn.dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true })) })
   await actFn(async () => { await new Promise((resolve) => setImmediate(resolve)) })
-  assert.deepEqual(openedPaths, [{ path: '/tmp/dsh-quip-test/generations' }], 'open-folder hands the records dir to session.openWorkspacePath without an action')
+  assert.deepEqual(openedPaths, [{ path: '/mock/quip/generations' }], 'open-folder hands the records dir to session.openWorkspacePath without an action')
   // 保留策略提示：告诉用户不会自动清理、想删就删文件
   assert.match(container.querySelector('.qp-gen-retention').textContent, /永久保存/)
   // jsdom 没有 clipboard：点复制应落到「复制失败，请手动选中复制」而不是抛错
   await actFn(async () => { copyBtn.dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true })) })
-  assert.ok(/复制失败|Copy failed/.test(container.querySelector('.qp-gen-locate button').textContent), 'missing clipboard degrades to a hint')
+  assert.match(copyBtn.textContent, /^复制失败/)
   const previousClipboard = Object.getOwnPropertyDescriptor(globalThis.navigator, 'clipboard')
   let copiedCommand = ''
   Object.defineProperty(globalThis.navigator, 'clipboard', {
@@ -646,7 +675,7 @@ assert.notEqual(tailEntry.options.id, settingsEntry.options.id, 'tail and settin
     if (previousClipboard === undefined) delete globalThis.navigator.clipboard
     else Object.defineProperty(globalThis.navigator, 'clipboard', previousClipboard)
   }
-  root.unmount()
+  await actFn(async () => root.unmount())
 }
 
 // ---- 新契约：展开即请求、单条全文按需缓存、刷新记录、详情新字段、设置卡新控件 ----
@@ -690,7 +719,7 @@ assert.notEqual(tailEntry.options.id, settingsEntry.options.id, 'tail and settin
 
   // 「刷新记录」按钮在标题行动作区，与「打开记录文件夹」并列
   const refreshRecordsBtn = [...container.querySelectorAll('.qp-gen-head-actions .qp-btn')]
-    .find((b) => /刷新记录|Refresh records/.test(b.textContent))
+    .find((b) => b.textContent === '刷新记录')
   assert.ok(refreshRecordsBtn !== undefined, 'refresh-records button sits in the head actions')
 
   // 点开一行：单条全文请求（带 session 与 ts）恰好 1 次，详情渲染全文与新字段
@@ -712,6 +741,8 @@ assert.notEqual(tailEntry.options.id, settingsEntry.options.id, 'tail and settin
 
   // 收起该行再展开：用缓存，单条请求不再增加
   await actFn(async () => { row.dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true })) })
+  assert.equal(row.getAttribute('aria-expanded'), 'false')
+  assert.equal(document.getElementById(row.getAttribute('aria-controls')).hidden, true)
   await actFn(async () => { row.dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true })) })
   await actFn(async () => { await new Promise((resolve) => setImmediate(resolve)) })
   assert.equal(detailCalls().length, 1, 're-expanding the same row serves the cache')
@@ -728,7 +759,7 @@ assert.notEqual(tailEntry.options.id, settingsEntry.options.id, 'tail and settin
   await actFn(async () => { await new Promise((resolve) => setImmediate(resolve)) })
   assert.equal(detailCalls().length, 2, 'cleared cache makes the next expand refetch the full record')
 
-  root.unmount()
+  await actFn(async () => root.unmount())
 }
 
 // ---- 保存设置：POST body 带上 timeoutSeconds 与 redact ----
@@ -746,12 +777,7 @@ assert.notEqual(tailEntry.options.id, settingsEntry.options.id, 'tail and settin
   // 超时输入中间态：清空输入框要保留空串（Number('') 是 0，不能把框顶成 0 再出现「05」）
   const timeoutInput = container.querySelector('input[type="number"][aria-label="生成超时"]')
   assert.ok(timeoutInput !== null, 'timeout input found in the save block')
-  // jsdom + react-dom 18.3 下，text input 的 onChange 事件通路（input/change 派发 +
-  // value tracker 检测）不生效，而 select/checkbox 通路正常；这里直接调用 React 绑定
-  // 的 onChange（等价于 fireEvent，白盒通路），验证处理器的行为而不是平台事件系统
-  const propsKey = Object.keys(timeoutInput).find((k) => k.startsWith('__reactProps$'))
-  assert.ok(propsKey !== undefined, 'react props bound to the timeout input')
-  await actFn(async () => { timeoutInput[propsKey].onChange({ target: { value: '' } }) })
+  await changeValue(timeoutInput, '')
   assert.equal(timeoutInput.value, '', 'cleared timeout input keeps the empty string mid-state')
   // 空串点保存：Number('') || 120 落回默认 120
   await actFn(async () => { saveButton.dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true })) })
@@ -761,7 +787,7 @@ assert.notEqual(tailEntry.options.id, settingsEntry.options.id, 'tail and settin
   const sentConfig = postBodies[0]?.body?.config
   assert.equal(sentConfig?.timeoutSeconds, 120, 'save sends timeoutSeconds')
   assert.equal(sentConfig?.redact, true, 'save sends redact')
-  root.unmount()
+  await actFn(async () => root.unmount())
 }
 
 // ---- 列表加载失败 → 失败提示；「刷新记录」就是重试 ----
@@ -780,13 +806,13 @@ assert.notEqual(tailEntry.options.id, settingsEntry.options.id, 'tail and settin
   await actFn(async () => { await new Promise((resolve) => setImmediate(resolve)) })
   assert.match(container.querySelector('.qp-gen-empty[role="status"]').textContent, /读取失败/)
   const refreshRecordsBtn = [...container.querySelectorAll('.qp-gen-head-actions .qp-btn')]
-    .find((b) => /刷新记录|Refresh records/.test(b.textContent))
+    .find((b) => b.textContent === '刷新记录')
   assert.ok(refreshRecordsBtn !== undefined, 'refresh-records button stays available on failure')
   await actFn(async () => { refreshRecordsBtn.dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true })) })
   await actFn(async () => { await new Promise((resolve) => setImmediate(resolve)) })
   await actFn(async () => { await new Promise((resolve) => setImmediate(resolve)) })
   assert.ok(container.querySelector('.qp-gen-list') !== null, 'retrying via refresh shows the list again')
-  root.unmount()
+  await actFn(async () => root.unmount())
 }
 
 // ---- 冷加载与空列表共用状态容器 ----
@@ -806,7 +832,7 @@ assert.notEqual(tailEntry.options.id, settingsEntry.options.id, 'tail and settin
     assert.equal(container.querySelector('.qp-gen-retention'), null)
   } finally {
     pendingGenerationList = null
-    root.unmount()
+    await actFn(async () => root.unmount())
     container.remove()
   }
 }
@@ -857,7 +883,7 @@ assert.notEqual(tailEntry.options.id, settingsEntry.options.id, 'tail and settin
     Object.assign(listRecord, savedList)
     Object.assign(listRecord2, savedList2)
     Object.assign(fullRecord, savedFull)
-    root.unmount()
+    await actFn(async () => root.unmount())
     container.remove()
   }
 }
@@ -886,7 +912,7 @@ assert.notEqual(tailEntry.options.id, settingsEntry.options.id, 'tail and settin
   await actFn(async () => { await new Promise((resolve) => setImmediate(resolve)) })
   await actFn(async () => { await new Promise((resolve) => setImmediate(resolve)) })
   assert.ok(container.querySelector('.qp-gen-detail').textContent.includes('素材正文'), 're-expanding retries and renders the full record')
-  root.unmount()
+  await actFn(async () => root.unmount())
 }
 
 // ---- 未脱敏记录：素材块标题变为「未脱敏」 ----
@@ -908,7 +934,7 @@ assert.notEqual(tailEntry.options.id, settingsEntry.options.id, 'tail and settin
     const detailText = container.querySelector('.qp-gen-detail').textContent
     assert.ok(detailText.includes('素材（未脱敏）'), 'unredacted record labels the material block')
     assert.ok(!detailText.includes('素材（已脱敏）'), 'redacted label is replaced for unredacted records')
-    root.unmount()
+    await actFn(async () => root.unmount())
   } finally {
     fullRecord.redacted = true
   }
@@ -944,7 +970,7 @@ assert.notEqual(tailEntry.options.id, settingsEntry.options.id, 'tail and settin
 
   // 行保持展开，点「刷新记录」：列表 +1；在途标记随代数号一并作废 → 该行立刻重发单条请求（第二次，正常返回）
   const refreshRecordsBtn = [...container.querySelectorAll('.qp-gen-head-actions .qp-btn')]
-    .find((b) => /刷新记录|Refresh records/.test(b.textContent))
+    .find((b) => b.textContent === '刷新记录')
   assert.ok(refreshRecordsBtn !== undefined, 'refresh-records button rendered')
   await actFn(async () => { refreshRecordsBtn.dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true })) })
   await actFn(async () => { await new Promise((resolve) => setImmediate(resolve)) })
@@ -968,7 +994,7 @@ assert.notEqual(tailEntry.options.id, settingsEntry.options.id, 'tail and settin
   assert.equal(detailCalls().length, 2, 'cache holds the fresh record; re-expand adds no request')
   assert.ok(container.querySelector('.qp-gen-detail').textContent.includes('素材正文'), 'cached detail keeps the fresh material')
 
-  root.unmount()
+  await actFn(async () => root.unmount())
   staleDetailPromise = null
 }
 
@@ -1000,7 +1026,7 @@ assert.notEqual(tailEntry.options.id, settingsEntry.options.id, 'tail and settin
     await actFn(async () => { es.emit({ turn: 2, text: '（挑眉）这轮稳了', time: Date.now() }) })
     assert.ok(container.textContent.includes('（挑眉）这轮稳了'), 'quip frame renders the text')
     assert.ok(!container.innerHTML.includes('data-quip-waiting'), 'placeholder never comes back once the quip arrived')
-    root.unmount()
+    await actFn(async () => root.unmount())
   } finally {
     watchFixture = { enabled: true, subagent: false, includeInterrupted: true, generating: [] }
   }
@@ -1030,7 +1056,7 @@ assert.notEqual(tailEntry.options.id, settingsEntry.options.id, 'tail and settin
     })
     await settle()
     assert.ok(container.innerHTML.includes('data-quip-waiting="true"'), 'live 3s window covers the frame gap right after the turn ends')
-    root.unmount()
+    await actFn(async () => root.unmount())
   } finally {
     watchFixture = { enabled: true, subagent: false, includeInterrupted: true, generating: [] }
   }
@@ -1039,10 +1065,22 @@ assert.notEqual(tailEntry.options.id, settingsEntry.options.id, 'tail and settin
 // ---- SSE 不可用（降级轮询）时回退 15 秒窗口：现状行为保留 ----
 {
   watchFixture = { enabled: true, subagent: false, includeInterrupted: true, generating: [] }
+  const intervals = new Map()
+  const setIntervalNormally = globalThis.setInterval
+  const clearIntervalNormally = globalThis.clearInterval
+  globalThis.setInterval = (callback, delay) => {
+    const handle = Symbol('SSE polling')
+    intervals.set(handle, { callback, delay })
+    return handle
+  }
+  globalThis.clearInterval = (handle) => {
+    if (typeof handle === 'symbol') intervals.delete(handle)
+    else clearIntervalNormally(handle)
+  }
+  const container = document.createElement('div')
+  document.body.appendChild(container)
+  const root = createRoot(container)
   try {
-    const container = document.createElement('div')
-    document.body.appendChild(container)
-    const root = createRoot(container)
     // 结束 6 秒：3 秒小窗已过、15 秒窗口内——SSE 失败后才该显示
     const turn8 = { turn: 8, end: { time: Date.now() - 6_000, data: { reason: { kind: 'completed' } } }, status: 'closed' }
     await actFn(async () => {
@@ -1055,13 +1093,33 @@ assert.notEqual(tailEntry.options.id, settingsEntry.options.id, 'tail and settin
     await actFn(async () => { es.onopen?.() })
     await settle(1)
     assert.ok(!container.innerHTML.includes('data-quip-waiting'), 'live session does not stretch the window past 3s')
+    assert.equal(intervals.size, 0, 'polling has not started while SSE is healthy')
     await actFn(async () => { es.failClosed() })
     await settle()
     assert.ok(container.innerHTML.includes('data-quip-waiting="true"'), 'degraded polling keeps the 15s fallback window')
-    root.unmount()
+    assert.equal(intervals.size, 1)
+    const [poll] = intervals.values()
+    assert.equal(poll.delay, 8_000)
+    const reads = () => fetchCalls.filter((url) => url.includes('/quips?session=s-degraded')).length
+    const previousReads = reads()
+    watchQuips = [{ turn: 8, text: '轮询取回的新尾注' }]
+    await actFn(async () => poll.callback())
+    await settle()
+    assert.equal(reads(), previousReads + 1)
+    assert.ok(container.textContent.includes('轮询取回的新尾注'))
+    assert.equal(container.querySelector('[data-quip-waiting]'), null)
   } finally {
+    try {
+      await actFn(async () => root.unmount())
+    } finally {
+      globalThis.setInterval = setIntervalNormally
+      globalThis.clearInterval = clearIntervalNormally
+      watchQuips = []
+      container.remove()
+    }
     watchFixture = { enabled: true, subagent: false, includeInterrupted: true, generating: [] }
   }
+  assert.equal(intervals.size, 0, 'unmount clears the polling interval')
 }
 
 // ---- 结束原因与 watch 门控：aborted / enabled ----
@@ -1077,7 +1135,7 @@ assert.notEqual(tailEntry.options.id, settingsEntry.options.id, 'tail and settin
   })
   await settle()
   assert.ok(!offContainer.innerHTML.includes('data-quip-waiting'), 'aborted turn stays quiet when includeInterrupted is off')
-  offRoot.unmount()
+  await actFn(async () => offRoot.unmount())
   // aborted + includeInterrupted true：占位
   watchFixture = { enabled: true, subagent: false, includeInterrupted: true, generating: [] }
   const onContainer = document.createElement('div')
@@ -1088,7 +1146,7 @@ assert.notEqual(tailEntry.options.id, settingsEntry.options.id, 'tail and settin
   })
   await settle()
   assert.ok(onContainer.innerHTML.includes('data-quip-waiting="true"'), 'aborted turn waits when includeInterrupted is on')
-  onRoot.unmount()
+  await actFn(async () => onRoot.unmount())
   // enabled false：总开关关闭，即使刚结束的 completed 轮次也不占位
   watchFixture = { enabled: false, subagent: false, includeInterrupted: true, generating: [] }
   const offWatchContainer = document.createElement('div')
@@ -1100,7 +1158,7 @@ assert.notEqual(tailEntry.options.id, settingsEntry.options.id, 'tail and settin
   })
   await settle()
   assert.ok(!offWatchContainer.innerHTML.includes('data-quip-waiting'), 'disabled watch keeps the placeholder away')
-  offWatchRoot.unmount()
+  await actFn(async () => offWatchRoot.unmount())
   watchFixture = { enabled: true, subagent: false, includeInterrupted: true, generating: [] }
 }
 
@@ -1122,7 +1180,7 @@ assert.notEqual(tailEntry.options.id, settingsEntry.options.id, 'tail and settin
     assert.ok(!container.innerHTML.includes('data-quip-waiting'), 'subagent session shows no placeholder')
     assert.equal(esInstances.filter((instance) => instance.url.includes('session=s-sub')).length, 0, 'subagent session opens no EventSource')
     assert.equal(intervalMs.length, 0, 'subagent session starts no polling interval')
-    root.unmount()
+    await actFn(async () => root.unmount())
   } finally {
     globalThis.setInterval = originalSetInterval
     watchFixture = { enabled: true, subagent: false, includeInterrupted: true, generating: [] }
@@ -1143,7 +1201,7 @@ assert.notEqual(tailEntry.options.id, settingsEntry.options.id, 'tail and settin
     })
     await settle()
     assert.ok(container.innerHTML.includes('data-quip-waiting="true"'), 'restores pending from watch.generating on load')
-    root.unmount()
+    await actFn(async () => root.unmount())
   } finally {
     watchFixture = { enabled: true, subagent: false, includeInterrupted: true, generating: [] }
   }
@@ -1151,11 +1209,11 @@ assert.notEqual(tailEntry.options.id, settingsEntry.options.id, 'tail and settin
 
 // ---- done 帧把轮次记为已落定：即使仍在窗口内也不再占位 ----
 {
-  watchFixture = { enabled: true, subagent: false, includeInterrupted: true, generating: [] }
+  watchFixture = { enabled: false, subagent: false, includeInterrupted: true, generating: [] }
+  const container = document.createElement('div')
+  document.body.appendChild(container)
+  const root = createRoot(container)
   try {
-    const container = document.createElement('div')
-    document.body.appendChild(container)
-    const root = createRoot(container)
     // 刚结束 0.5 秒：正常时间窗内没有 done 帧会显示占位
     const turn11 = { turn: 11, end: { time: Date.now() - 500, data: { reason: { kind: 'completed' } } }, status: 'closed' }
     await actFn(async () => {
@@ -1164,13 +1222,22 @@ assert.notEqual(tailEntry.options.id, settingsEntry.options.id, 'tail and settin
     await settle()
     const es = esInstances.find((instance) => instance.url.includes('session=s-settled'))
     assert.ok(es !== undefined, 'settled session opens the watch stream')
+    assert.ok(!container.querySelector('[data-quip-waiting]'), 'the watch fixture disables waiting before reconnect')
+    watchFixture = { ...watchFixture, enabled: true }
     await actFn(async () => { es.onopen?.() })
     await settle(1)
     assert.ok(container.innerHTML.includes('data-quip-waiting="true"'), 'freshly ended turn inside the window shows the placeholder before done')
     await actFn(async () => { es.emit({ state: 'done', turn: 11 }) })
     assert.ok(!container.innerHTML.includes('data-quip-waiting'), 'done frame keeps the placeholder away even inside the window')
-    root.unmount()
+    await actFn(async () => { es.emit({ state: 'rewind', turn: 11 }) })
+    assert.ok(container.querySelector('[data-quip-waiting]'), 'rewind clears the settled state inside the wait window')
+    await actFn(async () => { es.emit({ state: 'done', turn: 11 }) })
+    assert.equal(container.querySelector('[data-quip-waiting]'), null)
+    await actFn(async () => { es.emit({ state: 'generating', turn: 11 }) })
+    assert.ok(container.querySelector('[data-quip-waiting]'), 'same-turn generation clears the earlier done state')
   } finally {
+    await actFn(async () => root.unmount())
+    container.remove()
     watchFixture = { enabled: true, subagent: false, includeInterrupted: true, generating: [] }
   }
 }
@@ -1200,7 +1267,7 @@ assert.notEqual(tailEntry.options.id, settingsEntry.options.id, 'tail and settin
     await settle()
     assert.equal(quipsCalls().length, 2, 'onopen refetches /quips once to recover missed generating frames')
     assert.ok(container.innerHTML.includes('data-quip-waiting="true"'), 'onopen refetch restores pending for turns missed while the stream was down')
-    root.unmount()
+    await actFn(async () => root.unmount())
   } finally {
     watchFixture = { enabled: true, subagent: false, includeInterrupted: true, generating: [] }
     fetchCalls.length = 0
@@ -1257,15 +1324,9 @@ assert.notEqual(tailEntry.options.id, settingsEntry.options.id, 'tail and settin
     assert.equal(fallbackToggle.getAttribute('aria-checked'), 'false', 'fallback toggle reflects the status config')
     assert.equal(interruptedToggle.getAttribute('aria-checked'), 'true', 'includeInterrupted toggle reflects the status config')
     assert.equal(historyInput.value, '16', 'historyPerSession input reflects the status config')
-    // 数字输入走 React 绑定的 onChange（jsdom + react-dom 18.3 的 text input 事件通路不生效，见前）
-    const inputProps = (node) => {
-      const key = Object.keys(node).find((k) => k.startsWith('__reactProps$'))
-      assert.ok(key !== undefined, 'react props bound to the advanced number input')
-      return node[key]
-    }
-    await actFn(async () => { inputProps(maxCharsInput).onChange({ target: { value: '100' } }) })
-    await actFn(async () => { inputProps(temperatureInput).onChange({ target: { value: '1.5' } }) })
-    await actFn(async () => { inputProps(historyInput).onChange({ target: { value: '8' } }) })
+    await changeValue(maxCharsInput, '100')
+    await changeValue(temperatureInput, '1.5')
+    await changeValue(historyInput, '8')
     await actFn(async () => { fallbackToggle.dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true })) })
     await actFn(async () => { interruptedToggle.dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true })) })
     await settle(1)
@@ -1283,15 +1344,17 @@ assert.notEqual(tailEntry.options.id, settingsEntry.options.id, 'tail and settin
     // 非法输入：清空 maxChars 落回默认（不发空串）、越界温度夹回上限（不发 NaN）
     const maxCharsInput2 = container.querySelector('input[type="number"][aria-label="单句长度设置"]')
     const temperatureInput2 = container.querySelector('input[type="number"][aria-label="生成温度"]')
-    await actFn(async () => { inputProps(maxCharsInput2).onChange({ target: { value: '' } }) })
-    await actFn(async () => { inputProps(temperatureInput2).onChange({ target: { value: '5' } }) })
+    await changeValue(maxCharsInput2, '')
+    await changeValue(temperatureInput2, '5')
     await actFn(async () => { saveButton.dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true })) })
     await settle(2)
     const sent2 = postBodies[1]?.body?.config
     assert.equal(sent2?.maxChars, 64, 'cleared maxChars falls back to the default, not an empty payload')
     assert.equal(sent2?.temperature, 2, 'out-of-range temperature clamps to the schema max')
-    assert.ok(!JSON.stringify(sent2).includes('NaN'), 'no NaN reaches the save payload')
-    root.unmount()
+    for (const field of ['maxChars', 'temperature', 'historyPerSession', 'timeoutSeconds']) {
+      assert.ok(Number.isFinite(sent2[field]), `${field} is a finite number in the save payload`)
+    }
+    await actFn(async () => root.unmount())
   } finally {
     for (const key of ['maxChars', 'temperature', 'fallback', 'includeInterrupted', 'historyPerSession']) delete statusConfig[key]
   }
@@ -1362,7 +1425,7 @@ assert.notEqual(tailEntry.options.id, settingsEntry.options.id, 'tail and settin
     assert.equal(promptBlock.querySelector('.qp-prompt-view').textContent, stylePromptsMock.narrator, 'the view text follows the switched style')
     assert.ok(container.querySelector('#qp-custom-prompt') === null, 'the custom prompt disappears for a built-in style')
   } finally {
-    root.unmount()
+    await actFn(async () => root.unmount())
   }
 }
 
@@ -1397,7 +1460,7 @@ assert.notEqual(tailEntry.options.id, settingsEntry.options.id, 'tail and settin
     await settle(1)
     assert.ok(container.querySelector('#qp-custom-prompt') !== null, 'custom textarea still renders without outputRules')
     assert.ok(container.querySelector('.qp-prompt-view') === null, 'no read-only outputRules view without outputRules')
-    root.unmount()
+    await actFn(async () => root.unmount())
   } finally {
     stylePromptsMock = savedPrompts
     stylePromptsByLangMock = savedPromptsByLang
@@ -1417,7 +1480,7 @@ assert.notEqual(tailEntry.options.id, settingsEntry.options.id, 'tail and settin
   try {
     await actFn(async () => { root.render(React.createElement(settingsEntry.component, {})) })
     await settle(2)
-    const restoreBtn = [...container.querySelectorAll('.qp-actions button')].find((b) => /恢复默认|Restore defaults/.test(b.textContent))
+    const restoreBtn = [...container.querySelectorAll('.qp-actions button')].find((b) => b.textContent === '恢复默认')
     assert.ok(restoreBtn !== undefined, 'restore-defaults button rendered when /status carries defaults')
     const actionButtons = [...restoreBtn.closest('.qp-actions').querySelectorAll('button')]
     const saveBtnInitial = actionButtons.find((b) => b.textContent === '保存')
@@ -1434,19 +1497,14 @@ assert.notEqual(tailEntry.options.id, settingsEntry.options.id, 'tail and settin
     await settle(1)
     const customTextarea = container.querySelector('#qp-custom-prompt')
     assert.ok(customTextarea !== null, 'custom textarea rendered for editing')
-    const reactProps = (node) => {
-      const key = Object.keys(node).find((k) => k.startsWith('__reactProps$'))
-      assert.ok(key !== undefined, 'react props bound to the control')
-      return node[key]
-    }
-    await actFn(async () => { reactProps(customTextarea).onChange({ target: { value: '我自己的提示词XYZ' } }) })
+    await changeValue(customTextarea, '我自己的提示词XYZ')
     // 展开高级选项，在恢复默认后核对展开状态。
     await actFn(async () => { container.querySelector('.qp-adv-head').click() })
     const timeoutInput = container.querySelector('input[type="number"][aria-label="生成超时"]')
-    await actFn(async () => { reactProps(timeoutInput).onChange({ target: { value: '300' } }) })
+    await changeValue(timeoutInput, '300')
     const maxCharsInput = container.querySelector('input[type="number"][aria-label="单句长度设置"]')
     const fallbackToggle = container.querySelector('[role="switch"][aria-label="失败时用兜底句"]')
-    await actFn(async () => { reactProps(maxCharsInput).onChange({ target: { value: '100' } }) })
+    await changeValue(maxCharsInput, '100')
     await actFn(async () => { fallbackToggle.dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true })) })
     await settle(1)
     // 前置确认：草稿确实已是非默认值
@@ -1476,7 +1534,7 @@ assert.notEqual(tailEntry.options.id, settingsEntry.options.id, 'tail and settin
     assert.equal(postBodies.length, postsBefore + 1, 'only the explicit save after restore sends a request')
     assert.deepEqual(postBodies[postBodies.length - 1]?.body?.config, defaultsMock, 'the save after restore sends exactly the defaults as the payload')
   } finally {
-    root.unmount()
+    await actFn(async () => root.unmount())
   }
 }
 
@@ -1519,7 +1577,7 @@ assert.notEqual(tailEntry.options.id, settingsEntry.options.id, 'tail and settin
     assert.equal(recentContextBox.getAttribute('aria-checked'), 'false', 'config missing boolean fields falls back to off (includeRecentContext)')
 
     // 恢复默认路径：defaults 缺布尔字段同样安全（两条路径共用 draftFrom，只验一处来源也各自锁一遍）
-    const restoreBtn = [...container.querySelectorAll('.qp-actions button')].find((b) => /恢复默认|Restore defaults/.test(b.textContent))
+    const restoreBtn = [...container.querySelectorAll('.qp-actions button')].find((b) => b.textContent === '恢复默认')
     assert.ok(restoreBtn !== undefined, 'restore-defaults button rendered for a boolean-less defaults object')
     await actFn(async () => { restoreBtn.dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true })) })
     await settle(1)
@@ -1534,7 +1592,7 @@ assert.notEqual(tailEntry.options.id, settingsEntry.options.id, 'tail and settin
     assert.equal(container.querySelector('[role="switch"][aria-label="写入会话日志"]').getAttribute('aria-checked'), 'false', 'missing defaults keep session writing off')
     assert.equal(postBodies.length, 0, 'restore of a boolean-less defaults still sends no save request')
   } finally {
-    root.unmount()
+    await actFn(async () => root.unmount())
     for (const key of Object.keys(statusConfig)) delete statusConfig[key]
     Object.assign(statusConfig, savedConfig)
     defaultsMock = savedDefaults
@@ -1553,11 +1611,11 @@ assert.notEqual(tailEntry.options.id, settingsEntry.options.id, 'tail and settin
     await settle(2)
     assert.ok(container.querySelector('.qp-settings') !== null, 'the settings card still renders without defaults')
     assert.equal(
-      [...container.querySelectorAll('button')].some((b) => /恢复默认|Restore defaults/.test(b.textContent)),
+      [...container.querySelectorAll('button')].some((b) => b.textContent === '恢复默认'),
       false,
       'no restore-defaults button without defaults',
     )
-    root.unmount()
+    await actFn(async () => root.unmount())
   } finally {
     defaultsMock = saved
   }
@@ -1580,7 +1638,7 @@ assert.notEqual(tailEntry.options.id, settingsEntry.options.id, 'tail and settin
     assert.ok(historyHint.includes('不影响已保存的记录'), 'the hint states saved logs are unaffected')
     assert.ok(historyHint.includes('重新打开会话即可显示更多'), 'the hint states raising the limit needs a session reopen to show more')
     assert.ok(historyHint.includes('范围 4–512'), 'the hint keeps the range')
-    root.unmount()
+    await actFn(async () => root.unmount())
   } finally {
     /* 无全局状态需恢复 */
   }
@@ -1614,7 +1672,7 @@ assert.notEqual(tailEntry.options.id, settingsEntry.options.id, 'tail and settin
   await settle(1)
   assert.ok(container.querySelector('.qp-gen-detail').textContent.includes('你是一个爱写自评的助手'), 'clicking the label expands the system prompt')
   assert.equal(lastBlock.querySelector('.qp-gen-block-toggle').getAttribute('aria-expanded'), 'true', 'system prompt toggle reports expanded')
-  root.unmount()
+  await actFn(async () => root.unmount())
 }
 
 // ---- rawText 与 text 不同时仍渲染输出原文块 ----
@@ -1634,7 +1692,7 @@ assert.notEqual(tailEntry.options.id, settingsEntry.options.id, 'tail and settin
     const detailText = container.querySelector('.qp-gen-detail').textContent
     assert.ok(detailText.includes('输出原文'), 'raw output block renders when it differs from the shown text')
     assert.ok(detailText.includes('模型原文略有不同'), 'the distinct raw text stays visible')
-    root.unmount()
+    await actFn(async () => root.unmount())
   } finally {
     fullRecord.rawText = previousRaw
   }
@@ -1661,7 +1719,7 @@ assert.notEqual(tailEntry.options.id, settingsEntry.options.id, 'tail and settin
     assert.ok(
       !container.querySelector('.qp-gen-detail').textContent.includes('输出原文'),
       'rawText dedupe follows the merged full text, not the thin list copy')
-    root.unmount()
+    await actFn(async () => root.unmount())
   } finally {
     fullRecord.text = previousText
     fullRecord.rawText = previousRaw
@@ -1683,10 +1741,7 @@ assert.notEqual(tailEntry.options.id, settingsEntry.options.id, 'tail and settin
   const fallbackTab = () => container.querySelector('#qp-style-tab-fallbacks')
   const lines = () => [...container.querySelectorAll('.qp-fallback-list li')].map((li) => li.textContent)
   const control = (label) => container.querySelector(`[role="switch"][aria-label="${label}"]`)
-  const update = (node, value) => actFn(async () => {
-    const key = Object.keys(node).find((name) => name.startsWith('__reactProps$'))
-    node[key].onChange({ target: { value } })
-  })
+  const update = changeValue
   const selectStyle = (value) => actFn(async () => {
     const select = container.querySelector('select[aria-label="风格"]')
     select.value = value
@@ -1769,7 +1824,7 @@ assert.notEqual(tailEntry.options.id, settingsEntry.options.id, 'tail and settin
     assert.equal(fallbackTab().textContent, '兜底池 (0)')
     assert.deepEqual(lines(), neutralFallbacksByLangMock.zh)
   } finally {
-    root.unmount()
+    await actFn(async () => root.unmount())
     container.remove()
     styleFallbacksByLangMock = undefined
     neutralFallbacksByLangMock = undefined
@@ -1881,7 +1936,7 @@ assert.notEqual(tailEntry.options.id, settingsEntry.options.id, 'tail and settin
     assert.ok(tailEl !== null, 'tooltip children render as-is')
     assert.ok(tailContainer.textContent.includes('中间手滑了一下'), 'tooltip children keep the quip text')
     assert.equal(tailEl.getAttribute('title'), null, 'native title is gone when the host Tooltip is available')
-    tailRoot.unmount()
+    await actFn(async () => tailRoot.unmount())
 
     // 面板与设置卡的悬停目标：刷新模型 / 思考等级 / 行路由 / 文件 / 模型 / meta / 打开文件夹
     tooltipCalls.length = 0
@@ -1969,6 +2024,10 @@ assert.notEqual(tailEntry.options.id, settingsEntry.options.id, 'tail and settin
     await click(container.querySelector('[data-host-disclosure="查看生成记录"] button[aria-expanded]'))
     await settle(2)
     const stubRow = container.querySelector('.qp-gen-row')
+    const rowDetails = document.getElementById(stubRow.getAttribute('aria-controls'))
+    const hostTrigger = container.querySelector('[data-host-disclosure] [aria-expanded="true"]')
+    assert.ok(rowDetails !== null, 'the generation row points to its details')
+    assert.ok(document.getElementById(hostTrigger.getAttribute('aria-controls')) !== null, 'the host disclosure points to its expanded content')
     assert.ok(stubRow !== null, 'generation row rendered for the tooltip check')
     assert.equal(stubRow.getAttribute('title'), null, 'generation row carries no native title with the host Tooltip')
     assert.equal(container.querySelector('.qp-gen-file').getAttribute('title'), null, 'file cell carries no native title with the host Tooltip')
@@ -1987,9 +2046,9 @@ assert.notEqual(tailEntry.options.id, settingsEntry.options.id, 'tail and settin
       tooltipCalls.some((candidate) => candidate.label === 'zai-coding-cn/glm-5.3-flash' && candidate.children.props.className === 'qp-gen-row'),
       'row tooltip keeps the route text and wraps the row',
     )
-    assert.ok(tooltipCalls.some((candidate) => candidate.label === '/tmp/dsh-quip-test/generations/generations-20261124-172100.jsonl'), 'file tooltip keeps the full path')
+    assert.ok(tooltipCalls.some((candidate) => candidate.label === '/mock/quip/generations/generations-20261124-172100.jsonl'), 'file tooltip keeps the full path')
     assert.ok(tooltipCalls.some((candidate) => candidate.label === '10 进 / 2 出 · 800 毫秒'), 'meta tooltip keeps the usage summary')
-    assert.ok(tooltipCalls.some((candidate) => candidate.label === '/tmp/dsh-quip-test/generations'), 'open-folder tooltip carries the records directory')
+    assert.ok(tooltipCalls.some((candidate) => candidate.label === '/mock/quip/generations'), 'open-folder tooltip carries the records directory')
     assert.equal(container.querySelector('.qp-gen-file').textContent, '20261124-172100', 'tooltip children keep the file cell text as-is')
     const more = container.querySelector('.qp-gen-more button')
     assert.equal(more.getAttribute('data-variant'), 'outline')
@@ -2004,7 +2063,7 @@ assert.notEqual(tailEntry.options.id, settingsEntry.options.id, 'tail and settin
     assert.equal(locate.getAttribute('data-variant'), 'outline')
     assert.equal(locate.getAttribute('data-size'), 'sm')
     assert.equal(locate.getAttribute('data-copy'), '')
-    root.unmount()
+    await actFn(async () => root.unmount())
   } finally {
     styleFallbacksByLangMock = undefined
     generationListMock = null
@@ -2052,10 +2111,7 @@ assert.notEqual(tailEntry.options.id, settingsEntry.options.id, 'tail and settin
     await clickLanguage('English')
     await settle(1)
     const textarea = container.querySelector('#qp-custom-prompt')
-    const rpKey = Object.keys(textarea).find((k) => k.startsWith('__reactProps$'))
-    await actFn(async () => {
-      textarea[rpKey].onChange({ target: { value: 'Write terse dev notes.' } })
-    })
+    await changeValue(textarea, 'Write terse dev notes.')
     await settle(1)
     const saveBtn = [...container.querySelectorAll('.qp-actions button')].find((b) => b.textContent === '保存')
     await actFn(async () => { saveBtn.dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true })) })
@@ -2063,12 +2119,12 @@ assert.notEqual(tailEntry.options.id, settingsEntry.options.id, 'tail and settin
     assert.equal(postBodies.at(-1)?.body?.config?.outputLanguage, 'en', 'save payload includes selected outputLanguage')
 
     // 点恢复默认：outputLanguage 回到 auto
-    const restoreBtn = [...container.querySelectorAll('.qp-actions button')].find((b) => /恢复默认|Restore defaults/.test(b.textContent))
+    const restoreBtn = [...container.querySelectorAll('.qp-actions button')].find((b) => b.textContent === '恢复默认')
     await actFn(async () => { restoreBtn.dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true })) })
     await settle(1)
     assert.equal(language('自动').getAttribute('aria-checked'), 'true', 'restore defaults resets outputLanguage back to auto')
   } finally {
-    root.unmount()
+    await actFn(async () => root.unmount())
   }
 }
 
@@ -2084,7 +2140,7 @@ assert.notEqual(tailEntry.options.id, settingsEntry.options.id, 'tail and settin
     await settle(2)
     assert.equal(container.querySelector('.qp-prompt-view').textContent, stylePromptsByLangMock.en.playful, 'auto preview honors Host autoLanguage over <html lang>')
   } finally {
-    root.unmount()
+    await actFn(async () => root.unmount())
     autoLanguageMock = prevAuto
   }
 }
@@ -2139,7 +2195,7 @@ assert.notEqual(tailEntry.options.id, settingsEntry.options.id, 'tail and settin
     // 同一配置下出现兜底句时，记录展示实际兜底语言。
     Object.assign(listRecord2, recordedLanguage, { source: 'fallback', text: 'Wrapped up.' })
     await click([...container.querySelectorAll('.qp-gen-head-actions button')]
-      .find((button) => /刷新记录|Refresh records/.test(button.textContent)))
+      .find((button) => button.textContent === '刷新记录'))
     await settle()
     await click(container.querySelectorAll('.qp-gen-row')[1])
     await settle()
@@ -2197,7 +2253,7 @@ assert.notEqual(tailEntry.options.id, settingsEntry.options.id, 'tail and settin
     // 新记录带 includeRecentContext 时正确展示
     fullRecord.includeRecentContext = true
     await click([...container.querySelectorAll('.qp-gen-head-actions button')]
-      .find((button) => /刷新记录|Refresh records/.test(button.textContent)))
+      .find((button) => button.textContent === '刷新记录'))
     await settle()
     assert.match(container.querySelector('.qp-gen-diag-body').textContent, /轻量前情 开/, 'new record shows includeRecentContext status in config snapshot')
   } finally {
@@ -2234,8 +2290,7 @@ assert.notEqual(tailEntry.options.id, settingsEntry.options.id, 'tail and settin
     assert.ok(container.querySelector('.qp-prompt-view').textContent.includes('字数不超过 64 个字'), 'initial template renders default 64 chars')
 
     const maxCharsInput = container.querySelector('input[type="number"][aria-label="单句长度设置"]')
-    const propsKey = Object.keys(maxCharsInput).find((k) => k.startsWith('__reactProps$'))
-    await actFn(async () => { maxCharsInput[propsKey].onChange({ target: { value: '128' } }) })
+    await changeValue(maxCharsInput, '128')
     await settle(1)
     assert.ok(container.querySelector('.qp-prompt-view').textContent.includes('字数不超过 128 个字'), 'changing maxChars draft live-updates zh built-in prompt preview')
 
@@ -2248,16 +2303,16 @@ assert.notEqual(tailEntry.options.id, settingsEntry.options.id, 'tail and settin
     assert.ok(container.querySelector('.qp-prompt-view').textContent.includes('at most 51 words'), 'en preview live-computes rounded 0.4x words (128 -> 51)')
 
     // 清空与越界钳制
-    await actFn(async () => { maxCharsInput[propsKey].onChange({ target: { value: '' } }) })
+    await changeValue(maxCharsInput, '')
     await settle(1)
     assert.ok(container.querySelector('.qp-prompt-view').textContent.includes('at most 26 words'), 'empty draft falls back to 64 -> 26 words')
-    await actFn(async () => { maxCharsInput[propsKey].onChange({ target: { value: '999' } }) })
+    await changeValue(maxCharsInput, '999')
     await settle(1)
     assert.ok(container.querySelector('.qp-prompt-view').textContent.includes('at most 80 words'), 'over-max clamps to 200 -> 80 words')
-    await actFn(async () => { maxCharsInput[propsKey].onChange({ target: { value: '2' } }) })
+    await changeValue(maxCharsInput, '2')
     await settle(1)
     assert.ok(container.querySelector('.qp-prompt-view').textContent.includes('at most 6 words'), 'under-min clamps to 8 -> minimum 6 words')
-    await actFn(async () => { maxCharsInput[propsKey].onChange({ target: { value: '0' } }) })
+    await changeValue(maxCharsInput, '0')
     await settle(1)
     assert.ok(container.querySelector('.qp-prompt-view').textContent.includes('at most 6 words'), 'zero draft clamps to 8 -> minimum 6 words')
 
@@ -2266,8 +2321,7 @@ assert.notEqual(tailEntry.options.id, settingsEntry.options.id, 'tail and settin
     await actFn(async () => { advHead.click() })
     await settle(1)
     const timeoutInput = container.querySelector('input[type="number"][aria-label="生成超时"]')
-    const timeoutPropsKey = Object.keys(timeoutInput).find((k) => k.startsWith('__reactProps$'))
-    await actFn(async () => { timeoutInput[timeoutPropsKey].onChange({ target: { value: '0' } }) })
+    await changeValue(timeoutInput, '0')
     await settle(1)
     postBodies.length = 0
     await actFn(async () => { container.querySelector('.qp-save-bar button[data-variant="primary"]').click() })
@@ -2288,7 +2342,7 @@ assert.notEqual(tailEntry.options.id, settingsEntry.options.id, 'tail and settin
       selectSetter.call(styleSelect, 'custom')
       styleSelect.dispatchEvent(new dom.window.Event('change', { bubbles: true }))
     })
-    await actFn(async () => { maxCharsInput[propsKey].onChange({ target: { value: '128' } }) })
+    await changeValue(maxCharsInput, '128')
     await settle(1)
     assert.equal(container.querySelector('.qp-prompt-view').textContent, 'Forced English rules: at most 51 words', 'custom forced rules live-update with maxChars')
     await clickLang('自动')
@@ -2303,5 +2357,190 @@ assert.notEqual(tailEntry.options.id, settingsEntry.options.id, 'tail and settin
   }
 }
 
-console.log('client jsdom render smoke: ALL OK')
-process.exit(0)
+// ---- 保存错误、具体模型拆分及保存期间保留新草稿 ----
+{
+  const container = document.createElement('div')
+  document.body.appendChild(container)
+  const root = createRoot(container)
+  const click = (node) => actFn(async () => { node.click() })
+  const save = () => container.querySelector('.qp-save-bar button:last-child')
+  const saveStatus = () => container.querySelector('.qp-save-bar .qp-status').textContent
+  const savedFollow = statusConfig.followSessionModel
+  statusConfig.followSessionModel = false
+  try {
+    await actFn(async () => { root.render(React.createElement(settingsEntry.component, {})) })
+    await settle()
+    for (const [failure, message] of [
+      [async () => ({ ok: false, status: 400, json: async () => ({ error: '设置被拒绝' }) }), '设置被拒绝'],
+      [async () => { throw new Error('连接中断') }, '连接中断'],
+    ]) {
+      nextSaveResponse = failure
+      await click(save())
+      await settle()
+      assert.equal(saveStatus(), '保存失败：' + message)
+      assert.equal(save().disabled, false)
+      assert.equal(save().textContent, '保存')
+    }
+
+    const model = container.querySelector('select[aria-label="生成模型"]')
+    assert.ok(model)
+    await changeValue(model, 'workbuddy/hy4flash-free')
+    await click(container.querySelector('.qp-adv-head'))
+    const maxChars = container.querySelector('input[aria-label="单句长度设置"]')
+    await changeValue(maxChars, '80')
+    const { promise, resolve } = Promise.withResolvers()
+    nextSaveResponse = () => promise
+    await click(save())
+    assert.equal(save().disabled, true)
+    assert.equal(save().textContent, '…')
+    const submitted = postBodies.at(-1).body.config
+    assert.equal(submitted.provider, 'workbuddy')
+    assert.equal(submitted.model, 'hy4flash-free')
+    assert.equal(submitted.maxChars, 80)
+    await changeValue(maxChars, '95')
+    await actFn(async () => {
+      resolve({ ok: true, json: async () => ({ config: submitted }) })
+    })
+    await settle()
+    assert.equal(save().disabled, false)
+    assert.equal(maxChars.value, '95', 'save completion preserves changes made while the request was pending')
+    await click(save())
+    await settle()
+    assert.equal(postBodies.at(-1).body.config.maxChars, 95)
+  } finally {
+    if (savedFollow === undefined) delete statusConfig.followSessionModel
+    else statusConfig.followSessionModel = savedFollow
+    nextSaveResponse = null
+    await actFn(async () => root.unmount())
+    container.remove()
+  }
+}
+
+// ---- 假时钟到达等待窗口的边界时，组件自行收起占位 ----
+{
+  const container = document.createElement('div')
+  document.body.appendChild(container)
+  const root = createRoot(container)
+  const nowNormally = Date.now
+  const timeoutNormally = globalThis.setTimeout
+  const clearNormally = globalThis.clearTimeout
+  const endedAt = nowNormally() - 1000
+  let now = endedAt + 1000
+  let expiry
+  const handle = Symbol('wait window')
+  Date.now = () => now
+  globalThis.setTimeout = (callback, delay, ...args) => {
+    if (delay !== 14_000) return timeoutNormally(callback, delay, ...args)
+    expiry = callback
+    return handle
+  }
+  globalThis.clearTimeout = (timer) => {
+    if (timer === handle) expiry = undefined
+    else clearNormally(timer)
+  }
+  try {
+    const turn = { turn: 1, end: { time: endedAt, data: { reason: { kind: 'completed' } } } }
+    await actFn(async () => root.render(React.createElement(tailEntry.component, { sessionId: 's-empty-expiry', turn })))
+    await settle()
+    assert.ok(container.querySelector('[data-quip-waiting]'))
+    assert.equal(typeof expiry, 'function', 'the remaining 14 seconds were scheduled')
+    now = endedAt + 15_000
+    await actFn(async () => expiry())
+    assert.equal(container.querySelector('[data-quip-waiting]'), null)
+  } finally {
+    await actFn(async () => root.unmount())
+    Date.now = nowNormally
+    globalThis.setTimeout = timeoutNormally
+    globalThis.clearTimeout = clearNormally
+    container.remove()
+  }
+}
+
+// ---- 同一组件更换 sessionId 后，旧流关闭，状态帧和尾注都由新会话驱动 ----
+{
+  const container = document.createElement('div')
+  document.body.appendChild(container)
+  const root = createRoot(container)
+  const turn = { turn: 1, end: { time: Date.now() - 60_000 } }
+  const render = (sessionId) => actFn(async () => {
+    root.render(React.createElement(tailEntry.component, { sessionId, turn }))
+  })
+  try {
+    await render('s-switch-old')
+    await settle()
+    const old = esInstances.find((es) => es.url.includes('session=s-switch-old'))
+    await actFn(async () => old.emit({ turn: 1, text: '旧会话尾注' }))
+    assert.match(container.textContent, /旧会话尾注/)
+    await render('s-switch-new')
+    await settle()
+    const fresh = esInstances.find((es) => es.url.includes('session=s-switch-new'))
+    assert.equal(old.readyState, FakeEventSource.CLOSED)
+    assert.ok(fresh)
+    assert.ok(!container.textContent.includes('旧会话尾注'))
+    assert.ok(fetchCalls.some((url) => url.includes('/quips?session=s-switch-new')))
+    await actFn(async () => fresh.emit({ state: 'generating', turn: 1 }))
+    assert.ok(container.querySelector('[data-quip-waiting]'))
+    await actFn(async () => fresh.emit({ turn: 1, text: '新会话尾注' }))
+    assert.match(container.textContent, /新会话尾注/)
+    assert.equal(container.querySelector('[data-quip-waiting]'), null)
+  } finally {
+    await actFn(async () => root.unmount())
+    container.remove()
+  }
+}
+
+// ---- 英文词典及含单引号会话 ID 的复制定位命令 ----
+{
+  const container = document.createElement('div')
+  document.body.appendChild(container)
+  const root = createRoot(container)
+  const savedSession = fullRecord.session
+  const savedLang = document.documentElement.lang
+  const clipboard = Object.getOwnPropertyDescriptor(globalThis.navigator, 'clipboard')
+  let copied
+  const click = (node) => actFn(async () => { node.click() })
+  document.documentElement.lang = 'en-US'
+  fullRecord.session = "example's session"
+  generationListMock = [{ ...listRecord, session: fullRecord.session }]
+  Object.defineProperty(globalThis.navigator, 'clipboard', {
+    configurable: true, value: { async writeText(value) { copied = value } },
+  })
+  try {
+    await actFn(async () => {
+      root.render(React.createElement(React.Fragment, null,
+        React.createElement(settingsEntry.component),
+        React.createElement(tailEntry.component, { sessionId: 's-fallback', turn: 3 }),
+      ))
+    })
+    await settle()
+    assert.equal(container.querySelector('.qp-save-bar button:last-child').textContent, 'Save')
+    assert.match(container.querySelector('.qp-tail').title, /438 in \/ 128 out/)
+    const records = container.querySelector('[aria-label="View generation log"]')
+    assert.ok(records)
+    await click(records)
+    await settle()
+    assert.ok([...container.querySelectorAll('button')].some((button) => button.textContent === 'Refresh records'))
+    await click(container.querySelector('.qp-gen-row'))
+    await settle()
+    const diagnostics = container.querySelector('.qp-gen-diag button')
+    assert.equal(diagnostics.textContent, 'Diagnostics & log lookup')
+    await click(diagnostics)
+    const copy = container.querySelector('.qp-gen-locate button')
+    assert.equal(copy.textContent, 'Copy locate command')
+    await click(copy)
+    assert.equal(copied, container.querySelector('.qp-gen-cmd').textContent)
+    assert.ok(copied.includes(String.raw`-name 'example'\''s session' -exec`))
+    assert.ok(copied.includes("jq 'select(.seq==105)'"))
+  } finally {
+    generationListMock = null
+    fullRecord.session = savedSession
+    document.documentElement.lang = savedLang
+    if (clipboard === undefined) delete globalThis.navigator.clipboard
+    else Object.defineProperty(globalThis.navigator, 'clipboard', clipboard)
+    await actFn(async () => root.unmount())
+    container.remove()
+  }
+}
+
+dom.window.close()
+if (!process.exitCode) console.log('client jsdom render smoke: ALL OK')

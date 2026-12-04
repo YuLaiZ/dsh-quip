@@ -11,15 +11,17 @@
  * 宿主协议里不存在字符串 reason 与 chunk 顶层 error 字段。
  */
 import assert from 'node:assert/strict'
-import { existsSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { cpSync, existsSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join, dirname } from 'node:path'
 import { pathToFileURL } from 'node:url'
-import { apply, pluginRecordOf, isCurrentQuipRecord, textOfRecord, PURGED_RECORD_TYPE, candidateSessionModules, probeHostSessionUrl, Config } from '../src/index.js'
-import { NEUTRAL_FALLBACKS, NEUTRAL_FALLBACKS_EN, SKIP_SENTINEL, STYLE_IDS, buildOutputRules, buildSystemPrompt, fallbackPoolOf } from '../src/styles.js'
+import { NEUTRAL_FALLBACKS, NEUTRAL_FALLBACKS_EN, SKIP_SENTINEL, STYLE_IDS, buildOutputRules, buildSystemPrompt, fallbackPoolOf, isSkipSentinel } from '../src/styles.js'
 
 // ---- 临时目录：假 dsh-session 包 + 生成记录目录 ----
-const root = mkdtempSync(join(tmpdir(), 'dsh-quip-test-'))
+const root = realpathSync(mkdtempSync(join(tmpdir(), 'dsh-quip-test-')))
+process.once('exit', () => rmSync(root, { recursive: true, force: true }))
+const dataDir = join(root, 'data')
 // 复刻真实布局：<root>/node_modules/@deepseek-ai/{dsh, dsh-session}，DSH_INSTALL_DIR 指向前者。
 // createRequire 从 dsh/package.json 解析 '@deepseek-ai/dsh-session' 时向上能找到同级目录。
 const scopeDir = join(root, 'node_modules', '@deepseek-ai')
@@ -32,6 +34,7 @@ writeFileSync(join(fakeSessionDir, 'package.json'), JSON.stringify({
 writeFileSync(join(fakeSessionDir, 'lib', 'index.js'), [
   'export const calls = []',
   'export const state = { mode: "ok" }',
+  'export class Session { append(events) { return events.length } }',
   'export function appendPluginRecord(session, type, data) {',
   '  calls.push({ session, type, data })',
   '  if (state.mode === "brand") throw new TypeError("Receiver must be an instance of class Session")',
@@ -41,20 +44,27 @@ writeFileSync(join(fakeSessionDir, 'lib', 'index.js'), [
 ].join('\n'))
 process.env.DSH_INSTALL_DIR = join(scopeDir, 'dsh')
 process.env.QUIP_TIMEOUT_MS = '150'
-// index.js 在模块顶层读 QUIP_DATA_DIR，而静态 import 会被提升到这里之前——
-// 所以数据目录只能由启动命令传入（见 package.json 的 test 脚本）。这里防御性
-// 断言：没设就立即失败，绝不写到真实的 ~/.dsh/quip/。
-assert.ok(process.env.QUIP_DATA_DIR, 'QUIP_DATA_DIR must be set by the test runner (refusing to touch ~/.dsh/quip)')
+// 生成记录模块在初始化时读取数据目录。
+process.env.QUIP_DATA_DIR = dataDir
+const {
+  apply, pluginRecordOf, isCurrentQuipRecord, textOfRecord, PURGED_RECORD_TYPE,
+  candidateSessionModules, probeHostSessionUrl, resolveSessionWriter, Config,
+} = await import('../src/index.js')
 const fakeSession = await import(pathToFileURL(join(fakeSessionDir, 'lib', 'index.js')).href)
 
 // ---- mock ctx ----
 const routes = new Map()
 const listeners = []
+const disposers = []
+const warnings = []
+let configEditorAvailable = true
+let providers = [{ id: 'deepseek', name: 'DeepSeek' }]
 let generatedCalls = []
 let streamMode = 'ok'
 /** gatedFinish 流模式的放行闸：resolve 之前流停在 finish 之前（构造「quip 帧即将推出」的精确时机）。 */
 let finishGate = null
 let finishGateResolve = null
+let onStreamStart = null
 /** 活会话表（ctx.get('sessions') 的替身）：/quips 的 watch.subagent 优先查这里。 */
 const liveSessions = new Map()
 /** readSession 调用计数：证明「不为判断子代理读日志」。 */
@@ -65,6 +75,7 @@ let localePreference = 'zh'
 let settingsDescribeThrows = false
 let applyConfigEdits = false
 
+const LONG_OUTPUT = '鲸'.repeat(500) + '原文末尾'
 const okStream = (text) => (async function* () {
   for (const piece of text.match(/./gu) ?? []) {
     yield { type: 'text-delta', index: 0, text: piece }
@@ -75,7 +86,7 @@ const okStream = (text) => (async function* () {
 
 const ctx = {
   llm: {
-    listProviders: () => [{ id: 'deepseek', name: 'DeepSeek' }],
+    listProviders: () => providers,
     listModels: async () => [{ id: 'deepseek-chat' }, { id: 'deepseek-reasoner' }],
     // 精确模型元数据：声明从低到高的思考等级（与真实 adapter 的 efforts 排列一致）。
     // 注意宿主里必须用 resolveModelInfo——resolveModel 是基类占位，永远不带 reasoning。
@@ -90,6 +101,7 @@ const ctx = {
     }),
     stream: (options) => {
       generatedCalls.push(options)
+      onStreamStart?.(options)
       if (streamMode === 'hang') {
         return (async function* () {
           yield { type: 'text-delta', index: 0, text: '半句' }
@@ -115,6 +127,8 @@ const ctx = {
           yield { type: 'finish', reason: { kind: 'error', failure: { message: 'insufficient quota', code: 'ACCOUNT_QUOTA_EXCEEDED', status: 429 } } }
         })()
       }
+      if (streamMode === 'oversize') return okStream(LONG_OUTPUT)
+      if (streamMode === 'action') return okStream(SKIP_SENTINEL + '只是引用，活已经干完了')
       if (streamMode === 'quoted') return okStream('"把引号也当成我的一部分"')
       if (streamMode === 'errorPartial') {
         return (async function* () {
@@ -191,8 +205,7 @@ const ctx = {
         })()
       }
       if (streamMode === 'gatedFinish') {
-        // 正文先到、finish 等 gate：generate 会停在流中途，测试 resolve gate 后，
-        // pushQuip 与 finally 之间只剩微任务——dispose 可借微任务节拍命中该窗口
+        // 正文先到，finish 由测试放行；测试再通过 SSE 写入钩子观察终态。
         return (async function* () {
           yield { type: 'text-delta', index: 0, text: '闸门后的一句' }
           await finishGate
@@ -203,14 +216,15 @@ const ctx = {
       return okStream('（叉腰）这波我自己都觉得很可以')
     },
   },
-  logger: { info: () => {}, debug: () => {}, warn: () => {}, error: () => {} },
+  logger: { info: () => {}, debug: () => {}, warn: (...args) => warnings.push(args), error: () => {} },
   on: (name, listener) => {
     listeners.push({ name, listener })
     return () => {}
   },
   effect: (setup) => {
     const dispose = setup()
-    return () => dispose?.()
+    disposers.push(dispose)
+    return dispose
   },
   get: (name) => {
     if (name === 'webServer') {
@@ -235,7 +249,7 @@ const ctx = {
       // 活会话表（内存会话服务）：get 返回带 header 的活会话对象
       return { get: (id) => liveSessions.get(id) }
     }
-    if (name === 'configEditor') {
+    if (name === 'configEditor' && configEditorAvailable) {
       // /config 写回：edit 收到 entry 与 fn(current)，fn 的返回值就是新配置
       return { edit: async (_entry, fn) => {
         const edited = fn(config)
@@ -270,6 +284,7 @@ const currentRecord = (turn, step, kind, text, pluginExtra = {}) => ({
   after: { seq: 1, messageId: 'a', turnEndSeq: 2 },
   plugin: { name: 'dsh-quip', source: kind === 'model' ? 'model' : 'fallback', outcome: 'ok', ...pluginExtra },
 })
+const rewindEvents = []
 const coldLogEvents = [
   { type: 'turn/start', seq: 1, time: 1, data: { turn: 1 } },
   { type: 'plugin:other/x', seq: 2, time: 2, ignorable: true, data: {} },
@@ -377,7 +392,8 @@ const modelLiveEvents = [
 /** volatile 夹具的快照 header：测试中途可改，用来验证 dispose 后冷读重新判定（表已清）。 */
 let volatileSubagentHeader = { origin: 'subagent', delegationDepth: 1 }
 function logFixtureOf(id) {
-  if (id === 'session-fresh') return { events: [] }
+  if (id === 'session-rewind-quips') return { events: rewindEvents }
+  if (id === 'session-fresh' || id.startsWith('session-regression-')) return { events: [] }
   if (id === 'session-lang-auto') return { events: [], session: { origin: null, delegationDepth: 0 } }
   if (id === 'session-dedupe') return { events: dedupeEvents }
   if (id === 'session-reload') return { events: reloadEvents }
@@ -500,23 +516,34 @@ const config = {
 // 旧版单文件：首条 ts 取 2024-06-01 12:00:00 本地时间，迁移后应命名为 generations-20240601-120000.jsonl；
 // 用旧字段 cleaned（最终文本）验证加载时的字段归一化。
 const LEGACY_TS = new Date(2024, 5, 1, 12, 0, 0).getTime()
-mkdirSync(process.env.QUIP_DATA_DIR, { recursive: true })
-writeFileSync(join(process.env.QUIP_DATA_DIR, 'generations.jsonl'),
+mkdirSync(dataDir, { recursive: true })
+writeFileSync(join(dataDir, 'generations.jsonl'),
   JSON.stringify({ ts: LEGACY_TS, session: 'session-legacy', turn: 90001, raw: 'ignored', cleaned: '旧格式的最终文本', source: 'model', maxTokens: 128 }) + '\n')
 // 已满的文件：名字要排在迁移文件之后（= 目录里最新），这样下一条记录才会另起新文件
 const PREFILL_NAME = 'generations-20250101-000000.jsonl'
-mkdirSync(join(process.env.QUIP_DATA_DIR, 'generations'), { recursive: true })
-writeFileSync(join(process.env.QUIP_DATA_DIR, 'generations', PREFILL_NAME),
+mkdirSync(join(dataDir, 'generations'), { recursive: true })
+writeFileSync(join(dataDir, 'generations', PREFILL_NAME),
   Array.from({ length: 500 }, (_, i) => JSON.stringify({ ts: LEGACY_TS + 100000 + i, session: 'session-prefill', turn: 10000 + i, text: 'prefill ' + i, file: PREFILL_NAME })).join('\n') + '\n')
 
-apply(ctx, config)
+// 记录真实心跳句柄，卸载测试核对 clearInterval 收到的是同一个句柄。
+const setIntervalNormally = globalThis.setInterval
+let heartbeat
+try {
+  globalThis.setInterval = (...args) => {
+    heartbeat = setIntervalNormally(...args)
+    return heartbeat
+  }
+  apply(ctx, config)
+} finally {
+  globalThis.setInterval = setIntervalNormally
+}
 
 // ---- helpers ----
 function makeRes() {
   const res = {
     statusCode: 0, headers: {}, body: '', events: [],
     writeHead(status, headers) { this.statusCode = status; this.headers = headers },
-    end(payload) { this.body = payload ?? '' },
+    end(payload) { this.ended = true; this.body = payload ?? '' },
     write(frame) { this.events.push(frame) },
   }
   return res
@@ -528,6 +555,7 @@ const emit = (event, sess = session) => {
   }
 }
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+const drain = () => new Promise((resolve) => setImmediate(resolve))
 
 /** 取某轮的完整生成记录：列表里按 turn 找到它的 ts，再按 session + ts 取全文。 */
 const fullTraceOf = async (turn, sessionId = 'session-test-1') => {
@@ -674,7 +702,7 @@ assert.deepEqual(fakeSession.calls[0].data.usage, { inputTokens: 321, outputToke
   const res = makeRes()
   await routes.get('/api/quip/v1/health').handler({}, res)
   const body = JSON.parse(res.body)
-  assert.equal(routes.get('/api/quip/v1/health').auth, 'anonymous', 'health is anonymous for out-of-process diagnostics')
+  assert.equal(res.statusCode, 200)
   assert.equal(body.persistence.appended, 1)
   assert.equal(body.persistence.failed, 0)
   assert.equal(body.persistence.writerLabel, 'host-resolve', 'writer resolved via standard resolution candidate')
@@ -776,8 +804,7 @@ assert.deepEqual(fakeSession.calls[0].data.usage, { inputTokens: 321, outputToke
   // 默认 32 不截断：上面的 session-cold-1 夹具只有 2 条完整记录，全量恢复（复用其断言）
 }
 
-// status 匿名；返回配置 + 每个模型的思考等级元数据（设置卡下拉用）
-assert.equal(routes.get('/api/quip/v1/status').auth, 'anonymous')
+// status 返回配置 + 每个模型的思考等级元数据（设置卡下拉用）
 // defaults 的测试基准：Schema 里每个字段的 .default(...) 值（与 currentConfig
 // 的兜底值一一对应）。host 不另抄常量表，接口数据直接来自 Config({})；
 // 这里先锁死 Config({}) 的行为本身，再断言接口字段
@@ -876,7 +903,15 @@ const schemaDefaults = {
   assert.equal(configEdits.length, editsBeforeCustom + 1, 'valid custom config commits via configEditor')
 }
 
+// ---- 所有插件端点都走宿主默认认证 ----
+assert.deepEqual([...routes.keys()].sort(), ['config', 'generations', 'health', 'quips', 'status', 'watch']
+  .map((endpoint) => '/api/quip/v1/' + endpoint))
+for (const [path, route] of routes) {
+  assert.equal(route.auth, undefined, `${path} inherits host authentication`)
+}
+
 // ---- 流程 2：品牌检查失败必须可见 ----
+const warningsBeforeBrandFailure = warnings.length
 fakeSession.state.mode = 'brand'
 emit({ type: 'turn/start', time: Date.now() - 1000, data: { turn: 2 }, seq: 6 })
 emit({ type: 'user/message', time: Date.now() - 1000, data: { source: { kind: 'user' }, content: [{ type: 'text', text: '再检查下' }] }, seq: 7 })
@@ -884,6 +919,8 @@ emit({ type: 'assistant/message', time: Date.now(), data: { message: { content: 
 emit({ type: 'turn/end', time: Date.now(), data: { turn: 2, reason: { kind: 'completed' } }, seq: 9 })
 await wait(120)
 
+assert.ok(warnings.slice(warningsBeforeBrandFailure).some(([format, name, message]) =>
+  format.includes('plugin record append failed') && name === 'TypeError' && message.includes('Receiver must be an instance')))
 assert.equal(fakeSession.calls.length, 2, 'second append attempted (not short-circuited)')
 {
   const res = makeRes()
@@ -896,11 +933,11 @@ assert.equal(fakeSession.calls.length, 2, 'second append attempted (not short-ci
   assert.equal(body.persistence.ok, false, 'health reports not ok after a failed append')
 }
 // 俏皮话本身仍在内存里（SSE/端点可读），不因持久化失败丢句。
-// 首次 /quips 已把冷读夹具的 2 条历史补进缓存：列表 = 历史 2 条 + turn 1 + turn 2
+// 夹具中的历史轮次 5、7 晚于新起点 2，回退会把它们从缓存裁掉。
 {
   const res = makeRes()
   await routes.get('/api/quip/v1/quips').handler({ url: '/api/quip/v1/quips?session=session-test-1' }, res)
-  assert.equal(JSON.parse(res.body).quips.length, 4)
+  assert.deepEqual(JSON.parse(res.body).quips.map((quip) => quip.turn), [1, 2])
 }
 fakeSession.state.mode = 'ok'
 
@@ -929,6 +966,15 @@ fakeSession.state.mode = 'ok'
   assert.equal(quipFrame.turn, 3)
   assert.ok(typeof quipFrame.text === 'string' && quipFrame.text !== '', 'the quip frame carries the shown text')
   assert.equal(frames.some((frame) => JSON.parse(frame.slice(6)).state === 'done'), false, 'no done frame follows a pushed quip frame')
+
+  // 第 3 轮恢复正常写入后，健康状态恢复，累计失败次数仍保留。
+  const health = makeRes()
+  await routes.get('/api/quip/v1/health').handler({}, health)
+  const { persistence } = JSON.parse(health.body)
+  assert.equal(persistence.appended, 2)
+  assert.equal(persistence.failed, 1)
+  assert.equal(persistence.lastError, null)
+  assert.equal(persistence.ok, true, 'health recovers after the next successful append')
 }
 
 // ---- 流程 4：开关关闭、error 轮次、子代理 ----
@@ -1657,12 +1703,14 @@ await wait(500) // > QUIP_TIMEOUT_MS(150) + 余量
   }
 }
 
-// ---- 流程 6e：POST /config 写回（timeoutSeconds 校验与夹取） ----
+// ---- 流程 6e：POST /config 写回（timeoutSeconds 类型与范围校验） ----
 {
   const editsBefore = configEdits.length
-  const ok = await postConfig({ config: { timeoutSeconds: 9999, redact: false } })
-  assert.equal(ok.status, 200, 'a numeric timeoutSeconds is accepted')
-  assert.equal(configEdits.at(-1).timeoutSeconds, 600, 'out-of-range values are clamped to 600 before the editor')
+  const ok = await postConfig({ config: { timeoutSeconds: 600, redact: false } })
+  assert.equal(ok.status, 200, 'an in-range timeoutSeconds is accepted')
+  assert.equal(configEdits.at(-1).timeoutSeconds, 600, 'the validated value reaches the editor')
+  const outOfRange = await postConfig({ config: { timeoutSeconds: 9999 } })
+  assert.equal(outOfRange.status, 400, 'out-of-range timeoutSeconds is rejected')
   assert.equal(configEdits.at(-1).redact, false, 'redact passes through to the editor')
   const bad = await postConfig({ config: { timeoutSeconds: 'abc' } })
   assert.equal(bad.status, 400, 'a non-numeric timeoutSeconds is rejected')
@@ -1672,12 +1720,12 @@ await wait(500) // > QUIP_TIMEOUT_MS(150) + 余量
 
 // ---- 生成记录落盘：按 500 条分文件、只追加不重写、永久保留 ----
 {
-  const dir = join(process.env.QUIP_DATA_DIR, 'generations')
+  const dir = join(dataDir, 'generations')
   const names = readdirSync(dir).sort()
   // 预置的满文件 + 迁移进来的旧文件 + 本次运行新建的文件；旧版单文件已不在数据目录根下
   assert.deepEqual(names.slice(0, 2), ['generations-20240601-120000.jsonl', PREFILL_NAME], 'legacy file migrated with its first-record stamp; prefill kept')
   assert.equal(names.length, 3, 'a full file makes the next record start a new file')
-  assert.equal(existsSync(join(process.env.QUIP_DATA_DIR, 'generations.jsonl')), false, 'legacy single file was moved, not copied')
+  assert.equal(existsSync(join(dataDir, 'generations.jsonl')), false, 'legacy single file was moved, not copied')
   const freshName = names[2]
   assert.match(freshName, /^generations-\d{8}-\d{6}\.jsonl$/, 'file name is the first record\'s local time')
   const lines = readFileSync(join(dir, freshName), 'utf8').split('\n').filter(Boolean)
@@ -1731,7 +1779,10 @@ await wait(500) // > QUIP_TIMEOUT_MS(150) + 余量
   const beforeList = JSON.parse(before.body).generations
   assert.equal(beforeList.length, 500, 'memory cap: at most GEN_MEMORY_LIMIT records')
   assert.ok(beforeList.some((entry) => entry.session === 'session-prefill'), 'pre-existing file is loaded into memory')
-  rmSync(join(process.env.QUIP_DATA_DIR, 'generations', PREFILL_NAME))
+  const capped = makeRes()
+  await routes.get('/api/quip/v1/generations').handler({ url: '/api/quip/v1/generations?limit=1000' }, capped)
+  assert.equal(JSON.parse(capped.body).generations.length, 500, 'limit=1000 cannot exceed the 500-record memory cap')
+  rmSync(join(dataDir, 'generations', PREFILL_NAME))
   const after = makeRes()
   await routes.get('/api/quip/v1/generations').handler({ url: '/api/quip/v1/generations?limit=500' }, after)
   const afterList = JSON.parse(after.body).generations
@@ -1742,17 +1793,13 @@ await wait(500) // > QUIP_TIMEOUT_MS(150) + 余量
   assert.equal('raw' in legacy, false, 'legacy raw is dropped on load')
   assert.equal('maxTokens' in legacy, false, 'legacy maxTokens is dropped on load (the disk line keeps it)')
   assert.equal(legacy.file, 'generations-20240601-120000.jsonl', 'legacy record names the migrated file')
-  // limit 上限 500：请求 1000 也只给 500
-  const capped = makeRes()
-  await routes.get('/api/quip/v1/generations').handler({ url: '/api/quip/v1/generations?limit=1000' }, capped)
-  assert.equal(JSON.parse(capped.body).generations.length, 41)
 }
 
 // ---- status：暴露记录目录的真实路径（面板「打开记录文件夹」用） ----
 {
   const res = makeRes()
   await routes.get('/api/quip/v1/status').handler({ url: '/api/quip/v1/status' }, res)
-  assert.equal(JSON.parse(res.body).dataDir, realpathSync(join(process.env.QUIP_DATA_DIR, 'generations')), 'dataDir is the real path of the records dir')
+  assert.equal(JSON.parse(res.body).dataDir, realpathSync(join(dataDir, 'generations')), 'dataDir is the real path of the records dir')
 }
 
 
@@ -1760,8 +1807,14 @@ await wait(500) // > QUIP_TIMEOUT_MS(150) + 余量
 
 // ---- 本批次 helpers ----
 /** 注册一个 SSE 订阅者（mock req 的 close 永不触发，帧累积在 res.events）。 */
-const attachWatcher = (sessionId) => {
+const attachWatcher = (sessionId, onFrame) => {
   const res = makeRes()
+  if (onFrame) {
+    res.write = (frame) => {
+      res.events.push(frame)
+      if (frame.startsWith('data: ')) onFrame(JSON.parse(frame.slice(6)))
+    }
+  }
   const req = { url: `/api/quip/v1/watch?session=${encodeURIComponent(sessionId)}`, on: () => {} }
   routes.get('/api/quip/v1/watch').handler(req, res)
   return res
@@ -1782,11 +1835,14 @@ const watchOf = async (sessionId) => {
   return JSON.parse(res.body).watch
 }
 /** 一轮完整事件（turn/start → user → assistant → turn/end）。 */
-const runTurnOn = async (sess, turn, userText) => {
+const emitTurnOn = (sess, turn, userText, reason = 'completed') => {
   emit({ type: 'turn/start', time: Date.now() - 1000, data: { turn }, seq: 9000 + turn }, sess)
   emit({ type: 'user/message', time: Date.now() - 900, data: { source: { kind: 'user' }, content: [{ type: 'text', text: userText }] }, seq: 9000.1 + turn }, sess)
   emit({ type: 'assistant/message', time: Date.now() - 500, data: { turn, step: 1, message: { id: `asst-b2-${turn}`, source: { kind: 'model', provider: 'deepseek', model: 'deepseek-chat' }, content: [{ type: 'text', text: `第二批次第 ${turn} 轮的回复` }] } }, seq: 9000.2 + turn }, sess)
-  emit({ type: 'turn/end', time: Date.now(), data: { turn, reason: { kind: 'completed' } }, seq: 9000.3 + turn }, sess)
+  emit({ type: 'turn/end', time: Date.now(), data: { turn, reason: { kind: reason } }, seq: 9000.3 + turn }, sess)
+}
+const runTurnOn = async (...args) => {
+  emitTurnOn(...args)
   await wait(120)
 }
 
@@ -1886,7 +1942,7 @@ const runTurnOn = async (sess, turn, userText) => {
   const sessRestart = { id: 'session-keep-restart', header: { origin: null, delegationDepth: 0 } }
   // dispose 等价「重启清空内存」；此后不请求 /quips（不冷读），直接生成 1 轮
   disposeSession(sessRestart)
-  await runTurnOn(sessRestart, 330, '重启后直接生成轮')
+  await runTurnOn({ ...sessRestart }, 330, '重启后直接生成轮')
   const readsRestart = sessionQueryReads
   const restartList = await quipsOf(sessRestart.id)
   assert.deepEqual(
@@ -2077,7 +2133,7 @@ const runTurnOn = async (sess, turn, userText) => {
   assert.ok(matPre.includes('重载历史模型句甲') && matPre.includes('重载历史模型句乙'), 'a cold first turn restores history from the log')
   assert.ok(!matPre.includes('重载兜底句'), 'the restored history still excludes fallback lines')
   disposeSession(sessR) // 清 quips / sessionModels / watchers —— 模拟重载后的空内存
-  await runTurnOn(sessR, 231, '重载后轮')
+  await runTurnOn({ ...sessR }, 231, '重载后轮')
   const matR = generatedCalls.at(-1).messages[0].content[0].text
   assert.ok(matR.includes('已经用过的尾注') && matR.includes('重载历史模型句乙'), 'the first turn after a memory wipe still carries history from the log')
   assert.ok(!matR.includes('重载兜底句'), 'the post-wipe history still excludes fallback lines')
@@ -2125,6 +2181,68 @@ const runTurnOn = async (sess, turn, userText) => {
   assert.deepEqual((await watchOf('session-dispose')).generating, [], 'dispose: the in-flight turn is cleared from watch.generating')
 }
 
+// ---- 回退：旧生成退出不清理新占位，冷读过滤旧分支并恢复半行后的本地记录 ----
+{
+  const sess = { id: 'session-rewind-quips', header: {} }
+  await watchOf(sess.id)
+  const watcher = attachWatcher(sess.id)
+  const base = Date.now() - 1000
+  const send = (type, seq, data) => {
+    const event = { type, seq, time: base + seq, data }
+    rewindEvents.push(event)
+    emit(event, sess)
+  }
+  const start = (turn, seq) => send('turn/start', seq, { turn })
+  const end = (turn, seq) => {
+    send('user/message', seq - 1, { source: { kind: 'user' }, content: [{ type: 'text', text: '生成素材' }] })
+    send('turn/end', seq, { turn, reason: { kind: 'completed' } })
+  }
+  start(2, 20)
+  const oldRecord = { ...currentRecord(2, 1, 'model', '旧分支'), after: { turnEndSeq: 23 } }
+  streamMode = 'hang'
+  end(2, 23)
+  rewindEvents.push({ type: 'plugin:dsh-quip/quip', seq: 24, time: base + 24, ignorable: true, data: oldRecord })
+  await drain()
+  const oldCall = generatedCalls.at(-1)
+  assert.equal(oldCall.sessionId, sess.id, JSON.stringify(dataFramesOf(watcher)))
+  const oldSignal = oldCall.signal
+  assert.equal(oldSignal.aborted, false)
+  finishGate = new Promise((resolve) => { finishGateResolve = resolve })
+  streamMode = 'gatedFinish'
+  start(2, 30)
+  end(2, 33)
+  assert.equal(oldSignal.aborted, true)
+  await drain()
+  const oldTraceResult = await fullTraceOf(2, sess.id)
+  assert.equal(oldTraceResult.turnEndSeq, 23)
+  assert.equal(oldTraceResult.outcome, 'aborted')
+  assert.equal(oldTraceResult.failure?.code, 'turn-rewound')
+  assert.deepEqual((await watchOf(sess.id)).generating, [2], 'old task cleanup preserves the replacement task')
+  finishGateResolve()
+  await drain()
+  const frames = dataFramesOf(watcher)
+  assert.deepEqual(frames.map((frame) => frame.state ?? 'quip'), ['generating', 'rewind', 'generating', 'quip'])
+  assert.equal(frames.at(-1).text, '闸门后的一句')
+  assert.equal((await fullTraceOf(2, sess.id)).turnEndSeq, 33)
+  disposeSession(sess)
+  streamMode = 'ok'
+  finishGate = null
+  finishGateResolve = null
+
+  const trace = { session: sess.id, turn: 2, ts: base + 35, durationMs: 1, turnEndSeq: 33,
+    messageId: 'local-rewind-2', text: '新分支的本地恢复', source: 'model', writeSessionLog: true, recordSeq: null }
+  const oldTrace = { ...trace, turn: 3, ts: base + 26, turnEndSeq: 26, messageId: 'old-3', text: '回退点之后的旧分支' }
+  const fixture = join(dataDir, 'generations', 'generations-20990101-000000.jsonl')
+  writeFileSync(fixture, ['{"ts":' + JSON.stringify(trace), JSON.stringify(oldTrace), ''].join('\n'))
+  try {
+    const res = makeRes()
+    await routes.get('/api/quip/v1/quips').handler({ url: '/api/quip/v1/quips?session=' + sess.id }, res)
+    assert.deepEqual(JSON.parse(res.body).quips.map((entry) => entry.text), [trace.text])
+  } finally {
+    rmSync(fixture)
+  }
+}
+
 // ---- 批次 F：轮次中途重载后恢复会话模型 ----
 {
   streamMode = 'ok'
@@ -2157,39 +2275,42 @@ const runTurnOn = async (sess, turn, userText) => {
 // ---- 批次 G：session/disposed 不给已推出 quip 帧的在途生成补 done ----
 {
   const sess = { id: 'session-dispose-quip', header: { origin: null, delegationDepth: 0 } }
-  const w = attachWatcher(sess.id)
-  // 同一会话两条并发生成：A 停在 finish 之前等闸门（即将推出 quip 帧），B 挂死（远未到 quip 帧）
-  finishGate = new Promise((resolve) => { finishGateResolve = resolve })
-  // mock 的 stream 工厂在「调用时」读 streamMode，而 generate 的 stream 调用发生在微任务
-  // 链里——所以必须先等 A 真正挂上闸门，再切 hang 去启动 B
-  streamMode = 'gatedFinish'
-  emit({ type: 'turn/start', time: Date.now() - 1000, data: { turn: 260 }, seq: 9260 }, sess)
-  emit({ type: 'user/message', time: Date.now() - 900, data: { source: { kind: 'user' }, content: [{ type: 'text', text: '门槛轮 A' }] }, seq: 9260.1 }, sess)
-  emit({ type: 'turn/end', time: Date.now(), data: { turn: 260, reason: { kind: 'completed' } }, seq: 9260.2 }, sess)
-  await wait(20) // A 已挂上闸门（远小于 150ms 超时）
-  streamMode = 'hang'
-  emit({ type: 'turn/start', time: Date.now() - 800, data: { turn: 261 }, seq: 9261 }, sess)
-  emit({ type: 'user/message', time: Date.now() - 700, data: { source: { kind: 'user' }, content: [{ type: 'text', text: '挂起轮 B' }] }, seq: 9261.1 }, sess)
-  emit({ type: 'turn/end', time: Date.now(), data: { turn: 261, reason: { kind: 'completed' } }, seq: 9261.2 }, sess)
-  await wait(20) // B 挂死；A 仍在闸门后：两条都在索引里
-  // 放行闸门，并在 quip 帧出现的那个微任务拍上触发 session/disposed——
-  // 此刻 A 已推出 quip 帧、还挂在 await persisted（索引未摘除），B 仍是未推帧的在途生成
-  let ticks = 0
-  const disposeWhenQuipPushed = () => {
-    if (dataFramesOf(w).some((f) => f.turn === 260 && f.text !== undefined)) {
-      disposeSession(sess)
-      return
+  await watchOf(sess.id)
+  const { promise: disposed, resolve: signalDisposed } = Promise.withResolvers()
+  const w = attachWatcher(sess.id, (frame) => {
+    if (frame.turn === 260 && frame.text !== undefined) {
+      // write 后的微任务在生成任务标记 quipPushed 之后、等待持久化结束之前执行。
+      queueMicrotask(() => {
+        disposeSession(sess)
+        signalDisposed()
+      })
     }
-    ticks += 1
-    assert.ok(ticks <= 5000, 'the quip frame never arrived within the microtask tick budget')
-    queueMicrotask(disposeWhenQuipPushed)
+  })
+  const { promise: gate, resolve: finishA } = Promise.withResolvers()
+  finishGate = gate
+  const start = (turn, mode) => {
+    const { promise, resolve } = Promise.withResolvers()
+    onStreamStart = resolve
+    streamMode = mode
+    emitTurnOn(sess, turn, '关闭时仍在生成')
+    return promise
   }
-  finishGateResolve()
-  queueMicrotask(disposeWhenQuipPushed)
-  await wait(120)
+  const [a, b] = [await start(260, 'gatedFinish'), await start(261, 'hang')]
+  onStreamStart = null
+  assert.equal(a.signal.aborted, false)
+  assert.equal(b.signal.aborted, false)
+  assert.deepEqual((await watchOf(sess.id)).generating, [260, 261])
+  finishA()
+  // 让测试在缺帧时明确失败，而非留在永远无法兑现的顶层 await。
+  await drain()
+  assert.ok(dataFramesOf(w).some((frame) => frame.turn === 260 && frame.text !== undefined))
+  await disposed
+  await drain()
+  assert.equal(a.signal.aborted, true, 'dispose saw A in flight even though its quip frame was already sent')
+  assert.equal(b.signal.aborted, true, 'dispose aborted the still-hanging B stream')
+  assert.equal(w.ended, true)
   streamMode = 'ok'
   finishGate = null
-  finishGateResolve = null
   const frames = dataFramesOf(w)
   assert.deepEqual(frames[0], { state: 'generating', turn: 260 }, 'dispose-late: turn A had announced generating')
   const quipFrameA = frames.find((f) => f.turn === 260 && f.text !== undefined)
@@ -2370,6 +2491,8 @@ const runTurnOn = async (sess, turn, userText) => {
       lang, Object.fromEntries(STYLE_IDS.map((id) => [id, fallbackPoolOf(id, lang)])),
     ]))
     assert.deepEqual(status.styleFallbacksByLang, expected)
+    assert.equal(status.styleFallbacksByLang.zh.bigfish[0], '活干完了，本鱼先去扒两口白饭')
+    assert.equal(status.styleFallbacksByLang.en.bigfish[0], 'Job done—Whale-chan is clocking out for lunch.')
     assert.deepEqual(status.styleFallbacks, expected.en)
     assert.deepEqual(status.neutralFallbacksByLang, { zh: NEUTRAL_FALLBACKS, en: NEUTRAL_FALLBACKS_EN })
     assert.deepEqual(status.neutralFallbacks, NEUTRAL_FALLBACKS_EN)
@@ -2404,6 +2527,7 @@ const runTurnOn = async (sess, turn, userText) => {
     await runTurnOn(sess, 304, '检查空 customPrompt 回退默认风格兜底')
     const degradedTrace = await fullTraceOf(304, sess.id)
     assert.equal(degradedTrace.style, 'bigfish', 'empty customPrompt degrades effective style to default bigfish')
+    assert.doesNotMatch(degradedTrace.material, /^【本轮(?:工具使用|耗时)】/m, 'effective bigfish omits tools and duration')
     assert.equal(degradedTrace.source, 'fallback')
     assert.ok(fallbackPoolOf('bigfish', 'zh').includes(degradedTrace.text), 'degraded style uses default bigfish fallback pool rather than customFallbacks')
     assert.notEqual(degradedTrace.text, '不应生效的自定义兜底')
@@ -2417,7 +2541,7 @@ const runTurnOn = async (sess, turn, userText) => {
 
 // ---- 写入会话日志默认关闭，实时与冷读的尾注仍由插件提供 ----
 {
-  const sess = { id: 'session-write-toggle', header: { origin: null, delegationDepth: 0 } }
+  let sess = { id: 'session-write-toggle', header: { origin: null, delegationDepth: 0 } }
   const before = fakeSession.calls.length
   const watcher = attachWatcher(sess.id)
   const getQuips = async () => {
@@ -2450,6 +2574,7 @@ const runTurnOn = async (sess, turn, userText) => {
     assert.equal((await getQuips()).find((quip) => quip.turn === 282)?.text, trace.text, 'initial cache refill preserves the local quip')
     disposeSession(sess)
     assert.equal((await getQuips()).find((quip) => quip.turn === 282)?.text, trace.text, 'cold read restores local quips beside old session records')
+    sess = { ...sess }
 
     assert.equal((await postConfig({ writeSessionLog: 'true' })).status, 400)
     assert.equal((await postConfig({ writeSessionLog: true })).status, 200)
@@ -2582,9 +2707,10 @@ const runTurnOn = async (sess, turn, userText) => {
 
     // 8. dispose 清理缓存：销毁后再来新轮次不再携带销毁前的旧前情
     disposeSession(sessLive)
-    await emitTurn(sessLive, 1, '销毁后重开首轮', '首轮回复')
+    const reopened = { ...sessLive }
+    await emitTurn(reopened, 1, '销毁后重开首轮', '首轮回复')
     assert.ok(!generatedCalls.at(-1).messages[0].content[0].text.includes('现在开启了脱敏'), 'dispose clears prior recent turn summaries')
-    disposeSession(sessLive)
+    disposeSession(reopened)
 
     // 9. 重启/缓存缺失冷恢复：sessCold 内存为空，turn 5 从日志冷恢复 2/3/4；turn 6 不再重复冷读
     await routes.get('/api/quip/v1/quips').handler({ url: `/api/quip/v1/quips?session=${sessCold.id}` }, makeRes())
@@ -2616,5 +2742,336 @@ const runTurnOn = async (sess, turn, userText) => {
   }
 }
 
+// ---- 无 provider、中断轮及展示软上限，均经过实际生成路径 ----
+const regressionSession = (name) => ({
+  id: 'session-regression-' + name, header: { origin: null, delegationDepth: 0 },
+})
+{
+  const sess = regressionSession('no-provider')
+  await watchOf(sess.id)
+  const watcher = attachWatcher(sess.id)
+  const before = generatedCalls.length
+  const saved = providers
+  providers = []
+  try {
+    emitTurnOn(sess, 1, '没有模型时仍应显示兜底尾注')
+    await drain()
+    assert.equal(generatedCalls.length, before)
+    const trace = await fullTraceOf(1, sess.id)
+    assert.equal(trace.outcome, 'no-provider')
+    assert.equal(trace.source, 'no-provider')
+    assert.equal(trace.provider, null)
+    assert.ok(Number.isInteger(trace.recordSeq))
+    assert.ok(fallbackPoolOf(config.style, trace.effectiveLanguage).includes(trace.text))
+    assert.equal(dataFramesOf(watcher).at(-1).text, trace.text)
+    assert.equal(fakeSession.calls.at(-1).data.plugin.outcome, 'no-provider')
+  } finally {
+    providers = saved
+    disposeSession(sess)
+  }
+}
+{
+  const sess = regressionSession('interrupted')
+  await watchOf(sess.id)
+  const watcher = attachWatcher(sess.id)
+  const before = generatedCalls.length
+  config.includeInterrupted = true
+  try {
+    emitTurnOn(sess, 1, '这轮被用户中断', 'interrupted')
+    await drain()
+    assert.equal(generatedCalls.length, before + 1)
+    const trace = await fullTraceOf(1, sess.id)
+    assert.equal(trace.outcome, 'ok')
+    assert.equal(trace.turnReason, 'interrupted')
+    assert.ok(trace.text)
+    assert.equal(dataFramesOf(watcher).at(-1).text, trace.text)
+  } finally {
+    config.includeInterrupted = false
+    disposeSession(sess)
+  }
+}
+{
+  const sess = regressionSession('display')
+  await watchOf(sess.id)
+  const watcher = attachWatcher(sess.id)
+  const savedMaxChars = config.maxChars
+  config.maxChars = 40
+  try {
+    streamMode = 'action'
+    assert.equal(isSkipSentinel(SKIP_SENTINEL), true)
+    assert.equal(isSkipSentinel(SKIP_SENTINEL + '只是引用，活已经干完了'), false)
+    emitTurnOn(sess, 1, '括号动作可以正常显示')
+    await drain()
+    assert.equal((await fullTraceOf(1, sess.id)).outcome, 'ok')
+    assert.equal(dataFramesOf(watcher).at(-1).text, SKIP_SENTINEL + '只是引用，活已经干完了')
+    for (const name of ['constructor', 'toString']) {
+      assert.equal(buildSystemPrompt(name, ''), buildSystemPrompt('bigfish', ''))
+    }
+    streamMode = 'oversize'
+    emitTurnOn(sess, 2, '模型偶尔不遵守长度要求')
+    await drain()
+    const trace = await fullTraceOf(2, sess.id)
+    assert.equal(trace.rawText, LONG_OUTPUT)
+    assert.equal(trace.text, '鲸'.repeat(399) + '…')
+    assert.equal(dataFramesOf(watcher).at(-1).text, trace.text)
+  } finally {
+    config.maxChars = savedMaxChars
+    streamMode = 'ok'
+    disposeSession(sess)
+  }
+}
+
+// ---- 两种落盘故障的可见性及失败记录的冷读恢复 ----
+{
+  const sess = regressionSession('failed-writes')
+  await watchOf(sess.id)
+  fakeSession.state.mode = 'brand'
+  try {
+    emitTurnOn(sess, 1, '已配置会话日志，但写入失败')
+    await drain()
+  } finally {
+    fakeSession.state.mode = 'ok'
+  }
+  const trace = await fullTraceOf(1, sess.id)
+  assert.equal(trace.writeSessionLog, true)
+  assert.equal(trace.recordSeq, null)
+  disposeSession(sess)
+  const reads = sessionQueryReads
+  const cold = makeRes()
+  await routes.get('/api/quip/v1/quips').handler({ url: '/api/quip/v1/quips?session=' + sess.id }, cold)
+  assert.equal(sessionQueryReads, reads + 1)
+  assert.deepEqual(JSON.parse(cold.body).quips.map((quip) => quip.text), [trace.text])
+
+  const dir = join(dataDir, 'generations')
+  const backup = dir + '-backup'
+  const broken = regressionSession('generation-write-error')
+  await watchOf(broken.id)
+  renameSync(dir, backup)
+  try {
+    // 普通文件阻止 mkdir/append，无需依赖当前用户的目录权限。
+    writeFileSync(dir, '')
+    const before = warnings.length
+    emitTurnOn(broken, 1, '生成记录目录无法写入')
+    await drain()
+    assert.ok(warnings.slice(before).some(([format, name, message]) =>
+      format.includes('generation log append failed') && name === 'Error' && message.includes('EEXIST')))
+  } finally {
+    disposeSession(broken)
+    rmSync(dir, { force: true })
+    renameSync(backup, dir)
+  }
+}
+
+// ---- 会话关闭后流迟到结束，不再写尾注或重建会话缓存 ----
+{
+  const sess = regressionSession('late-completion')
+  await watchOf(sess.id)
+  const watcher = attachWatcher(sess.id)
+  const status = async () => {
+    const res = makeRes()
+    await routes.get('/api/quip/v1/status').handler({}, res)
+    return JSON.parse(res.body)
+  }
+  const { promise, resolve } = Promise.withResolvers()
+  finishGate = promise
+  streamMode = 'gatedFinish'
+  const previous = (await status()).sessions
+  let reachedFinish = false
+  finishGate = promise.then(() => { reachedFinish = true })
+  try {
+    emitTurnOn(sess, 1, '底层流在关闭之后才结束')
+    await drain()
+    const call = generatedCalls.at(-1)
+    assert.deepEqual((await watchOf(sess.id)).generating, [1])
+    disposeSession(sess)
+    assert.equal(call.signal.aborted, true)
+    resolve()
+    await drain()
+    assert.equal(reachedFinish, true)
+    assert.deepEqual(dataFramesOf(watcher), [{ state: 'generating', turn: 1 }, { state: 'done', turn: 1 }])
+    assert.equal((await status()).sessions, previous - 1)
+    assert.equal((await fullTraceOf(1, sess.id)).outcome, 'aborted')
+    assert.equal(fakeSession.calls.some((call) => call.session.id === sess.id), false)
+  } finally {
+    resolve()
+    streamMode = 'ok'
+    finishGate = null
+  }
+}
+
+// ---- 模型元数据失败后重试，成功后复用 ----
+{
+  const listModels = ctx.llm.listModels
+  const resolveModelInfo = ctx.llm.resolveModelInfo
+  let attempts = 0
+  ctx.llm.listModels = async () => [{ id: 'metadata-retry' }]
+  ctx.llm.resolveModelInfo = async () => {
+    attempts += 1
+    if (attempts === 1) throw new Error('temporary model catalog failure')
+    return { reasoning: { efforts: [{ id: 'high', name: 'High' }], defaultEffort: 'high' } }
+  }
+  const model = async () => {
+    const res = makeRes()
+    await routes.get('/api/quip/v1/status').handler({}, res)
+    return JSON.parse(res.body).providers[0].models[0]
+  }
+  try {
+    assert.deepEqual((await model()).efforts, [])
+    assert.equal(attempts, 1)
+    const recovered = await model()
+    assert.deepEqual(recovered.efforts, [{ id: 'high', name: 'High' }])
+    assert.equal(recovered.defaultEffort, 'high')
+    assert.deepEqual(await model(), recovered)
+    assert.equal(attempts, 2)
+  } finally {
+    ctx.llm.listModels = listModels
+    ctx.llm.resolveModelInfo = resolveModelInfo
+  }
+}
+
+// ---- 配置接口的协议和异常响应 ----
+{
+  const before = configEdits.length
+  const handler = routes.get('/api/quip/v1/config').handler
+  const res = makeRes()
+  await handler({ method: 'GET' }, res)
+  assert.equal(res.statusCode, 405)
+  assert.deepEqual(JSON.parse(res.body), { error: 'method not allowed' })
+  for (const missing of ['editor', 'entry']) {
+    const saved = ctx.fiber
+    try {
+      if (missing === 'editor') configEditorAvailable = false
+      else ctx.fiber = {}
+      const denied = await postConfig({ enabled: false })
+      assert.equal(denied.status, 503)
+      assert.deepEqual(JSON.parse(denied.body), { error: 'configuration cannot be saved in this profile' })
+    } finally {
+      ctx.fiber = saved
+      configEditorAvailable = true
+    }
+  }
+
+  // 用真实 HTTP 连接检查超大请求收到 400，覆盖 destroy() 造成连接重置的情况。
+  const server = createServer(handler)
+  await new Promise((resolve, reject) => {
+    server.once('error', reject)
+    server.listen(0, '127.0.0.1', resolve)
+  })
+  try {
+    const url = `http://127.0.0.1:${server.address().port}/api/quip/v1/config`
+    for (const [body, error] of [['{', 'invalid json body'], [' '.repeat(64 * 1024 + 1), 'body too large']]) {
+      const response = await fetch(url, { method: 'POST', body, signal: AbortSignal.timeout(2000) })
+      assert.equal(response.status, 400)
+      assert.deepEqual(await response.json(), { error })
+    }
+    assert.equal(configEdits.length, before)
+    const atLimit = '{"enabled":true}'.padEnd(64 * 1024)
+    const response = await fetch(url, { method: 'POST', body: atLimit, signal: AbortSignal.timeout(2000) })
+    assert.equal(response.status, 200)
+    assert.equal((await response.json()).config.enabled, true)
+  } finally {
+    await new Promise((resolve) => server.close(resolve))
+  }
+  assert.equal(configEdits.length, before + 1)
+}
+
+// ---- 卸载撤销路由、关闭连接、清除刚注册的真实心跳 ----
+{
+  const watchers = [attachWatcher('session-unload'), attachWatcher('session-unload')]
+  assert.ok(watchers.every((res) => res.statusCode === 200 && !res.ended))
+  const cleared = []
+  const clearIntervalNormally = globalThis.clearInterval
+  assert.ok(heartbeat)
+  try {
+    globalThis.clearInterval = (timer) => {
+      cleared.push(timer)
+      clearIntervalNormally(timer)
+    }
+    for (const dispose of disposers.splice(0)) dispose()
+  } finally {
+    globalThis.clearInterval = clearIntervalNormally
+  }
+  assert.equal(routes.size, 0)
+  assert.ok(watchers.every((res) => res.ended === true))
+  assert.deepEqual(cleared, [heartbeat])
+  listeners.length = 0
+}
+
+// ---- 用独立模块夹具验证写入器探测及没有 Schema 的配置校验 ----
+{
+  const fakeWriterUrl = pathToFileURL(join(fakeSessionDir, 'lib', 'index.js')).href
+  const probe = new fakeSession.Session()
+  assert.equal(probeHostSessionUrl(probe), fakeWriterUrl)
+  const alternate = join(root, 'other-dsh-session.mjs')
+  writeFileSync(alternate, 'export class Session { append(events) { return events.length } }')
+  const alternateUrl = pathToFileURL(alternate).href
+  const { Session } = await import(alternateUrl)
+  const mismatch = await resolveSessionWriter(new Session())
+  assert.equal(mismatch.match, 'mismatch')
+  assert.equal(mismatch.label, 'host-resolve')
+  assert.equal(mismatch.append, fakeSession.appendPluginRecord)
+  assert.equal(mismatch.hostUrl, alternateUrl)
+  assert.equal(mismatch.url, fakeWriterUrl)
+  assert.equal(mismatch.candidates[0].loaded, true)
+  assert.equal(mismatch.candidates[0].hasAppend, false)
+
+  const installDir = process.env.DSH_INSTALL_DIR
+  delete process.env.DSH_INSTALL_DIR
+  try {
+    const probed = await resolveSessionWriter(probe)
+    assert.equal(probed.label, 'host-probed')
+    assert.equal(probed.match, 'match')
+    assert.equal(probed.append, fakeSession.appendPluginRecord)
+    const missing = await resolveSessionWriter({})
+    assert.equal(missing.append, null)
+    assert.equal(missing.match, 'none')
+    assert.deepEqual(missing.candidates, [])
+
+    // 拷入临时根目录，正常的本地模块解析找不到项目安装的 Schema。
+    const standalone = join(root, 'standalone')
+    mkdirSync(standalone)
+    for (const item of ['src', 'prompts', 'package.json']) {
+      cpSync(new URL('../' + item, import.meta.url), join(standalone, item), { recursive: true })
+    }
+    const withoutSchema = await import(pathToFileURL(join(standalone, 'src', 'index.js')).href)
+    assert.equal(withoutSchema.Config, undefined)
+    withoutSchema.apply(ctx, config)
+    const before = configEdits.length
+    for (const [key, value, detail] of [
+      ['enabled', 'true', 'a boolean'],
+      ['outputLanguage', 'fr', 'one of: auto, zh, en'],
+      ['maxChars', 201, 'between 8 and 200'],
+      ['timeoutSeconds', 16, 'use a step of 5'],
+      ['temperature', 1.25, 'use a step of 0.1'],
+      ['historyPerSession', '32', 'a number'],
+      ['model', 42, 'a string'],
+    ]) {
+      const result = await postConfig({ config: { [key]: value } })
+      assert.equal(result.status, 400, key)
+      assert.match(JSON.parse(result.body).error, new RegExp(`^${key} must (?:be )?`))
+      assert.ok(JSON.parse(result.body).error.endsWith(detail), key)
+    }
+    assert.equal(configEdits.length, before)
+    assert.equal((await postConfig({ config: { enabled: true, timeoutSeconds: 15 } })).status, 200)
+
+    const sess = regressionSession('no-writer')
+    await watchOf(sess.id)
+    const watcher = attachWatcher(sess.id)
+    emitTurnOn(sess, 1, '没有写入器仍保留尾注')
+    await drain()
+    const health = makeRes()
+    await routes.get('/api/quip/v1/health').handler({}, health)
+    const { persistence } = JSON.parse(health.body)
+    assert.equal(persistence.writerLabel, 'none')
+    assert.equal(persistence.lastError.name, 'NO_WRITER')
+    assert.equal(persistence.failed, 1)
+    assert.equal(persistence.ok, false)
+    assert.ok(dataFramesOf(watcher).at(-1).text)
+    assert.equal((await fullTraceOf(1, sess.id)).recordSeq, null)
+  } finally {
+    process.env.DSH_INSTALL_DIR = installDir
+    for (const dispose of disposers.splice(0)) dispose()
+  }
+}
+
 console.log('host mock integration smoke: ALL OK')
-process.exit(0)

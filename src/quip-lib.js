@@ -12,52 +12,11 @@
 
 import { COMMON_PROMPTS } from './styles.js'
 
-/** 键值形态里，末段为 key 的键只有被这些限定词修饰才指向凭据（apiKey、SECRET_KEY、x-api-key）。 */
+/** key 只有紧邻凭据限定词才敏感，保留 cacheKey 等普通键。 */
 const KEY_QUALIFIERS = new Set(['api', 'access', 'auth', 'secret', 'private', 'signing', 'encryption', 'license'])
-/** 多段键的末段是这些凭据词之一时归入对应类别：无论前面挂什么前缀都算（db_password、access_token、AUTH_TOKEN）。 */
-const SENSITIVE_KEY_TAILS = new Set(['token', 'secret', 'password', 'passwd', 'authorization'])
-/** 无分隔符的连写键（apikey、dbpassword、accesstoken）按这些结尾词归类，与多段形态对称处理。 */
-const COMPOUND_KEY_TAILS = ['key', 'token', 'secret', 'password', 'passwd']
-
-/**
- * 判定键名属于哪类凭据。切词方式：先把驼峰边界展开成空白，再按空白 / 下划线 / 连字符切段：
- * - 多段键看末段：本身是凭据词（token / secret / password / passwd / authorization）→ 该类别；
- *   末段是 key → key 类（是否敏感再看限定词）；其余 → 不属于凭据。
- * - 单段键：本身是裸凭据词 → 该类别；连写形态（dbpassword、accesstoken、apikey）以凭据词
- *   结尾的，去掉结尾剩下的算前缀、类别取结尾那个词——与多段的 db_password、access_token
- *   对称，否则连写形态整体漏判；不以任何凭据词结尾 → 不属于凭据。
- * 「属于哪类」与「该类是否敏感」分开：token 类要对纯整数值豁免、key 类要看限定词，
- * 这两步在 isSensitiveKey 里做。
- * @param {string} key - 键名（原样，保留大小写）。
- * @returns {{ kind: string, qualifier: string } | null} kind 为凭据类别（key / token /
- *   secret / password / authorization，passwd 归入 password）；qualifier 是 key 类的紧邻
- *   限定词（多段取倒数第二段、连写取去掉结尾词的前缀），其余类别为空串；null 表示该键不指向任何凭据类别。
- */
-function credentialKind(key) {
-  const parts = key
-    // 驼峰边界展开成空白：accessToken、AUTH_TOKEN 与 access_token 切出同样的词段
-    .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
-    .replace(/([A-Z]+)([A-Z][a-z])/g, '$1 $2')
-    .toLowerCase()
-    .split(/[\s_-]+/)
-    .filter((part) => part !== '')
-  const tail = parts[parts.length - 1]
-  // 末段本身就是凭据词：前缀任意（db_password、access_token、refreshToken；裸词 token、
-  // authorization 也是这一类），passwd 与 password 同类
-  if (SENSITIVE_KEY_TAILS.has(tail)) return { kind: tail === 'passwd' ? 'password' : tail, qualifier: '' }
-  if (parts.length >= 2) {
-    // `限定词_key`：紧邻限定词是倒数第二段（SECRET_KEY 的 secret、x-api-key 的 api）
-    if (tail === 'key') return { kind: 'key', qualifier: parts[parts.length - 2] }
-    return null
-  }
-  // 连写形态：去掉结尾词剩下的前缀算限定词；前缀为空（键就叫 key）不算，空限定词无从判定
-  for (const word of COMPOUND_KEY_TAILS) {
-    if (tail.length > word.length && tail.endsWith(word)) {
-      return { kind: word === 'passwd' ? 'password' : word, qualifier: tail.slice(0, tail.length - word.length) }
-    }
-  }
-  return null
-}
+const CREDENTIAL_WORDS = new Set(['token', 'secret', 'password', 'passwd', 'authorization', 'credential', 'cookie'])
+const CHINESE_CREDENTIAL_KEY = /^(?:密码|密钥|口令|令牌|私钥|凭据)$/
+const COMPOUND_CREDENTIAL = /(?:token|secret|password|passwd|authorization|credential|cookie)$/
 
 /**
  * 值剥掉一层首尾成对引号后是否为纯整数。只用于 token 类的整数豁免：6006、"6006"、'128'
@@ -73,103 +32,70 @@ function isIntegerLiteral(value) {
   return /^[0-9]+$/.test(quoted ? value.slice(1, -1) : value)
 }
 
-/**
- * 判断键值形态里的键名是否指向应脱敏的凭据。先按 credentialKind 归类，再按类别定敏感：
- * - key 类：只有被限定词（api / access / auth / secret / private / signing / encryption /
- *   license）修饰才敏感——素材里常见的 cacheKey、primaryKey、sortKey、monkey 只是普通概念；
- * - token 类：值为纯整数（可带一层首尾成对引号）时不敏感——token: 6006、cacheReadToken=5、
- *   "token": "128" 是计数字段而非凭据；其余值一律敏感（前缀任意）；
- * - secret / password / authorization 类：前缀任意即敏感，不做整数豁免——password=123456
- *   是弱密码不是计数，宁可错杀。
- * @param {string} key - 键名（原样，保留大小写）。
- * @param {string} [value] - 紧邻的原始值（未剥引号），token 类的整数豁免要看它。
- * @returns {boolean} 该键的值应按凭据脱敏。
- */
+/** 检查所有键名词段，整数豁免只适用于没有其他凭据词的 token 类键。 */
 function isSensitiveKey(key, value) {
-  const found = credentialKind(key)
-  if (found === null) return false
-  // `限定词_key`：SECRET_KEY / apiKey / x-api-key 算；cacheKey / primaryKey / sortKey 不算
-  if (found.kind === 'key') return KEY_QUALIFIERS.has(found.qualifier)
-  // token 类：纯整数值按计数字段放过；secret / password / authorization 一律脱敏
-  return found.kind === 'token' ? !isIntegerLiteral(value) : true
+  if (CHINESE_CREDENTIAL_KEY.test(key)) return true
+  const parts = key.replace(/([a-z0-9])([A-Z])/g, '$1 $2')
+    .replace(/([A-Z]+)([A-Z][a-z])/g, '$1 $2')
+    .toLowerCase()
+    .split(/[_-]+|\s+/)
+    .map((part) => part.replace(/(key|token|secret|password|passwd|authorization|credential|cookie)s$/, '$1'))
+  let hasToken = false
+  for (const [index, part] of parts.entries()) {
+    if ((part === 'key' && KEY_QUALIFIERS.has(parts[index - 1]))
+      || (part.endsWith('key') && KEY_QUALIFIERS.has(part.slice(0, -3)))) return true
+    const credential = CREDENTIAL_WORDS.has(part) ? part : COMPOUND_CREDENTIAL.exec(part)?.[0]
+    if (credential === 'token') hasToken = true
+    else if (credential !== undefined) return true
+  }
+  return hasToken && !isIntegerLiteral(value)
 }
 
 /**
- * 脱敏：把疑似密钥 / token / 密码的片段替换为 `[redacted]` 再进素材。
- * 只做模式匹配，不尝试解码；宁可错杀。五条规则按序执行：
- * 1. 键值形态（key=value / key: value / JSON 带引号键）：用带 g 的正则手写 exec 循环逐个
- *    匹配。键经 isSensitiveKey 判为凭据键时，保留键名与原分隔符、值整段换成 `[redacted]`，
- *    复制位置推进到整段匹配之后；键不敏感时**不消费任何字符**，只把匹配起点挪到键之后，
- *    让值内部（如 URL 查询串）里的键值对仍有机会被检查——否则 https://…?api_key=… 会先被
- *    https 当键、整段 URL 当值吃掉，api_key 再也轮不到匹配。值的结束字符是空白、三种引号、
- *    `,` `;` `&` `|` `)` `]` `}` 与全部非 ASCII（中文正文、全角标点原样保留）。值按四种
- *    形态从左到右尝试：带引号的整串（双引号 / 单引号 / 反引号，单行内闭合，支持反斜杠
- *    转义，如 "abc\"def"）→ 以引号开头但同一行没有闭合的（开引号连同其后的裸值，被截断
- *    的 JSON 行不能整段放行）→ Bearer/Basic 方案 + 凭据 → 裸值（到第一个结束字符为止）。
- *    已知局限：
- *    - 无引号的值到第一个结束字符为止，其后的内容原样保留（含空格的值只抹第一段）；
- *    - 值以非 ASCII 字符开头的键值对没有可匹配的值，整对原样（password=密码123 不抹）
- *      ——这是让非 ASCII 充当结束字符、换来中文正文不被吞的代价；
- *    - 只看单行：跨多行的值（闭合引号在后续行、YAML 的 `|` / `>` 块标量）只处理第一行
- *      （`|` 本身是结束字符，整对原样保留），其余行原样；引号转义只认反斜杠；
- *    - 裸值以引号结尾但开头无引号时，尾引号不随值抹掉（它更像外壳）；
- *    - Markdown 表格 `| token | abc |`、加粗键名 `**token**: abc`、全角冒号不是键值形态，
- *      不处理；
- *    - 纯整数值的 token 类键不抹（按计数字段放过，见 isSensitiveKey）。
- * 2. 带前缀的 token：两/三字母前缀后必须紧跟 `_` 或 `-`（sk-、ghp_、xoxb-…），AKIA 后恰
- *    16 位大写字母数字，AIza 形态同前缀——要求分隔符是为了放过 skill-management、pkce-…
- *    这类以 sk/pk 开头的普通单词。
- * 3. `Bearer <凭据>`（凭据 ≥16 位）：HTTP 头里最常见的凭据形态，方案词保留。
- * 4. 长十六进制串（≥32 位）：可能是普通哈希 / 摘要，宁可错杀——普通哈希也会被抹掉。
- * 5. 长 base64 形态（连续 ≥40 位，可带 `=` 补位）且同一串里至少含一个数字：随机 base64
- *    不含数字的概率可忽略，而绝大多数文件路径不含数字，这个前瞻用来放过
- *    `/Users/…/deepseek-harness` 这类长路径。已知局限：含数字的长路径仍会被抹。
- * 幂等：`[redacted]` 本身不再命中任何规则，对已脱敏文本重复执行结果不变。
+ * 脱敏按 URL userinfo、凭据键值、已知凭据格式和带上下文的长串做模式匹配，不解码。
+ * URL 保留用户名和 @ 后的地址；键值保留键名、分隔符及下标，替换整个匹配值。
+ * 引号值支持单行闭合与反斜杠转义。裸值遇空白、标点或非 ASCII 即停止，
+ * 因此无引号的多词值只处理首段，非 ASCII 开头的裸值、Markdown 表格及 YAML 多行值
+ * 也可能无法识别。长十六进制与 base64 需邻接凭据词，独立的 40 位十六进制 SHA 放过；
+ * 含斜杠的无标签长串及上下文中以斜杠开头的绝对路径保留。替换结果可重复脱敏。
  * @param {string} text - 原文。
- * @returns {string} 脱敏后的文本；非字符串或空串返回 `''`。
+ * @returns {string}
  */
 export function redactSecrets(text) {
   if (typeof text !== 'string' || text === '') return ''
-  // 1) 键值形态：手写 exec 循环而不是 replace 回调。回调写法里键不敏感时只能原样返回整段
-  //    匹配，lastIndex 却已越过值，值内部的键值对就永远轮不到匹配；循环写法把「要不要
-  //    替换」和「从哪里继续找」分开决定。值的四个分支按序尝试：带引号整串（反斜杠转义
-  //    不提前闭合）→ 以引号开头但同一行没有闭合的（开引号连同其后的裸值，被截断的
-  //    JSON 行 "token": "abc 不能整段放行）→ Bearer/Basic 方案 + 凭据 → 裸值；裸值与
-  //    凭据都不吃结束字符——它们是
-  //    「值到此为止」的信号，逗号、中文紧贴的正文才不会被吞，且每个分支至少匹配一个字符，
-  //    不存在空匹配死循环。
   let out = ''
   let copied = 0
-  // 在函数内新建正则：带 g 的正则跨调用共享 lastIndex，复用会把上一次调用停的位置带进来
-  const keyValue = /\b([A-Za-z0-9][A-Za-z0-9_-]*)([ \t]*["']?[ \t]*[=:][ \t]*)("(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'|`(?:[^`\\\n]|\\.)*`|["'`][^\s"'`,;&|)\]}\u0080-\uFFFF]+|(?:[Bb]earer|[Bb]asic)[ \t]+[^\s"'`,;&|)\]}\u0080-\uFFFF]+|[^\s"'`,;&|)\]}\u0080-\uFFFF]+)/g
+  // 同一次扫描优先匹配 URL userinfo，避免把用户名误当作凭据键并吞掉主机。
+  // 非凭据键只跳过键本身，让 URL 查询串等值内部的键仍可匹配。
+  const credentials = /(\b[A-Za-z][A-Za-z0-9+.-]*:\/\/[^:/@?#\s"'<>]*:)(?:\[redacted\]|[^/?#\s"'<>]*)(@)|(\b[A-Za-z0-9][A-Za-z0-9_-]*|密码|密钥|口令|令牌|私钥|凭据)([ \t]*(?:["'][ \t]*\]?[ \t]*)?[=:：][ \t]*)("(?:[^"\\\r\n]|\\.)*"|'(?:[^'\\\r\n]|\\.)*'|`(?:[^`\\\r\n]|\\.)*`|["'`][^\s"'`,;&|)\]}\u0080-\uFFFF]+|(?:[Bb]earer|[Bb]asic)[ \t]+[^\s"'`,;&|)\]}\u0080-\uFFFF]+|[^\s"'`,;&|)\]}\u0080-\uFFFF]+)/gi
   let match
-  while ((match = keyValue.exec(text)) !== null) {
-    const key = match[1]
-    if (isSensitiveKey(key, match[3])) {
-      // 占位符 [redacted] 自带裸值的结束字符 ]：对已脱敏文本重跑一遍时值只剩 [redacted，
-      // 紧跟的 ] 是占位符的一部分。此刻若照常停在 ] 之前，原样的 ] 会被再拼进结果（输出
-      // 多出一个 ]，幂等破坏）；把 ] 一并划入本段消费，输出与替换等价且幂等。
-      if (match[3].endsWith('[redacted') && text[keyValue.lastIndex] === ']') keyValue.lastIndex += 1
-      // 键敏感：之前的原文照抄，键与分隔符保留，值整段换成占位符；复制位置过整段匹配
-      out += text.slice(copied, match.index) + key + match[2] + '[redacted]'
-      copied = keyValue.lastIndex
+  while ((match = credentials.exec(text)) !== null) {
+    const [, userinfo, at, key, separator, value] = match
+    if (userinfo !== undefined) {
+      out += text.slice(copied, match.index) + userinfo + '[redacted]' + at
+    } else if (isSensitiveKey(key, value)) {
+      // 裸占位符的 ] 属于值本身，重跑时一并消费。
+      if (value.endsWith('[redacted') && text[credentials.lastIndex] === ']') credentials.lastIndex += 1
+      out += text.slice(copied, match.index) + key + separator + '[redacted]'
     } else {
-      // 键不敏感：一个字符都不消费，只跳过键本身继续找。键内部没有 \b 会命中的边界，
-      // 不会重复匹配；值内部（如 URL 查询串）的键值对仍有机会被后面的迭代检查
-      keyValue.lastIndex = match.index + key.length
+      credentials.lastIndex = match.index + key.length
+      continue
     }
+    copied = credentials.lastIndex
   }
   out += text.slice(copied)
   return out
-    // 2) 带前缀的 token：前缀后必须有 _ 或 -，放过 skill-… / pkce-… 这类普通词
-    .replace(/\b(?:(?:sk|pk|rk|ghp|gho|ghu|ghs|xox[baprs])[_-][A-Za-z0-9_\-]{16,}|AKIA[A-Z0-9]{16}|AIza[A-Za-z0-9_\-]{16,})\b/g, '[redacted]')
-    // 3) Bearer <凭据>：方案词保留，凭据抹掉
-    .replace(/\bBearer\s+[A-Za-z0-9._\-]{16,}/gi, 'Bearer [redacted]')
-    // 4) 长十六进制（>=32）
-    .replace(/\b[a-fA-F0-9]{32,}\b/g, '[redacted]')
-    // 5) 长 base64 形态（>=40）且至少含一个数字：放过绝大多数不含数字的文件路径。
-    //    结尾不用 \b：= 补位不是单词字符，\b 在补位之后永远不成立，会把补位回溯残留
-    .replace(/\b(?=[A-Za-z0-9+/]*[0-9])[A-Za-z0-9+/]{40,}={0,2}(?![A-Za-z0-9+/])/g, '[redacted]')
+    .replace(/-----BEGIN ((?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?)-----[\s\S]*?-----END \1-----/g, '[redacted]')
+    .replace(/\b((?:ssh-(?:rsa|dss|ed25519)|ecdsa-sha2-nistp(?:256|384|521)))[ \t]+[A-Za-z0-9+/]{16,}={0,2}/g, '$1 [redacted]')
+    .replace(/\b(?:(?:(?:sk|pk|rk|ghp|gho|ghu|ghs|ghr|xox[baprs])[_-]|github_pat_)[A-Za-z0-9_-]{16,}|AKIA[A-Z0-9]{16}|AIza[A-Za-z0-9_-]{16,}|eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*)\b/g, '[redacted]')
+    .replace(/\b(Bearer)[ \t]+[A-Za-z0-9._~+/-]{8,}={0,2}/gi, '$1 [redacted]')
+    .replace(/\b(Basic)[ \t]+(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{4}|[A-Za-z0-9+/]{3}=|[A-Za-z0-9+/]{2}==)(?![A-Za-z0-9+/=])/gi, '$1 [redacted]')
+    .replace(/(?<![\w-])((?:key|tokens?|secrets?|auth|passwords?|credentials?|apikey|sign)(?:[ \t]*[:=：][ \t]*|[ \t]+))([A-Za-z0-9+][A-Za-z0-9+/]{31,}={0,2})(?![\w+/=.-])/gi,
+      (whole, context, value) => {
+        if (/^tokens?\b/i.test(context) && /^\d+$/.test(value)) return whole
+        if (/^[a-f0-9]{32,}$/i.test(value)) return context + '[redacted]'
+        return value.length >= 40 ? context + '[redacted]' : whole
+      })
 }
 
 /**
@@ -299,10 +225,16 @@ export function materialWorthQuip(material) {
     || material.firstReasoning !== null || material.toolCalls > 0
 }
 
+/** 引用正文中与素材标题同形的行，保留行内引用和普通正文。 */
+function quoteMaterialHeadings(text) {
+  return text.replace(/^[^\S\r\n]*(?=【(?:本轮(?:用户发言|助手回复|工具使用|耗时|助手思考过程)|最近几轮前情)[】（]|\[(?:User message|Assistant repl(?:y|ies)|Tools used|Turn duration|Assistant reasoning|Recent turn context)(?:\]| \())/gm, '> $&')
+}
+
 /** 「第 N 步：正文」或「Step N: text」；没有步号时只有正文。 */
 function stepLabel(step, text, lang = 'zh') {
-  if (step === null) return text
-  return lang === 'en' ? `Step ${step}: ${text}` : `第 ${step} 步：${text}`
+  const body = quoteMaterialHeadings(text)
+  if (step === null) return body
+  return lang === 'en' ? `Step ${step}: ${body}` : `第 ${step} 步：${body}`
 }
 
 /** 轻量前情默认最多携带的前序轮数。 */
@@ -450,10 +382,10 @@ export function renderRecentContext(summaries, options = {}) {
 }
 
 /**
- * 把素材渲染成给生成模型的用户消息正文。各段逐字原样，不做任何截断。
+ * 把素材渲染成给生成模型的用户消息正文。正文不截断，引用可能与素材标题撞车的行。
  * @param {ReturnType<freshTurnMaterial>} material - 折叠后的素材。
- * @param {{ includeReasoning?: boolean, recentContext?: string, appendix?: string, lang?: 'zh' | 'en' }} [options] - includeReasoning：是否带上
- *   思考过程（首尾两条全文）；recentContext：可选的轻量前情段落（放在本轮素材之前）；appendix：附加在思考过程之后、
+ * @param {{ includeReasoning?: boolean, includeDurationAndTools?: boolean, recentContext?: string, appendix?: string, lang?: 'zh' | 'en' }} [options] - includeReasoning：是否带上
+ *   思考过程（首尾两条全文）；includeDurationAndTools：是否带本轮工具与耗时（默认带）；recentContext：可选的轻量前情段落（放在本轮素材之前）；appendix：附加在思考过程之后、
  *   固定指令行之前的补充段（如本会话最近用过的俏皮话），空串或非字符串不追加——素材始终保持「内容 → 指令」的收尾结构；lang：标签语言。
  * @returns {string} 素材正文。
  */
@@ -464,18 +396,20 @@ export function renderMaterial(material, options = {}) {
     lines.push(options.recentContext)
   }
   if (lang === 'en') {
-    lines.push(`[User message]\n${material.userText === '' ? '(no text, possibly a command or attachment)' : material.userText}`)
+    lines.push(`[User message]\n${material.userText === '' ? '(no text, possibly a command or attachment)' : quoteMaterialHeadings(material.userText)}`)
     const reply = material.assistantSteps.length === 0
       ? '(no visible text output)'
       : material.assistantSteps.map((item) => stepLabel(item.step, item.text, 'en')).join('\n')
     lines.push(`[Assistant reply]\n${reply}`)
-    const tools = material.toolCalls === 0
-      ? '(none)'
-      : `${material.toolCalls} total: ${[...material.toolCounts].map(([name, count]) => `${name}×${count}`).join(', ')}`
-    lines.push(`[Tools used] ${tools}`)
-    const endedAt = material.endedAt > 0 ? material.endedAt : Date.now()
-    const seconds = material.startedAt > 0 ? Math.max(1, Math.round((endedAt - material.startedAt) / 1000)) : 0
-    lines.push(`[Turn duration] ~${seconds}s, ${material.steps} model step(s), end reason: ${material.endedReason || 'completed'}`)
+    if (options.includeDurationAndTools !== false) {
+      const tools = material.toolCalls === 0
+        ? '(none)'
+        : `${material.toolCalls} total: ${[...material.toolCounts].map(([name, count]) => `${name}×${count}`).join(', ')}`
+      lines.push(`[Tools used] ${tools}`)
+      const endedAt = material.endedAt > 0 ? material.endedAt : Date.now()
+      const seconds = material.startedAt > 0 ? Math.max(1, Math.round((endedAt - material.startedAt) / 1000)) : 0
+      lines.push(`[Turn duration] ~${seconds}s, ${material.steps} model step(s), end reason: ${material.endedReason || 'completed'}`)
+    }
     if (options.includeReasoning !== false) {
       const first = material.firstReasoning
       const last = material.lastReasoning
@@ -490,19 +424,21 @@ export function renderMaterial(material, options = {}) {
     lines.push(COMMON_PROMPTS[lang]['material-closing'])
     return lines.join('\n\n')
   }
-  lines.push(`【本轮用户发言】\n${material.userText === '' ? '（无文本，可能是命令或附件触发）' : material.userText}`)
+  lines.push(`【本轮用户发言】\n${material.userText === '' ? '（无文本，可能是命令或附件触发）' : quoteMaterialHeadings(material.userText)}`)
   const reply = material.assistantSteps.length === 0
     ? '（无可见文本输出）'
     : material.assistantSteps.map((item) => stepLabel(item.step, item.text, 'zh')).join('\n')
   lines.push(`【本轮助手回复】\n${reply}`)
-  const tools = material.toolCalls === 0
-    ? '（未调用工具）'
-    : `共 ${material.toolCalls} 次：${[...material.toolCounts].map(([name, count]) => `${name}×${count}`).join('、')}`
-  lines.push(`【本轮工具使用】${tools}`)
-  // 轮次终点优先用 foldEvent 记下的 turn/end time；尚未结束（endedAt 为 0）才退回当前时刻
-  const endedAt = material.endedAt > 0 ? material.endedAt : Date.now()
-  const seconds = material.startedAt > 0 ? Math.max(1, Math.round((endedAt - material.startedAt) / 1000)) : 0
-  lines.push(`【本轮耗时】约 ${seconds} 秒，${material.steps} 次模型步骤，结束原因 ${material.endedReason || 'completed'}`)
+  if (options.includeDurationAndTools !== false) {
+    const tools = material.toolCalls === 0
+      ? '（未调用工具）'
+      : `共 ${material.toolCalls} 次：${[...material.toolCounts].map(([name, count]) => `${name}×${count}`).join('、')}`
+    lines.push(`【本轮工具使用】${tools}`)
+    // 轮次终点优先用 foldEvent 记下的 turn/end time；尚未结束（endedAt 为 0）才退回当前时刻
+    const endedAt = material.endedAt > 0 ? material.endedAt : Date.now()
+    const seconds = material.startedAt > 0 ? Math.max(1, Math.round((endedAt - material.startedAt) / 1000)) : 0
+    lines.push(`【本轮耗时】约 ${seconds} 秒，${material.steps} 次模型步骤，结束原因 ${material.endedReason || 'completed'}`)
+  }
   if (options.includeReasoning !== false) {
     const first = material.firstReasoning
     const last = material.lastReasoning

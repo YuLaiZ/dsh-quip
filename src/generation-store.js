@@ -33,7 +33,7 @@ function generationStamp(ts) {
 }
 
 /**
- * 解析一行生成记录；坏行返回 null。
+ * 解析一行生成记录；半行写入后紧跟完整记录时尝试恢复后缀。
  * 旧版字段归一化：raw（模型原文）/ cleaned（最终文本）合并为 text（用户最终看到的），
  * 缺 file（所属文件）时补上所在文件名。
  * @param {string} line - 一行 JSON。
@@ -42,8 +42,20 @@ function generationStamp(ts) {
  */
 function parseGenerationLine(line, fileName) {
   let record
-  try { record = JSON.parse(line) } catch { return null }
-  if (record === null || typeof record !== 'object') return null
+  try {
+    record = JSON.parse(line)
+  } catch {
+    for (let start = line.indexOf('{', 1); start !== -1; start = line.indexOf('{', start + 1)) {
+      try {
+        const candidate = JSON.parse(line.slice(start))
+        if (Number.isFinite(candidate?.ts) && typeof candidate.session === 'string' && candidate.session !== '') {
+          record = candidate
+          break
+        }
+      } catch { /* 继续寻找完整记录的起点 */ }
+    }
+  }
+  if (record == null || typeof record !== 'object') return null
   if (typeof record.text !== 'string') {
     record.text = typeof record.cleaned === 'string' ? record.cleaned : typeof record.raw === 'string' ? record.raw : ''
   }
@@ -150,7 +162,7 @@ export function slimGeneration(record) {
 }
 
 /** 恢复未写入会话日志的有效记录，按轮去重后返回。 */
-async function loadLocalQuips(sessionId, createdAt, limit) {
+async function loadLocalQuips(sessionId, createdAt, limit, isCurrent) {
   const byTurn = new Map()
   for (const name of listGenerationFiles().reverse()) {
     let records
@@ -161,7 +173,8 @@ async function loadLocalQuips(sessionId, createdAt, limit) {
     } catch { continue }
     for (let index = records.length - 1; index >= 0 && byTurn.size < limit; index--) {
       const trace = records[index]
-      if (trace.writeSessionLog !== false || trace.session !== sessionId || trace.messageId == null || byTurn.has(trace.turn)) continue
+      if (trace.session !== sessionId || trace.messageId == null || byTurn.has(trace.turn)) continue
+      if ((trace.writeSessionLog === true && trace.recordSeq != null) || !isCurrent(trace)) continue
       byTurn.set(trace.turn, trace)
     }
     if (byTurn.size >= limit) break

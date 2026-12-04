@@ -1,24 +1,24 @@
 /**
- * dsh-quip（俏皮话）Host 半边。
+ * dsh-quip（大肥鱼碎碎念）Host 半边。
  *
  * 职责：
  * 1. 订阅 `session/event`，按轮折叠素材（用户发言全文、各步回复全文、
  *    首尾两条思考、工具计次、轮次时长）——素材按 `redact` 配置脱敏（默认开），
- *    逐字原样不截断，工具结果永不进素材。
+ *    正文不截断，隔离正文中的素材段落标记；工具结果永不进素材。
  * 2. `turn/end`（reason.kind 为 completed；中断类可配置）后发起一次
  *    独立的已注册模型小调用（`ctx.llm.stream`）生成一句自评。
  * 3. 生成结果进入内存（供端点与 SSE 读）和生成记录（按 500 条分文件的 JSONL）。
  *    可选写入会话日志 plugin record，供支持插件事件的统计工具读取用量，随会话 fork / 导出携带。
- * 4. 通过 `ctx.webServer.register` 开放同源端点：
- *    - GET  /api/quip/v1/health              匿名；运行态与持久化诊断
- *    - GET  /api/quip/v1/status              匿名；配置 + provider/model 目录
- *    - GET  /api/quip/v1/quips?session=<id>  当前会话的全部俏皮话 + watch 概览（JSON）
- *    - GET  /api/quip/v1/watch?session=<id>  增量订阅（SSE：quip 帧 + generating/done 状态帧）
+ * 4. 通过 `ctx.webServer.register` 开放同源端点，统一使用宿主默认认证：
+ *    - GET  /api/quip/v1/health              运行态与持久化诊断
+ *    - GET  /api/quip/v1/status              配置 + provider/model 目录
+ *    - GET  /api/quip/v1/quips?session=<id>  当前会话最近 historyPerSession 条尾注 + watch 概览
+ *    - GET  /api/quip/v1/watch?session=<id>  增量订阅（SSE：quip、generating、done、rewind 帧）
  *    - GET  /api/quip/v1/generations         生成过程记录（列表：不带大字段，改带四个字数；
  *                                            带 `session` + `ts` 时返回该条完整记录）
  *    - POST /api/quip/v1/config              写回插件配置（configEditor）
  *
- * 持久化的硬约束（见 project-docs 方案文档「未解决的问题 ①」）：
+ * 会话日志写入依赖与宿主共用同一个 Session 类定义。
  * `appendPluginRecord` 经 Session 的 `#appendRecord` 私有方法写入，V8 对私有
  * 方法的品牌检查绑定在**类定义**上。只有拿到宿主进程加载的那个 dsh-session
  * 模块实例，写入才会成功；npm 副本或另一 URL 的副本都抛
@@ -27,6 +27,7 @@
  * 本文件用「宿主 Session 方法源 URL 探测 + 候选 URL 比对」把这件事变成可诊断的。
  */
 
+import { readFileSync } from 'node:fs'
 import { CONFIG_DEFAULTS, currentConfig, generationTimeoutMs, validateConfigPatch } from './config.js'
 import { createGenerationStore, GEN_MEMORY_LIMIT, slimGeneration } from './generation-store.js'
 import { collectStreamResult, describeError, describeFailure, failureOfError, snapshotJsonValue, withFailure } from './llm-stream.js'
@@ -80,7 +81,7 @@ const API_PREFIX = '/api/quip/v1'
 /** SSE 心跳间隔（毫秒），低于常见代理空闲超时。 */
 const SSE_HEARTBEAT_MS = 25_000
 /** 本包版本（health 端点与日志用；与 package.json 同步）。 */
-const VERSION = '0.1.0'
+const { version: VERSION } = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
 /**
  * 宿主（桌面客户端）版本，记进生成记录供排查：桌面壳在构建时内联版本号，并把它放进
  * Host 进程的环境变量 `DSH_CLIENT_VERSION`。源码启动 / 测试进程没有这个变量，记 null。
@@ -150,21 +151,41 @@ function sendJson(res, status, body) {
   res.end(payload)
 }
 
+function validTurn(turn) {
+  return Number.isInteger(turn) && turn >= 0
+}
+
+/** 保留有效分支上的回退起点，按轮号升序排列。 */
+function recordRewind(branch, turn, event) {
+  while (branch.rewinds.at(-1)?.turn >= turn) branch.rewinds.pop()
+  branch.rewinds.push({ turn, time: event.time, seq: event.seq })
+}
+
+function followsRewinds(branch, turn, time, seq) {
+  const rewind = branch?.rewinds.findLast((start) => start.turn <= turn)
+  if (rewind === undefined) return true
+  if (Number.isSafeInteger(seq) && Number.isSafeInteger(rewind.seq)) return seq >= rewind.seq
+  return !Number.isFinite(time) || !Number.isFinite(rewind.time) || time >= rewind.time
+}
+
 /** 读取请求体的 JSON（限制 64 KiB）。 */
 function readJsonBody(req) {
   return new Promise((resolve, reject) => {
     const chunks = []
+    const maxSize = 64 * 1024
     let size = 0
     req.on('data', (chunk) => {
+      if (size > maxSize) return
       size += chunk.length
-      if (size > 64 * 1024) {
+      if (size > maxSize) {
+        chunks.length = 0
         reject(new Error('body too large'))
-        req.destroy()
         return
       }
       chunks.push(chunk)
     })
     req.on('end', () => {
+      if (size > maxSize) return
       if (chunks.length === 0) return resolve({})
       try {
         resolve(JSON.parse(Buffer.concat(chunks).toString('utf8')))
@@ -241,16 +262,11 @@ export function apply(ctx, config) {
    * 建了 SSE。活会话存在时永远以活会话 header 为准；session/disposed 时一并清掉。
    */
   const subagentBySession = new Map()
-  /** 进行中的生成任务（防同轮重复）。 */
-  const generating = new Set()
-  /**
-   * 在途生成的中止器，按会话索引：Map<sessionId, Map<token, entry>>，token 形如
-   * `${sessionId}:${turn}`，entry = { controller, turn, quipPushed }（quipPushed 由
-   * pushQuip 之后置真，索引里存的是同一个对象）。session/disposed 时逐个 abort——
-   * 会话没了，在途生成既不该再往它的会话日志写 record，也不该再走兜底；已推出
-   * quip 帧的条目不再补 done。
-   * 超时中止不走这个索引（timer 自己 abort，`timedOut` 先置真），与关闭中止可区分。
-   */
+  /** 各活会话已观察到的最高轮号与有效分支回退起点。 */
+  const liveBranches = new Map()
+  /** 关闭按 Session 实例标记，重新打开的同 id 会话可正常运行。 */
+  const disposedSessions = new WeakSet()
+  /** 在途任务按会话和轮次索引，退场时用任务引用核对归属。 */
   const abortsInFlight = new Map()
   const generationStore = createGenerationStore(ctx)
   /** 会话日志写入器：首次需要时解析并缓存。 */
@@ -275,7 +291,7 @@ export function apply(ctx, config) {
     appended: 0,
     /** 写入失败次数。 */
     failed: 0,
-    /** 最近一次失败的错误。 */
+    /** 最近一次写入失败的错误，成功后清空。 */
     lastError: null,
   }
 
@@ -312,12 +328,14 @@ export function apply(ctx, config) {
    * @param {object} session - 宿主 Session 实例。
    * @param {Record<string, unknown>} record - 要写进会话日志的 record data。
    * @param {{ persistMs?: number | null }} [timing] - 传入时把这次写入自身的耗时写进 `persistMs`（生成记录的耗时明细）。
+   * @param {() => boolean} isCancelled - 会话关闭或轮次回退后取消尚未执行的写入。
    * @returns {Promise<number | null>} record 在会话日志里的 seq（定位到那一行的坐标）；写入器缺失或失败为 null。
    */
-  async function persistQuip(session, record, timing = null) {
+  async function persistQuip(session, record, timing, isCancelled) {
     const writeStartedAt = Date.now()
     try {
       const writer = await ensureWriter(session)
+      if (isCancelled()) return null
       if (writer.append === null) {
         persistence.failed += 1
         persistence.lastError = { name: 'NO_WRITER', message: 'no dsh-session module available', stack: null }
@@ -326,11 +344,12 @@ export function apply(ctx, config) {
       try {
         const seq = writer.append(session, RECORD_TYPE, record)
         persistence.appended += 1
+        persistence.lastError = null
         return typeof seq === 'number' ? seq : null
       } catch (error) {
         persistence.failed += 1
         persistence.lastError = describeError(error)
-        ctx.logger.warn(`${PLUGIN_TAG}: plugin record append failed (%s: %s) — quip kept in memory only: %s`,
+        ctx.logger.warn(`${PLUGIN_TAG}: plugin record append failed (%s: %s): %s`,
           persistence.lastError.name, persistence.lastError.message, persistence.lastError.stack ?? '')
         return null
       }
@@ -390,35 +409,76 @@ export function apply(ctx, config) {
    * 顺带带回快照携带的会话 header（宿主的 `SessionLogSnapshot.session` 本身就是克隆的
    * header；拿不到时为 undefined）——`/quips` 的 `watch.subagent` 只在缓存 miss 真读了
    * 日志时顺手用它，绝不为了判断子代理额外读一次日志。
-   * @returns {Promise<{ quips: Array<Record<string, unknown>>, header: unknown }>} 恢复的列表（可能为空）与快照 header。
    */
   async function restoreFromLog(sessionId) {
     const sessionQuery = ctx.get('sessionQuery')
     if (sessionQuery === undefined || typeof sessionQuery.readSession !== 'function') {
-      return { quips: [], header: undefined }
+      return { quips: [], header: undefined, branch: null }
     }
     try {
       const snapshot = await sessionQuery.readSession(sessionId)
       const events = Array.isArray(snapshot?.events) ? snapshot.events : []
-      const restored = []
+      const restored = new Map()
+      let highestQuipTurn = -1
+      const branch = { maxTurn: -1, rewinds: [], starts: new Map() }
       for (const event of events) {
-        // 结构不完整的落选：清除占位行、损坏行、未来版本
+        const turn = event?.data?.turn
+        if (event?.type === 'turn/start' && validTurn(turn)) {
+          if (turn <= Math.max(branch.maxTurn, highestQuipTurn)) {
+            recordRewind(branch, turn, event)
+            for (const previous of branch.starts.keys()) {
+              if (previous >= turn) branch.starts.delete(previous)
+            }
+            for (const previous of restored.keys()) {
+              if (previous >= turn) restored.delete(previous)
+            }
+            highestQuipTurn = turn - 1
+          }
+          branch.maxTurn = turn
+          branch.starts.set(turn, event)
+          continue
+        }
+        // 结构不完整的落选：清除占位行、损坏行、未来版本。
         if (!isCurrentQuipRecord(event)) continue
+        if (branch.rewinds.length > 0 && turn > branch.maxTurn) continue
+        if (!followsRewinds(branch, turn, event.time, event.data.after?.turnEndSeq)) continue
         const entry = quipEntry(event.data, event.time)
-        if (entry.text !== '') restored.push(entry)
+        if (entry.text !== '') {
+          restored.set(turn, entry)
+          highestQuipTurn = Math.max(highestQuipTurn, turn)
+        }
       }
-      return { quips: restored, header: snapshot?.session }
+      return { quips: [...restored.values()], header: snapshot?.session, branch }
     } catch (error) {
       ctx.logger.debug(`${PLUGIN_TAG}: restore from log failed: %s`, describeError(error).message)
-      return { quips: [], header: undefined }
+      return { quips: [], header: undefined, branch: null }
     }
   }
 
-  /** 从独立生成记录恢复关闭会话写入时产生的尾注，最多多读一条判断是否还有历史。 */
-  async function restoreLocalQuips(sessionId, header) {
+  /** 恢复未成功写入会话日志的尾注，过滤旧分支后再按轮去重和计数。 */
+  async function restoreLocalQuips(sessionId, header, branch) {
     const limit = historyLimit() + 1
-    const traces = await generationStore.loadLocalQuips(sessionId, header?.createdAt, limit)
+    const traces = await generationStore.loadLocalQuips(sessionId, header?.createdAt, limit, (trace) => {
+      const live = liveBranches.get(sessionId)
+      const maxTurn = Math.max(branch?.maxTurn ?? -1, live?.maxTurn ?? -1)
+      if (branch?.rewinds.length > 0 && trace.turn > maxTurn) return false
+      if (live?.rewinds.length > 0 && trace.turn > live.maxTurn) return false
+      if (!followsRewinds(live, trace.turn, trace.ts, trace.turnEndSeq)) return false
+      if (!followsRewinds(branch, trace.turn, trace.ts, trace.turnEndSeq)) return false
+      const start = branch?.starts.get(trace.turn)
+      if (Number.isFinite(start?.time) && Number.isFinite(trace.ts) && trace.ts < start.time) return false
+      return !Number.isSafeInteger(trace.turnEndSeq) || !Number.isSafeInteger(start?.seq)
+        || trace.turnEndSeq >= start.seq
+    })
     return traces.map((trace) => quipEntry(buildQuipRecord(trace), trace.ts + trace.durationMs))
+  }
+
+  /** 补读期间若有实时回退，已从磁盘取出的旧条目也要作废。 */
+  function filterRewoundQuips(sessionId, list) {
+    const branch = liveBranches.get(sessionId)
+    if (!branch?.rewinds.length) return list
+    return list.filter((entry) => entry.turn <= branch.maxTurn
+      && followsRewinds(branch, entry.turn, entry.time, entry.after?.turnEndSeq))
   }
 
   /** 按轮去重后保留展示顺序。会话记录和实时条目优先于独立生成记录。 */
@@ -530,8 +590,8 @@ export function apply(ctx, config) {
   async function recentSessionQuips(sessionId, styleId) {
     let list = quips.get(sessionId)
     if (list === undefined) {
-      const { quips: sessionQuips, header } = await restoreFromLog(sessionId)
-      list = mergeQuips(await restoreLocalQuips(sessionId, header), sessionQuips)
+      const { quips: sessionQuips, header, branch } = await restoreFromLog(sessionId)
+      list = filterRewoundQuips(sessionId, mergeQuips(await restoreLocalQuips(sessionId, header, branch), sessionQuips))
     }
     const filterByStyle = typeof styleId === 'string' && styleId !== ''
     const texts = []
@@ -563,21 +623,27 @@ export function apply(ctx, config) {
     }
   }
 
-  /**
-   * 某会话此刻正在生成的 turn 列表（升序）。`generating` 的元素形如
-   * `${sessionId}:${turn}`；会话 id 里也可能带冒号，按完整前缀切再解析数字。
-   * @param {string} sessionId - 会话 id。
-   * @returns {number[]}
-   */
+  /** 某会话此刻正在生成的 turn 列表（升序）。 */
   function generatingTurnsOf(sessionId) {
-    const prefix = `${sessionId}:`
-    const turns = []
-    for (const token of generating) {
-      if (!token.startsWith(prefix)) continue
-      const turn = Number(token.slice(prefix.length))
-      if (Number.isFinite(turn)) turns.push(turn)
+    return [...(abortsInFlight.get(sessionId)?.keys() ?? [])].sort((a, b) => a - b)
+  }
+
+  /** 裁掉旧分支，取消在途任务，并通知已订阅的客户端。 */
+  function rewindSessionQuips(sessionId, turn, event) {
+    const branch = liveBranches.get(sessionId) ?? { maxTurn: turn, rewinds: [] }
+    recordRewind(branch, turn, event)
+    branch.maxTurn = turn
+    liveBranches.set(sessionId, branch)
+    const list = quips.get(sessionId)
+    if (list !== undefined) quips.set(sessionId, list.filter((entry) => entry.turn < turn))
+    const controllers = abortsInFlight.get(sessionId)
+    for (const [pendingTurn, task] of controllers ?? []) {
+      if (pendingTurn < turn) continue
+      controllers.delete(pendingTurn)
+      task.cancel('turn-rewound')
     }
-    return turns.sort((a, b) => a - b)
+    if (controllers?.size === 0) abortsInFlight.delete(sessionId)
+    broadcast(sessionId, { state: 'rewind', turn })
   }
 
   /** 兜底池抽取。 */
@@ -610,6 +676,7 @@ export function apply(ctx, config) {
         if (resolve === null) return null
         try {
           const info = await resolve(provider, model)
+          if (info === null || typeof info !== 'object' || Array.isArray(info)) return null
           const reasoning = Array.isArray(info?.reasoning?.efforts) ? info.reasoning : null
           const contextWindow = info?.context?.contextWindow
           return {
@@ -628,6 +695,9 @@ export function apply(ctx, config) {
         }
       })()
       modelMetaCache.set(key, pending)
+      void pending.then((meta) => {
+        if (meta === null) modelMetaCache.delete(key)
+      })
     }
     return pending
   }
@@ -636,11 +706,9 @@ export function apply(ctx, config) {
    * 决定本次调用传给 llm.stream 的 reasoningEffort。
    * `auto` = 该模型声明等级里最低的一个（efforts 按 adapter 从低到高排列；俏皮话不需要深思考）；
    * 其余按配置原样透传，由 adapter 校验。模型无等级信息时不传，走 provider 默认。
-   * @returns {Promise<string | undefined>}
+   * @returns {string | undefined}
    */
-  async function resolveReasoningEffort(route, configured) {
-    if (route === null || typeof route.model !== 'string' || route.model === '') return undefined
-    const meta = await modelMetaOf(route.provider, route.model)
+  function resolveReasoningEffort(meta, configured) {
     const efforts = meta?.efforts ?? []
     if (efforts.length === 0) return undefined
     if (typeof configured !== 'string' || configured === '' || configured === 'auto') return efforts[0].id
@@ -660,63 +728,59 @@ export function apply(ctx, config) {
    * 生成过程记录照常落盘，并在关闭处理里同步补发 done 帧（已推出 quip 帧的除外，
    * 见 disposed 监听）。与超时中止（outcome `timeout`、失败码无、照常兜底）可区分。
    *
-   * 已接受的毫秒级窗口：session/disposed 恰好落在「流已 resolve、续体还在排队」时，
-   * disposedAbort 虽已置真，但这次尝试的代码已走过判定分支，会照常走 ok 路径、把
-   * record 写进已关闭会话的日志。接受它：那条俏皮话在用户重新打开会话时反而能看到，
-   * 无害，不值得为这个竞态加锁或回滚已写内容。
-   *
    * @param {object} session - 宿主 Session 实例（用于写 plugin record）。
    * @param {import('./quip-lib.js').TurnMaterial} material - 本轮素材。
    */
   async function generate(session, material) {
     const sessionId = session.id
-    const token = `${sessionId}:${material.turn}`
-    if (generating.has(token)) return
-    const conf = currentConfig(config)
-    const effectiveLang = outputLanguageOf(conf.outputLanguage, sessionUiLanguages.get(sessionId))
-    generating.add(token)
-    // 状态帧：开跑先声明 generating；结束时若没推 quip 帧则补 done（见 finally）。
-    // 没有订阅者时 broadcast 是空操作，发帧本身不花什么。
-    broadcast(sessionId, { state: 'generating', turn: material.turn })
-    const startedAt = Date.now()
-    const timeoutMs = generationTimeoutMs(conf)
-    const controller = new AbortController()
-    let timedOut = false
-    const timer = setTimeout(() => { timedOut = true; controller.abort() }, timeoutMs)
-    // 会话关闭也能中止在途生成：把 controller 按会话登记进 abortsInFlight，
-    // session/disposed 时逐个 abort。关闭中止与超时中止必须可区分——超时路径先把
-    // timedOut 置真再 abort，这里的 abort 监听据此判定本次中止的来源。
-    let disposedAbort = false
-    controller.signal.addEventListener('abort', () => {
-      if (!timedOut) disposedAbort = true
-    }, { once: true })
-    // inFlight 是索引里的同一个对象：pushQuip 之后quipPushed 置真，session/disposed
-    // 据此跳过已推出 quip 帧的生成（quip 帧本身就是终态，再补 done 就重复了）
-    const inFlight = { controller, turn: material.turn, quipPushed: false }
+    const turn = material.turn
+    if (disposedSessions.has(session)) return
+    const previous = abortsInFlight.get(sessionId)?.get(turn)
+    if (previous !== undefined) {
+      if (previous.startedAt === material.startedAt && previous.turnEndSeq === material.turnEndSeq) return
+      rewindSessionQuips(sessionId, turn, { time: material.startedAt })
+    }
     let sessionControllers = abortsInFlight.get(sessionId)
     if (sessionControllers === undefined) {
       sessionControllers = new Map()
       abortsInFlight.set(sessionId, sessionControllers)
     }
-    sessionControllers.set(token, inFlight)
+    const conf = currentConfig(config)
+    const effectiveLang = outputLanguageOf(conf.outputLanguage, sessionUiLanguages.get(sessionId))
+    const startedAt = Date.now()
+    const timeoutMs = generationTimeoutMs(conf)
+    const controller = new AbortController()
+    let timedOut = false
+    let cancellation = null
+    const isCancelled = () => cancellation !== null || disposedSessions.has(session)
+    const timer = setTimeout(() => { timedOut = true; controller.abort() }, timeoutMs)
+    const inFlight = {
+      startedAt: material.startedAt,
+      turnEndSeq: material.turnEndSeq,
+      quipPushed: false,
+      cancel(code) {
+        cancellation = code
+        controller.abort()
+        clearTimeout(timer)
+      },
+    }
+    sessionControllers.set(turn, inFlight)
+    broadcast(sessionId, { state: 'generating', turn })
     // 跟随会话：会话当前选中的模型就是用户眼前看到的模型，用它生成口径一致；
     // 会话还没记录过选择时才回落到配置的 provider/model。
     const sessionSelection = conf.followSessionModel ? sessionModels.get(sessionId) : undefined
     const route = sessionSelection !== undefined
       ? { provider: sessionSelection.provider, model: sessionSelection.model }
       : resolveRoute(ctx, conf.provider, conf.model)
-    // 思考等级：跟随会话时用会话选的等级；否则 auto 取模型可选的最低等级
-    const reasoningEffort = sessionSelection?.reasoningEffort !== undefined
-      ? sessionSelection.reasoningEffort
-      : await resolveReasoningEffort(route, conf.reasoningEffort)
-    /** 解析 auto 之前的等级：配置值，或跟随会话时会话选的等级（未指定则 null）。 */
-    const configuredReasoningEffort = sessionSelection !== undefined
-      ? (sessionSelection.reasoningEffort ?? null)
-      : conf.reasoningEffort
-    // 该模型公布的等级、窗口与默认输出上限（resolveReasoningEffort 已查过同一份，这里走缓存）
+    // 生成与诊断字段复用同一份模型元数据。
     const modelMeta = route !== null && typeof route.model === 'string' && route.model !== ''
       ? await modelMetaOf(route.provider, route.model)
       : null
+    const reasoningEffort = sessionSelection?.reasoningEffort
+      ?? resolveReasoningEffort(modelMeta, conf.reasoningEffort)
+    const configuredReasoningEffort = sessionSelection !== undefined
+      ? (sessionSelection.reasoningEffort ?? null)
+      : conf.reasoningEffort
     /** 路由与思考等级解析完成的时刻（相对发起时刻）：之后的耗时都算模型的。 */
     const routeMs = Date.now() - startedAt
     // custom 风格若未填写有效提示词（例如直接改配置文件留空），显式回退到默认风格并如实记录风格，
@@ -729,7 +793,7 @@ export function apply(ctx, config) {
     const effectiveStyle = emptyCustomPrompt ? DEFAULT_STYLE_ID : conf.style
     // 轻量前情（可选，默认关闭）：仅在开启时拉取本会话最近 3 轮的脱敏简短摘要，置于本轮素材之前。
     const recentSummaries = conf.includeRecentContext
-      ? await recentSessionContext(sessionId, material.turn, () => disposedAbort)
+      ? await recentSessionContext(sessionId, material.turn, isCancelled)
       : []
     const recentContextText = recentSummaries.length > 0
       ? renderRecentContext(recentSummaries, { lang: effectiveLang, redact: true })
@@ -748,6 +812,7 @@ export function apply(ctx, config) {
     })
     const materialText = renderMaterial(material, {
       includeReasoning: conf.includeReasoning,
+      includeDurationAndTools: effectiveStyle !== 'bigfish',
       recentContext: recentContextText,
       lang: effectiveLang,
       appendix: recentQuips.length > 0 ? `${recentPreamble}\n${recentQuips.join('\n')}` : '',
@@ -851,15 +916,18 @@ export function apply(ctx, config) {
       durationMs: 0,
       error: null,
     }
+    const recordCancellation = () => {
+      const code = cancellation ?? 'session-disposed'
+      trace.outcome = 'aborted'
+      trace.failure = { code, message: code === 'session-disposed'
+        ? 'session disposed during generation' : 'turn rewound during generation' }
+      trace.error = withFailure('generation aborted', trace.failure)
+    }
     try {
       let text = ''
       let source = 'fallback'
-      if (disposedAbort) {
-        // 会话已关闭，流还没起就中止：结局沿用 aborted，失败码 session-disposed。
-        // text 恒空且不走兜底（见下），也就不会往已关闭的会话日志写 record。
-        trace.outcome = 'aborted'
-        trace.failure = { code: 'session-disposed', message: 'session disposed during generation' }
-        trace.error = withFailure('generation aborted', trace.failure)
+      if (isCancelled()) {
+        recordCancellation()
       } else if (route !== null) {
         try {
           const streamStartedAt = Date.now()
@@ -874,7 +942,7 @@ export function apply(ctx, config) {
               content: [{ type: 'text', text: materialText }],
             }],
             // 不传 maxTokens：GenerateOptions 里它可选，省略即走路由默认值。
-            // 长度约束只靠系统提示（曾经硬编码 128，带思考的模型思考没结束就被截断）。
+            // 生成长度由提示词引导，避免硬截断带思考的模型。
             temperature: conf.temperature,
             signal: controller.signal,
             sessionId,
@@ -892,19 +960,12 @@ export function apply(ctx, config) {
           trace.finishKind = result.finishKind
           trace.failure = snapshotJsonValue(result.failure)
           trace.replayState = snapshotJsonValue(result.replayState)
-          // 模型原文只去首尾空白：用户要求看到的就是模型真实输出的内容，不再剥引号、不再截首行
           const modelText = result.rawText.trim()
-          if (result.abortedBySignal) {
-            if (disposedAbort) {
-              // 会话关闭触发的中止（不是超时）：已收到的部分输出同样不展示
-              trace.outcome = 'aborted'
-              trace.failure = { code: 'session-disposed', message: 'session disposed during generation' }
-              trace.error = withFailure('generation aborted', trace.failure)
-            } else {
-              // 插件自己的超时信号先打断：finish 与之后的 usage 都拿不到，照实记 null
-              trace.outcome = 'timeout'
-              trace.error = `generation exceeded ${timeoutMs} ms`
-            }
+          if (isCancelled()) {
+            recordCancellation()
+          } else if (result.abortedBySignal) {
+            trace.outcome = 'timeout'
+            trace.error = `generation exceeded ${timeoutMs} ms`
           } else if (result.finishKind === 'aborted') {
             // 宿主侧中止（不是插件超时）：已收到的部分输出不展示
             trace.outcome = 'aborted'
@@ -927,7 +988,6 @@ export function apply(ctx, config) {
             return
           } else if (modelText !== '') {
             // 正常停 / tool-calls / max-tokens / 流没有 finish 就结束（宿主自己的组装器也按 stop 对待）：
-            // 有文本就是 ok，原样展示。max-tokens 实际碰不到——请求不传上限，尾注约 30 token。
             text = modelText
             source = 'model'
             trace.outcome = 'ok'
@@ -951,13 +1011,18 @@ export function apply(ctx, config) {
         trace.source = 'no-provider'
         trace.error = 'no registered llm provider'
       }
-      // 会话已关闭时不再兜底：用户已经看不到这个会话，写一条兜底 record 进已关闭的
-      // 会话日志没有意义。其余失败路径照旧兜底，不丢轮。
-      if (text === '' && conf.fallback && !disposedAbort) {
+      if (isCancelled() || trace.failure?.code === 'session-disposed') return
+      if (text === '' && conf.fallback) {
         text = fallbackQuip(effectiveStyle, effectiveLang, conf.customFallbacks)
         source = route === null ? 'no-provider' : 'fallback'
       }
       if (text !== '') {
+        // 只限制异常长的展示文本；rawText 保留完整模型输出。
+        const displayLimit = Math.max(400, Math.min(800, Number(conf.maxChars) * 4 || 0))
+        if (text.length > displayLimit) {
+          const characters = Array.from(text)
+          if (characters.length > displayLimit) text = characters.slice(0, displayLimit - 1).join('').trimEnd() + '…'
+        }
         trace.source = source
         trace.text = text
         trace.durationMs = Date.now() - startedAt
@@ -989,7 +1054,7 @@ export function apply(ctx, config) {
         // quip 帧已在 pushQuip 里同步广播给订阅者：从这一刻起这次尝试有了终态帧，
         // session/disposed 不再为它补 done（索引里是同一个 inFlight 对象，直接可见）
         inFlight.quipPushed = true
-        if (conf.writeSessionLog) persisted = persistQuip(session, record, trace.timing)
+        if (conf.writeSessionLog) persisted = persistQuip(session, record, trace.timing, isCancelled)
       }
     } finally {
       if (trace.durationMs === 0) trace.durationMs = Date.now() - startedAt
@@ -999,16 +1064,12 @@ export function apply(ctx, config) {
       if (persisted !== null) trace.recordSeq = await persisted
       generationStore.record(trace)
       clearTimeout(timer)
-      generating.delete(token)
-      // 从在途索引摘除（session/disposed 已清掉整个会话的条目时这里是空操作；
-      // 再核对一次引用，避免误删同会话新一代任务刚建的索引）
-      sessionControllers.delete(token)
-      if (sessionControllers.size === 0 && abortsInFlight.get(sessionId) === sessionControllers) {
-        abortsInFlight.delete(sessionId)
+      // 回退或关闭可能已摘除旧任务并启动新一代，旧任务不能清理新占位或补发 done。
+      if (abortsInFlight.get(sessionId) === sessionControllers && sessionControllers.get(turn) === inFlight) {
+        sessionControllers.delete(turn)
+        if (sessionControllers.size === 0) abortsInFlight.delete(sessionId)
+        if (!inFlight.quipPushed) broadcast(sessionId, { state: 'done', turn })
       }
-      // 状态帧：这次尝试没有推出 quip 帧（跳过、空输出且无兜底、失败且无兜底、被中止…）
-      // 就补一帧 done，前端的「生成中」徽标才有着落；推了 quip 帧本身就是终态，不再发 done
-      if (!inFlight.quipPushed) broadcast(sessionId, { state: 'done', turn: material.turn })
     }
   }
 
@@ -1061,7 +1122,7 @@ export function apply(ctx, config) {
   // ---- 事件折叠与触发 ----
   ctx.on('session/event', (session, event) => {
     const sessionId = session?.id
-    if (typeof sessionId !== 'string' || isSubagentSession(session)) return
+    if (typeof sessionId !== 'string' || disposedSessions.has(session) || isSubagentSession(session)) return
     const type = event?.type
 
     // 模型跟随：`model/selection` 是用户主动切换，`request/header` 是实际请求路由（含 adapter 默认值）
@@ -1079,17 +1140,30 @@ export function apply(ctx, config) {
       const material = freshTurnMaterial()
       material.turn = event.data?.turn ?? -1
       material.startedAt = typeof event.time === 'number' ? event.time : Date.now()
-      // Rewind / 分支回退防护：新轮次开始即裁掉缓存中 >= 该轮次的旧摘要，即使新轮次为空轮也不会复活旧分支
-      if (Number.isInteger(material.turn) && material.turn >= 0) pruneTurnSummariesFrom(sessionId, material.turn)
+      if (validTurn(material.turn)) {
+        const turn = material.turn
+        const branch = liveBranches.get(sessionId) ?? { maxTurn: -1, rewinds: [] }
+        const list = quips.get(sessionId)
+        const controllers = abortsInFlight.get(sessionId)
+        if (turn <= branch.maxTurn || list?.some((entry) => entry.turn >= turn)
+          || [...(controllers?.keys() ?? [])].some((pendingTurn) => pendingTurn >= turn)) {
+          rewindSessionQuips(sessionId, turn, { time: material.startedAt, seq: event.seq })
+        } else {
+          branch.maxTurn = turn
+          liveBranches.set(sessionId, branch)
+        }
+        pruneTurnSummariesFrom(sessionId, turn)
+      }
       folding.set(sessionId, material)
       return
     }
     if (type === 'turn/end') {
       const material = folding.get(sessionId)
+      if (material !== undefined && validTurn(event.data?.turn) && material.turn !== event.data.turn) return
       if (material === undefined) {
         // 内存里没有这一轮的素材：插件在轮次中途重载 / 重启过（folding 被清空）。
         // 从会话日志把这轮的事件补折回来，否则这一轮的俏皮话就丢了。
-        void rebuildMaterialFromLog(session, event.data?.turn).then((rebuilt) => {
+        void rebuildMaterialFromLog(session, event).then((rebuilt) => {
           if (rebuilt !== null) finishTurn(session, rebuilt, event)
         })
         return
@@ -1113,6 +1187,8 @@ export function apply(ctx, config) {
    * @param {{ type: string, seq?: number, time?: number, data?: any }} event - 本轮的 turn/end 事件。
    */
   function finishTurn(session, material, event) {
+    if (disposedSessions.has(session)
+      || !followsRewinds(liveBranches.get(session.id), material.turn, event.time, event.seq)) return
     // 结束原因与 turn/end 的 seq（record.after 的直接前驱锚点）都由 foldEvent 记
     foldEvent(material, event, { redact: currentConfig(config).redact })
     // 始终记下轻量摘要（脱敏版），不依赖总开关或前情开关：会话中途开启轻量前情时立即可用
@@ -1154,16 +1230,19 @@ export function apply(ctx, config) {
    * record 等），所以停在这里与「折到本轮 turn/end」等价；本轮 turn/end 尚未
    * 持久化时，结束原因与 turnEndSeq 由调用方 finishTurn 用实时的 turn/end 事件补上。
    * @param {object} session - 宿主 Session 实例。
-   * @param {unknown} turn - 本轮轮次号。
+   * @param {{ seq?: number, time?: number, data?: any }} endEvent - 实时收到的轮次结束事件。
    * @returns {Promise<import('./quip-lib.js').TurnMaterial | null>} 补折后的素材；日志不可读或找不到本轮时为 null。
    */
-  async function rebuildMaterialFromLog(session, turn) {
-    if (!Number.isInteger(turn)) return null
+  async function rebuildMaterialFromLog(session, endEvent) {
+    const turn = endEvent.data?.turn
+    if (!validTurn(turn)) return null
     const sessionQuery = ctx.get('sessionQuery')
     if (sessionQuery === undefined || typeof sessionQuery.readSession !== 'function') return null
     const rebuildStartedAt = Date.now()
     try {
       const snapshot = await sessionQuery.readSession(session.id)
+      if (disposedSessions.has(session)
+        || !followsRewinds(liveBranches.get(session.id), turn, endEvent.time, endEvent.seq)) return null
       const events = Array.isArray(snapshot?.events) ? snapshot.events : []
       // 顺手恢复会话模型选择（仅当内存里还没有）：插件在轮次中途重载后，第一轮若开启
       // 跟随会话模型，用的是用户之前选的模型，而不是落到默认值。内存里已有说明是实时
@@ -1215,20 +1294,15 @@ export function apply(ctx, config) {
   ctx.on('session/disposed', (session) => {
     const sessionId = session?.id
     if (typeof sessionId !== 'string') return
-    // 先中止该会话所有在途生成：会话没了，在途尝试不该再往它的会话日志写 record，
-    // 也不该再走兜底（用户已经看不到这个会话）。这里同步补发 done 帧——此刻订阅者
-    // 还在，能收到；各次生成自己的 finally 之后也会广播 done，但那时订阅者已被清掉，
-    // 天然不会重复。已经推出 quip 帧的尝试不再补（quip 帧就是终态，与 generate 自己
-    // 的 finally 同一口径）。abort 的同步监听会把该次生成标成关闭中止（失败码
-    // session-disposed）。
+    disposedSessions.add(session)
+    // 先摘掉索引并同步补发 done，避免取消后的 finally 影响重新打开的会话。
     const controllers = abortsInFlight.get(sessionId)
-    if (controllers !== undefined) {
-      for (const { controller, turn, quipPushed } of controllers.values()) {
-        controller.abort()
-        if (!quipPushed) broadcast(sessionId, { state: 'done', turn })
-      }
-      abortsInFlight.delete(sessionId)
+    abortsInFlight.delete(sessionId)
+    for (const [turn, task] of controllers ?? []) {
+      task.cancel('session-disposed')
+      if (!task.quipPushed) broadcast(sessionId, { state: 'done', turn })
     }
+    liveBranches.delete(sessionId)
     folding.delete(sessionId)
     recentTurnSummaries.delete(sessionId)
     recentContextHydrated.delete(sessionId)
@@ -1278,12 +1352,9 @@ export function apply(ctx, config) {
       routeDisposers.push(webServer.register(route))
     }
 
-    // health 与 status 匿名：它们只暴露运行态与配置目录，不含用户数据；
-    // 进程外（curl、诊断脚本）必须能读到持久化诊断，否则失败又会不可见。
     addRoute({
       kind: 'exact',
       path: `${API_PREFIX}/health`,
-      auth: 'anonymous',
       handler: (_req, res) => {
         const writeEnabled = currentConfig(config).writeSessionLog
         sendJson(res, 200, {
@@ -1294,7 +1365,7 @@ export function apply(ctx, config) {
             ...persistence,
             enabled: writeEnabled,
             ok: !writeEnabled || (persistence.writerLabel !== 'none' && persistence.writerLabel !== 'pending'
-              && persistence.instanceMatch !== 'mismatch' && persistence.failed === 0),
+              && persistence.instanceMatch !== 'mismatch' && persistence.lastError === null),
           },
         })
       },
@@ -1329,23 +1400,23 @@ export function apply(ctx, config) {
         const limit = historyLimit()
         let list = quips.get(sessionId)
         if (list === undefined || (list.length < limit && incompleteSessions.has(sessionId))) {
-          const { quips: sessionQuips, header } = await restoreFromLog(sessionId)
-          if (header !== undefined) {
+          const { quips: sessionQuips, header, branch } = await restoreFromLog(sessionId)
+          if (header !== undefined && (opened === undefined || !disposedSessions.has(opened))) {
             subagentBySession.set(sessionId, isSubagentHeader(header))
             // 冷会话有可验证的 header 即可保存语言，优先保留期间已收到的活会话上报。
             if (reportsLanguage && !sessionUiLanguages.has(sessionId)) {
               sessionUiLanguages.set(sessionId, uiLanguage)
             }
           }
-          const localQuips = await restoreLocalQuips(sessionId, header ?? opened?.header)
-          list = mergeQuips(localQuips, sessionQuips, quips.get(sessionId) ?? [])
-          incompleteSessions.delete(sessionId)
+          const localQuips = await restoreLocalQuips(sessionId, header ?? opened?.header, branch)
+          list = filterRewoundQuips(sessionId, mergeQuips(localQuips, sessionQuips, quips.get(sessionId) ?? []))
+          if (opened === undefined || !disposedSessions.has(opened)) incompleteSessions.delete(sessionId)
         }
         if (list.length > limit) {
           list = list.slice(-limit)
-          incompleteSessions.add(sessionId)
+          if (opened === undefined || !disposedSessions.has(opened)) incompleteSessions.add(sessionId)
         }
-        quips.set(sessionId, list)
+        if (opened === undefined || !disposedSessions.has(opened)) quips.set(sessionId, list)
         const live = ctx.get('sessions')?.get(sessionId)
         sendJson(res, 200, {
           quips: list,
@@ -1423,7 +1494,6 @@ export function apply(ctx, config) {
     addRoute({
       kind: 'exact',
       path: `${API_PREFIX}/status`,
-      auth: 'anonymous',
       handler: async (req, res) => {
         const conf = currentConfig(config)
         const providers = []

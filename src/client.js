@@ -1,17 +1,11 @@
 /**
- * dsh-quip（俏皮话）Client 半边。
+ * dsh-quip（大肥鱼碎碎念）Client 半边。
  *
  * 注册点：
- * 1. `conversation.chat.turnTail`（list 槽，replaceRisk none）：每个完成的
- *    Turn 末尾渲染一句俏皮话小字。组件收 session 作用域标准 prop
- *    `sessionId` 与 owner props `{ turn, seq }`。
- * 2. `settings.section`（list 槽）：设置页「俏皮话」卡片——开关、风格、
- *    模型（下拉列出已注册 provider/model）与自定义提示词；经
- *    /api/quip/v1/status 读取、/api/quip/v1/config 写回。卡片下方是生成记录
- *    面板：紧凑列表（时间 / 所属文件 / 模型 / 来源 / 文本 / 用量），展开看
- *    定位坐标与素材；「打开记录文件夹」经宿主的 session Remote 在系统文件
- *    管理器里打开记录目录（省略 action = 直接进入目录，不是在父目录选中）。
- * 3. `conversation.input.dock` 提前订阅会话，在第一轮完成前向宿主提供界面语言。
+ * 1. conversation.chat.turnTail 在已完成的轮次末尾渲染碎碎念。
+ * 2. settings.section 提供生成配置、提示词、兜底池与生成记录。
+ * 3. conversation.input.dock 提前订阅，在第一轮完成前上报界面语言。
+ * 4. settings.section.icon 提供设置页侧栏图标。
  *
  * 数据层：每会话一份 store——首挂 fetch 全量，EventSource 订阅增量；
  * SSE 因认证或网络失败进入 CLOSED 时降级为 8s 轮询。连接与订阅随引用
@@ -185,6 +179,15 @@ window.__ModuleLoader__.load({
         genTurn: '第 {n} 轮',
         genSource: { model: '模型', fallback: '兜底池', skip: '素材不足跳过', error: '失败', empty: '模型无输出', timeout: '超时', aborted: '中止', 'no-provider': '无 provider' },
         genTokens: '{in} 进 / {out} 出',
+        genEffortSeparator: '、',
+        genDefaultEffortSuffix: '，默认 {effort}',
+        genDefaultOutput: '默认输出上限 {tokens}',
+        genConfigSummary: '长度设置 {maxChars} · 带思考 {reasoning}{context} · 兜底 {fallback}',
+        genRecentContextSuffix: ' · 轻量前情 {state}',
+        genReasoningYes: '是',
+        genReasoningNo: '否',
+        genConfigOn: '开',
+        genConfigOff: '关',
         genDuration: '{ms} 毫秒',
         genMetaTokens: '{in}/{out}',
         genMetaDuration: '{s}s',
@@ -319,6 +322,15 @@ window.__ModuleLoader__.load({
         genTurn: 'Turn {n}',
         genSource: { model: 'model', fallback: 'fallback pool', skip: 'skipped (thin material)', error: 'failed', empty: 'model returned nothing', timeout: 'timed out', aborted: 'aborted', 'no-provider': 'no provider' },
         genTokens: '{in} in / {out} out',
+        genEffortSeparator: ', ',
+        genDefaultEffortSuffix: ', default {effort}',
+        genDefaultOutput: 'default output {tokens}',
+        genConfigSummary: 'length setting {maxChars} · reasoning {reasoning}{context} · fallback {fallback}',
+        genRecentContextSuffix: ' · recent context {state}',
+        genReasoningYes: 'on',
+        genReasoningNo: 'off',
+        genConfigOn: 'on',
+        genConfigOff: 'off',
         genDuration: '{ms} ms',
         genMetaTokens: '{in}/{out}',
         genMetaDuration: '{s}s',
@@ -684,7 +696,7 @@ window.__ModuleLoader__.load({
      * @typedef {{ watch: WatchInfo | null, pending: Set<number>, settled: Set<number>, streamLive: boolean }} StatusSnapshot
      * @typedef {{ refCount: number, es: EventSource | null, pollTimer: number | null,
      *            entries: Map<number, QuipEntry>, listeners: Set<() => void>,
-     *            snapshotVersion: number,
+     *            frameVersion: number,
      *            watch: WatchInfo | null, pending: Set<number>, settled: Set<number>,
      *            streamLive: boolean, status: StatusSnapshot }} SessionStore
      */
@@ -697,31 +709,32 @@ window.__ModuleLoader__.load({
       return res.json()
     }
 
-    /** 全量拉取并合并进 store。 */
+    /** 恢复当前分支的尾注与等待态，跳过 SSE 已更新后的旧快照。 */
     async function refresh(sessionId, store, language = detectLocale()) {
+      const frameVersion = store.frameVersion
       try {
         const data = await apiGet(`${API}/quips?session=${encodeURIComponent(sessionId)}&uiLanguage=${language}`)
-        if (!Array.isArray(data?.quips)) return
-        let changed = false
+        if (!Array.isArray(data?.quips) || frameVersion !== store.frameVersion) return
+        const entries = new Map()
+        for (const entry of data.quips) {
+          if (entry && typeof entry.turn === 'number' && typeof entry.text === 'string') {
+            entries.set(entry.turn, entry)
+          }
+        }
         // watch 是 host 的状态源（总开关 / 子代理标记 / includeInterrupted / 此刻在生成的轮次）；
         // 旧版 host 或请求失败时没有这个字段，等待态回退到纯时间窗判断
         if (data.watch !== null && typeof data.watch === 'object') {
           store.watch = data.watch
           if (Array.isArray(data.watch.generating)) {
-            // 页面刷新 / 切换会话后从这里恢复 pending；host 列表是权威——已收到 done 的轮次不再拉回
-            store.pending = new Set(data.watch.generating.filter(
-              (turn) => typeof turn === 'number' && !store.settled.has(turn)))
-          }
-          changed = true
-        }
-        for (const entry of data.quips) {
-          if (entry && typeof entry.turn === 'number' && typeof entry.text === 'string'
-            && store.entries.get(entry.turn)?.text !== entry.text) {
-            store.entries.set(entry.turn, entry)
-            changed = true
+            store.pending = new Set(data.watch.generating.filter((turn) => typeof turn === 'number'))
+            for (const turn of store.pending) {
+              store.settled.delete(turn)
+              entries.delete(turn)
+            }
           }
         }
-        if (changed) notify(store)
+        store.entries = entries
+        notify(store)
       } catch { /* 下次轮询/订阅重试 */ }
     }
 
@@ -734,7 +747,6 @@ window.__ModuleLoader__.load({
         settled: new Set(store.settled),
         streamLive: store.streamLive,
       }
-      store.snapshotVersion += 1
       for (const listener of [...store.listeners]) listener()
     }
 
@@ -762,18 +774,36 @@ window.__ModuleLoader__.load({
         try {
           const entry = JSON.parse(message.data)
           // 状态帧只迁移等待态，不带文本；quip 帧（有 text 无 state）写尾注并顺带清理 pending
+          if (entry?.state === 'rewind' && typeof entry.turn === 'number') {
+            store.frameVersion += 1
+            for (const turn of store.entries.keys()) {
+              if (turn >= entry.turn) store.entries.delete(turn)
+            }
+            for (const turns of [store.pending, store.settled]) {
+              for (const turn of turns) {
+                if (turn >= entry.turn) turns.delete(turn)
+              }
+            }
+            notify(store)
+            return
+          }
           if (entry?.state === 'generating' && typeof entry.turn === 'number') {
+            store.frameVersion += 1
+            store.settled.delete(entry.turn)
+            store.entries.delete(entry.turn)
             store.pending.add(entry.turn)
             notify(store)
             return
           }
           if (entry?.state === 'done' && typeof entry.turn === 'number') {
+            store.frameVersion += 1
             store.pending.delete(entry.turn)
             store.settled.add(entry.turn)
             notify(store)
             return
           }
           if (entry && typeof entry.turn === 'number' && typeof entry.text === 'string') {
+            store.frameVersion += 1
             store.entries.set(entry.turn, entry)
             store.pending.delete(entry.turn)
             notify(store)
@@ -809,7 +839,7 @@ window.__ModuleLoader__.load({
       if (store === undefined) {
         store = {
           refCount: 0, es: null, pollTimer: null, entries: new Map(), listeners: new Set(),
-          snapshotVersion: 0, watch: null, pending: new Set(), settled: new Set(),
+          frameVersion: 0, watch: null, pending: new Set(), settled: new Set(),
           streamLive: false,
           status: { watch: null, pending: new Set(), settled: new Set(), streamLive: false },
         }
@@ -875,7 +905,7 @@ window.__ModuleLoader__.load({
         if (store === null) return () => {}
         store.listeners.add(listener)
         return () => store.listeners.delete(listener)
-      }, [])
+      }, [valid, sessionId])
       const getSnapshot = React.useCallback(
         () => (storeRef.current === null ? null : storeRef.current.entries.get(turn) ?? null),
         [turn],
@@ -906,9 +936,10 @@ window.__ModuleLoader__.load({
         if (store === null) return () => {}
         store.listeners.add(listener)
         return () => store.listeners.delete(listener)
-      }, [])
+      }, [valid, sessionId])
       const getSnapshot = React.useCallback(() => storeRef.current?.status ?? null, [])
-      return valid ? React.useSyncExternalStore(subscribe, getSnapshot, () => null) : null
+      const status = React.useSyncExternalStore(subscribe, getSnapshot, () => null)
+      return valid ? status : null
     }
 
     // ---- turnTail 渲染 ----
@@ -974,7 +1005,7 @@ window.__ModuleLoader__.load({
               h('span', { className: 'qp-wait', 'aria-hidden': 'true' }, h('i'), h('i'), h('i')))
           : null
       }
-      // 悬停明细（Web 版原生 title 生效；桌面版静默无提示）
+      // 悬停明细优先用宿主 Tooltip。
       const usage = quip.usage
       const detailBits = []
       // 路由优先取原生 message.source（与 assistant/message 同构），兼容 request / 扁平字段
@@ -1001,7 +1032,7 @@ window.__ModuleLoader__.load({
         detailBits.push(label)
       }
       if (usage && typeof usage === 'object') {
-        detailBits.push(`${usage.inputTokens ?? 0} in / ${usage.outputTokens ?? 0} out`)
+        detailBits.push(tr('genTokens', { in: usage.inputTokens ?? 0, out: usage.outputTokens ?? 0 }))
       }
       if (Number.isFinite(quip.time)) {
         const date = new Date(quip.time)
@@ -1123,16 +1154,29 @@ window.__ModuleLoader__.load({
         h('pre', null, typeof value === 'string' ? value : JSON.stringify(value, null, 2)))
     }
 
+    /** 宿主折叠行自行渲染触发器，没有转发 ARIA 属性的接口。 */
+    function HostDisclosure({ controls, children, ...props }) {
+      const root = React.useRef(null)
+      React.useLayoutEffect(() => {
+        const trigger = root.current?.querySelector('[data-disclosure-row][aria-expanded], button[aria-expanded]')
+        trigger?.setAttribute('aria-controls', controls)
+      }, [controls, props.open])
+      return h('div', { ref: root },
+        h(DisclosureRow, props, props.open ? children : null),
+        props.open ? null : h('div', { id: controls, hidden: true }))
+    }
+
     function GenDisclosure({ className, label, children }) {
       const [open, setOpen] = React.useState(false)
+      const detailId = React.useId()
       return h('div', { className },
         h('button', {
-          type: 'button', className: 'qp-gen-block-toggle', 'aria-expanded': open,
+          type: 'button', className: 'qp-gen-block-toggle', 'aria-expanded': open, 'aria-controls': detailId,
           onClick: () => setOpen((current) => !current),
         },
           h('span', { className: 'qp-gen-chevron', 'data-open': open ? 'true' : undefined, 'aria-hidden': 'true' }, CHEVRON_ICON),
           label),
-        open ? children : null)
+        h('div', { id: detailId, hidden: !open }, open ? children : null))
     }
 
     /** 系统提示词默认折叠，给本轮素材和输出让位。 */
@@ -1163,8 +1207,189 @@ window.__ModuleLoader__.load({
       const filter = Number.isInteger(seq)
         ? `.seq==${seq}`
         : `.type=="plugin:dsh-quip/quip" and .data.turn==${Number(record.turn)}`
-      return `f=$(find ~/.dsh/sessions -type d -name '${session}' -exec find {} -name 'session.v*.jsonl.zstd' \\;); `
+      const quotedSession = "'" + session.replace(/'/g, "'\\''") + "'"
+      return `f=$(find ~/.dsh/sessions -type d -name ${quotedSession} -exec find {} -name 'session.v*.jsonl.zstd' \\;); `
         + `zstd -dc "$f" | jq 'select(${filter})'`
+    }
+
+    function detailOf(record, key, filePath, { tr, copyState, detailCache, failedDetailKeys, onCopyLocate }) {
+      const command = locateCommandOf(record)
+      const buttonState = copyState === `${key}:ok` ? 'ok' : copyState === `${key}:fail` ? 'fail' : ''
+      // ---- 详情字段：新契约下列表只带字数，全文（素材/系统提示词/思考等）按需取 ----
+      // 单条全文：按行键查缓存；拿到后与列表字段合并渲染，新字段空值经 genKv/genBlock 自然不渲染
+      const cachedFull = detailCache.get(key)
+      const hasFull = cachedFull !== null && cachedFull !== undefined
+      const merged = hasFull ? { ...record, ...cachedFull } : record
+      const materialBlock = hasFull
+        ? genBlock(merged.redacted === false ? tr('genMaterialRaw') : tr('genMaterial'), merged.material)
+        : h('span', { className: 'qp-gen-hint', role: 'status' },
+            failedDetailKeys[key] === true || detailCache.has(key) ? tr('loadFailed') : tr('loading'))
+      // 思考等级：配置值与实际值不同 → 「auto → high」；否则只显示实际值
+      const configuredEffort = merged.configuredReasoningEffort
+      const actualEffort = merged.reasoningEffort
+      const effortText = configuredEffort !== null && configuredEffort !== undefined
+        && actualEffort !== null && actualEffort !== undefined && configuredEffort !== actualEffort
+        ? `${configuredEffort} → ${actualEffort}`
+        : (actualEffort ?? configuredEffort ?? null)
+      // 模型公布的等级：zh 顿号、en 逗号；provider 有默认等级时追加
+      let offeredText = null
+      if (Array.isArray(merged.effortsOffered) && merged.effortsOffered.length > 0) {
+        offeredText = merged.effortsOffered.join(tr('genEffortSeparator'))
+        if (merged.providerDefaultEffort !== null && merged.providerDefaultEffort !== undefined) {
+          offeredText += tr('genDefaultEffortSuffix', { effort: merged.providerDefaultEffort })
+        }
+      }
+      const routeText = (merged.provider !== null && merged.provider !== undefined)
+        || (merged.model !== null && merged.model !== undefined)
+        ? `${merged.provider ?? ''}/${merged.model ?? ''}`.replace(/\/$/, '')
+        : null
+      // finishKind：完整记录里键存在但为 null → 没拿到 finish chunk；旧记录键缺失 → 不渲染
+      const finishText = Object.prototype.hasOwnProperty.call(merged, 'finishKind')
+        ? (merged.finishKind !== null && merged.finishKind !== undefined ? merged.finishKind : tr('genNoFinish'))
+        : null
+      // 失败码块：code 一行，message 另起一行（带 status 时追加 HTTP 状态）
+      const failure = merged.failure
+      let failureText = null
+      if (failure !== null && failure !== undefined && typeof failure === 'object') {
+        const lines = []
+        if (failure.code !== null && failure.code !== undefined && failure.code !== '') lines.push(String(failure.code))
+        if (failure.message !== null && failure.message !== undefined && failure.message !== '') {
+          lines.push(String(failure.message)
+            + (failure.status !== null && failure.status !== undefined ? ` · HTTP ${failure.status}` : ''))
+        }
+        if (lines.length > 0) failureText = lines.join('\n')
+      }
+      // 耗时明细：null 项写「-」；补折只在有值时出现
+      let timingText = null
+      if (merged.timing !== null && typeof merged.timing === 'object') {
+        const labels = tr('genTimingLabels')
+        const fmtMs = (label, value) => `${label} ${value === null || value === undefined ? '-' : `${value} ms`}`
+        const parts = [fmtMs(labels.route, merged.timing.routeMs)]
+        if (merged.timing.rebuildMs !== null && merged.timing.rebuildMs !== undefined) {
+          parts.push(`${labels.rebuild} ${merged.timing.rebuildMs} ms`)
+        }
+        parts.push(
+          fmtMs(labels.firstChunk, merged.timing.firstChunkMs),
+          fmtMs(labels.firstText, merged.timing.firstTextMs),
+          fmtMs(labels.stream, merged.timing.streamMs),
+          fmtMs(labels.persist, merged.timing.persistMs))
+        timingText = parts.join(' · ')
+      }
+      const timeoutText = merged.timeoutMs !== null && merged.timeoutMs !== undefined
+        ? tr(merged.timedOut === true ? 'genTimedOut' : 'genTimeoutThreshold', { ms: merged.timeoutMs })
+        : null
+      const contextText = merged.modelContextWindow !== null && merged.modelContextWindow !== undefined
+        ? `${merged.modelContextWindow}`
+          + (merged.modelDefaultMaxTokens !== null && merged.modelDefaultMaxTokens !== undefined
+            ? ' · ' + tr('genDefaultOutput', { tokens: merged.modelDefaultMaxTokens })
+            : '')
+        : null
+      const hostText = merged.hostVersion !== null && merged.hostVersion !== undefined
+        ? `${merged.hostVersion}`
+          + (merged.pluginVersion !== null && merged.pluginVersion !== undefined ? ` · plugin ${merged.pluginVersion}` : '')
+        : null
+      const configState = (enabled) => tr(enabled ? 'genConfigOn' : 'genConfigOff')
+      const configText = merged.maxChars !== null && merged.maxChars !== undefined
+        ? tr('genConfigSummary', {
+            maxChars: merged.maxChars,
+            reasoning: tr(merged.includeReasoning === false ? 'genReasoningNo' : 'genReasoningYes'),
+            context: typeof merged.includeRecentContext === 'boolean'
+              ? tr('genRecentContextSuffix', { state: configState(merged.includeRecentContext) })
+              : '',
+            fallback: configState(merged.fallbackEnabled !== false),
+          })
+        : null
+      let outputLangLabel = tr('genOutputLanguage')
+      let outputLangText = merged.effectiveLanguage || merged.outputLanguage
+        ? (merged.outputLanguage === 'auto' && merged.effectiveLanguage
+          ? `auto → ${merged.effectiveLanguage}`
+          : (merged.effectiveLanguage ?? merged.outputLanguage))
+        : null
+      if (merged.style === 'custom' && merged.outputLanguage === 'auto') {
+        if (merged.source === 'fallback' || merged.source === 'no-provider' && merged.text) {
+          outputLangLabel = tr('genFallbackLanguage')
+          outputLangText = tr('outputLanguages')[merged.effectiveLanguage] ?? merged.effectiveLanguage
+        } else {
+          outputLangText = tr('genLanguageFromPrompt')
+        }
+      }
+      // 用量的扩展字段：三个已知键之外全部按「键: 值」进键值网格，host 加字段不丢。
+      // 用 merged.usage——扩展字段随单条全文回来，列表响应里没有
+      const extraUsage = merged.usage !== null && typeof merged.usage === 'object'
+        ? Object.entries(merged.usage).filter(([name]) => !KNOWN_USAGE_KEYS.has(name))
+        : []
+      // 输出原文与展示文本去掉首尾空白后相同 → 同一句话，不再重复渲染一块。
+      // 比较对象用 merged.text（全文记录与列表项的合并结果）：列表瘦身后的 text 与全文
+      // 响应里的 text 短暂不一致时，按展示的那份（merged）判断才不会误判重复
+      const rawTextDuplicate = typeof merged.rawText === 'string'
+        && merged.rawText.trim() === String(merged.text ?? record.text ?? '').trim()
+      const detailUsage = merged.usage
+      const summary = [
+        [tr('genRoute'), routeText, true],
+        [tr('genEffort'), effortText],
+        [tr('genUsage'), detailUsage && typeof detailUsage === 'object'
+          ? tr('genUsageFull', {
+              in: detailUsage.inputTokens ?? 0,
+              out: detailUsage.outputTokens ?? 0,
+              total: detailUsage.totalTokens ?? ((detailUsage.inputTokens ?? 0) + (detailUsage.outputTokens ?? 0)),
+            })
+          : null],
+        [tr('genDurationLabel'), Number.isFinite(merged.durationMs) ? tr('genDuration', { ms: merged.durationMs }) : null],
+        [tr('genOutcome'), outcomeLabel(merged.outcome)],
+        [outputLangLabel, outputLangText],
+      ]
+      const errorBlock = genBlock(tr('genError'), merged.error)
+      const failureBlock = genBlock(tr('genFailure'), failureText)
+      const quoteText = String(merged.text ?? '')
+
+      return h('div', { className: 'qp-gen-detail' },
+        quoteText !== ''
+          ? h('blockquote', { className: 'qp-gen-quote' },
+              h('div', { className: 'qp-gen-block-label' }, tr('genText')),
+              h('div', { className: 'qp-gen-main' }, quoteText))
+          : null,
+        h('dl', { className: 'qp-gen-kv qp-gen-summary' },
+          summary.map(([label, value, mono]) => {
+            const entry = genKv(label, value, mono)
+            return entry === null ? null : h('div', { key: label }, entry)
+          })),
+        errorBlock !== null || failureBlock !== null
+          ? h('div', { className: 'qp-gen-error' }, errorBlock, failureBlock)
+          : null,
+        h('div', { className: 'qp-gen-process' },
+          materialBlock,
+          genBlock(tr('genRawText'), rawTextDuplicate ? null : merged.rawText),
+          genBlock(tr('genReasoning'), merged.reasoningText),
+          h(CollapsibleBlock, { label: tr('genPrompt'), value: merged.systemPrompt })),
+        h(GenDisclosure, { className: 'qp-gen-diag', label: tr('genDiagnostics') },
+          h('div', { className: 'qp-gen-diag-body' },
+            h('dl', { className: 'qp-gen-kv' },
+              genKv(tr('genTurnLabel'), record.turn),
+              genKv(tr('genSeq'), record.recordSeq ?? tr(record.writeSessionLog === false ? 'genSessionWriteDisabled' : 'genNotPersisted')),
+              genKv(tr('genStep'), record.step),
+              genKv(tr('genMsgId'), record.messageId, true),
+              genKv(tr('genAfterSeq'), record.afterSeq),
+              genKv(tr('genFile'), filePath, true),
+              ...extraUsage.map(([name, value]) => genKv(name, value)),
+              genKv(tr('genEffortsOffered'), offeredText),
+              genKv(tr('genRouteSource'), merged.routeSource),
+              genKv(tr('genFinishKind'), finishText),
+              genKv(tr('genChunks'), merged.chunks),
+              genKv(tr('genTiming'), timingText),
+              genKv(tr('genTimeout'), timeoutText),
+              genKv(tr('genTurnReason'), merged.turnReason),
+              genKv(tr('genContextWindow'), contextText),
+              genKv(tr('genConfig'), configText),
+              genKv(tr('genHostVersion'), hostText),
+              genKv('session', record.session, true)),
+            command !== ''
+              ? h('div', { className: 'qp-gen-locate' },
+                  h('code', { className: 'qp-gen-cmd' }, command),
+                  makeButton({
+                    'data-copy': buttonState,
+                    onClick: () => { onCopyLocate(key, command) },
+                  }, buttonState === 'ok' ? tr('genCopied') : buttonState === 'fail' ? tr('genCopyFailed') : tr('genLocate')))
+              : null)))
     }
 
     /**
@@ -1177,6 +1402,7 @@ window.__ModuleLoader__.load({
       const remote = props.remote ?? null
       const dataDir = typeof props.status?.dataDir === 'string' && props.status.dataDir !== '' ? props.status.dataDir : null
       const [open, setOpen] = React.useState(false)
+      const panelId = React.useId()
       const [records, setRecords] = React.useState(null)
       const [failed, setFailed] = React.useState(false)
       const [limit, setLimit] = React.useState(20)
@@ -1308,181 +1534,6 @@ window.__ModuleLoader__.load({
           .catch(() => setCopyState(`${key}:fail`))
       }
 
-      const detailOf = (record, key, filePath) => {
-        const command = locateCommandOf(record)
-        const buttonState = copyState === `${key}:ok` ? 'ok' : copyState === `${key}:fail` ? 'fail' : ''
-        // ---- 详情字段：新契约下列表只带字数，全文（素材/系统提示词/思考等）按需取 ----
-        // 单条全文：按行键查缓存；拿到后与列表字段合并渲染，新字段空值经 genKv/genBlock 自然不渲染
-        const cachedFull = detailCacheRef.current.get(key)
-        const hasFull = cachedFull !== null && cachedFull !== undefined
-        const merged = hasFull ? { ...record, ...cachedFull } : record
-        const isZh = detectLocale() === 'zh'
-        const materialBlock = hasFull
-          ? genBlock(merged.redacted === false ? tr('genMaterialRaw') : tr('genMaterial'), merged.material)
-          : h('span', { className: 'qp-gen-hint', role: 'status' },
-              failedDetailKeys[key] === true || detailCacheRef.current.has(key) ? tr('loadFailed') : tr('loading'))
-        // 思考等级：配置值与实际值不同 → 「auto → high」；否则只显示实际值
-        const configuredEffort = merged.configuredReasoningEffort
-        const actualEffort = merged.reasoningEffort
-        const effortText = configuredEffort !== null && configuredEffort !== undefined
-          && actualEffort !== null && actualEffort !== undefined && configuredEffort !== actualEffort
-          ? `${configuredEffort} → ${actualEffort}`
-          : (actualEffort ?? configuredEffort ?? null)
-        // 模型公布的等级：zh 顿号、en 逗号；provider 有默认等级时追加
-        let offeredText = null
-        if (Array.isArray(merged.effortsOffered) && merged.effortsOffered.length > 0) {
-          offeredText = merged.effortsOffered.join(isZh ? '、' : ', ')
-          if (merged.providerDefaultEffort !== null && merged.providerDefaultEffort !== undefined) {
-            offeredText += isZh ? `，默认 ${merged.providerDefaultEffort}` : `, default ${merged.providerDefaultEffort}`
-          }
-        }
-        const routeText = (merged.provider !== null && merged.provider !== undefined)
-          || (merged.model !== null && merged.model !== undefined)
-          ? `${merged.provider ?? ''}/${merged.model ?? ''}`.replace(/\/$/, '')
-          : null
-        // finishKind：完整记录里键存在但为 null → 没拿到 finish chunk；旧记录键缺失 → 不渲染
-        const finishText = Object.prototype.hasOwnProperty.call(merged, 'finishKind')
-          ? (merged.finishKind !== null && merged.finishKind !== undefined ? merged.finishKind : tr('genNoFinish'))
-          : null
-        // 失败码块：code 一行，message 另起一行（带 status 时追加 HTTP 状态）
-        const failure = merged.failure
-        let failureText = null
-        if (failure !== null && failure !== undefined && typeof failure === 'object') {
-          const lines = []
-          if (failure.code !== null && failure.code !== undefined && failure.code !== '') lines.push(String(failure.code))
-          if (failure.message !== null && failure.message !== undefined && failure.message !== '') {
-            lines.push(String(failure.message)
-              + (failure.status !== null && failure.status !== undefined ? ` · HTTP ${failure.status}` : ''))
-          }
-          if (lines.length > 0) failureText = lines.join('\n')
-        }
-        // 耗时明细：null 项写「-」；补折只在有值时出现
-        let timingText = null
-        if (merged.timing !== null && typeof merged.timing === 'object') {
-          const labels = tr('genTimingLabels')
-          const fmtMs = (label, value) => `${label} ${value === null || value === undefined ? '-' : `${value} ms`}`
-          const parts = [fmtMs(labels.route, merged.timing.routeMs)]
-          if (merged.timing.rebuildMs !== null && merged.timing.rebuildMs !== undefined) {
-            parts.push(`${labels.rebuild} ${merged.timing.rebuildMs} ms`)
-          }
-          parts.push(
-            fmtMs(labels.firstChunk, merged.timing.firstChunkMs),
-            fmtMs(labels.firstText, merged.timing.firstTextMs),
-            fmtMs(labels.stream, merged.timing.streamMs),
-            fmtMs(labels.persist, merged.timing.persistMs))
-          timingText = parts.join(' · ')
-        }
-        const timeoutText = merged.timeoutMs !== null && merged.timeoutMs !== undefined
-          ? tr(merged.timedOut === true ? 'genTimedOut' : 'genTimeoutThreshold', { ms: merged.timeoutMs })
-          : null
-        const contextText = merged.modelContextWindow !== null && merged.modelContextWindow !== undefined
-          ? `${merged.modelContextWindow}`
-            + (merged.modelDefaultMaxTokens !== null && merged.modelDefaultMaxTokens !== undefined
-              ? (isZh ? ` · 默认输出上限 ${merged.modelDefaultMaxTokens}` : ` · default output ${merged.modelDefaultMaxTokens}`)
-              : '')
-          : null
-        const hostText = merged.hostVersion !== null && merged.hostVersion !== undefined
-          ? `${merged.hostVersion}`
-            + (merged.pluginVersion !== null && merged.pluginVersion !== undefined ? ` · plugin ${merged.pluginVersion}` : '')
-          : null
-        const configText = merged.maxChars !== null && merged.maxChars !== undefined
-          ? (isZh
-            ? `长度设置 ${merged.maxChars} · 带思考 ${merged.includeReasoning === false ? '否' : '是'}${typeof merged.includeRecentContext === 'boolean' ? ` · 轻量前情 ${merged.includeRecentContext ? '开' : '关'}` : ''} · 兜底 ${merged.fallbackEnabled === false ? '关' : '开'}`
-            : `length setting ${merged.maxChars} · reasoning ${merged.includeReasoning === false ? 'off' : 'on'}${typeof merged.includeRecentContext === 'boolean' ? ` · recent context ${merged.includeRecentContext ? 'on' : 'off'}` : ''} · fallback ${merged.fallbackEnabled === false ? 'off' : 'on'}`)
-          : null
-        let outputLangLabel = tr('genOutputLanguage')
-        let outputLangText = merged.effectiveLanguage || merged.outputLanguage
-          ? (merged.outputLanguage === 'auto' && merged.effectiveLanguage
-            ? `auto → ${merged.effectiveLanguage}`
-            : (merged.effectiveLanguage ?? merged.outputLanguage))
-          : null
-        if (merged.style === 'custom' && merged.outputLanguage === 'auto') {
-          if (merged.source === 'fallback' || merged.source === 'no-provider' && merged.text) {
-            outputLangLabel = tr('genFallbackLanguage')
-            outputLangText = tr('outputLanguages')[merged.effectiveLanguage] ?? merged.effectiveLanguage
-          } else {
-            outputLangText = tr('genLanguageFromPrompt')
-          }
-        }
-        // 用量的扩展字段：三个已知键之外全部按「键: 值」进键值网格，host 加字段不丢。
-        // 用 merged.usage——扩展字段随单条全文回来，列表响应里没有
-        const extraUsage = merged.usage !== null && typeof merged.usage === 'object'
-          ? Object.entries(merged.usage).filter(([name]) => !KNOWN_USAGE_KEYS.has(name))
-          : []
-        // 输出原文与展示文本去掉首尾空白后相同 → 同一句话，不再重复渲染一块。
-        // 比较对象用 merged.text（全文记录与列表项的合并结果）：列表瘦身后的 text 与全文
-        // 响应里的 text 短暂不一致时，按展示的那份（merged）判断才不会误判重复
-        const rawTextDuplicate = typeof merged.rawText === 'string'
-          && merged.rawText.trim() === String(merged.text ?? record.text ?? '').trim()
-        const detailUsage = merged.usage
-        const summary = [
-          [tr('genRoute'), routeText, true],
-          [tr('genEffort'), effortText],
-          [tr('genUsage'), detailUsage && typeof detailUsage === 'object'
-            ? tr('genUsageFull', {
-                in: detailUsage.inputTokens ?? 0,
-                out: detailUsage.outputTokens ?? 0,
-                total: detailUsage.totalTokens ?? ((detailUsage.inputTokens ?? 0) + (detailUsage.outputTokens ?? 0)),
-              })
-            : null],
-          [tr('genDurationLabel'), Number.isFinite(merged.durationMs) ? tr('genDuration', { ms: merged.durationMs }) : null],
-          [tr('genOutcome'), outcomeLabel(merged.outcome)],
-          [outputLangLabel, outputLangText],
-        ]
-        const errorBlock = genBlock(tr('genError'), merged.error)
-        const failureBlock = genBlock(tr('genFailure'), failureText)
-        const quoteText = String(merged.text ?? '')
-
-        return h('div', { className: 'qp-gen-detail' },
-          quoteText !== ''
-            ? h('blockquote', { className: 'qp-gen-quote' },
-                h('div', { className: 'qp-gen-block-label' }, tr('genText')),
-                h('div', { className: 'qp-gen-main' }, quoteText))
-            : null,
-          h('dl', { className: 'qp-gen-kv qp-gen-summary' },
-            summary.map(([label, value, mono]) => {
-              const entry = genKv(label, value, mono)
-              return entry === null ? null : h('div', { key: label }, entry)
-            })),
-          errorBlock !== null || failureBlock !== null
-            ? h('div', { className: 'qp-gen-error' }, errorBlock, failureBlock)
-            : null,
-          h('div', { className: 'qp-gen-process' },
-            materialBlock,
-            genBlock(tr('genRawText'), rawTextDuplicate ? null : merged.rawText),
-            genBlock(tr('genReasoning'), merged.reasoningText),
-            h(CollapsibleBlock, { label: tr('genPrompt'), value: merged.systemPrompt })),
-          h(GenDisclosure, { className: 'qp-gen-diag', label: tr('genDiagnostics') },
-            h('div', { className: 'qp-gen-diag-body' },
-              h('dl', { className: 'qp-gen-kv' },
-                genKv(tr('genTurnLabel'), record.turn),
-                genKv(tr('genSeq'), record.recordSeq ?? tr(record.writeSessionLog === false ? 'genSessionWriteDisabled' : 'genNotPersisted')),
-                genKv(tr('genStep'), record.step),
-                genKv(tr('genMsgId'), record.messageId, true),
-                genKv(tr('genAfterSeq'), record.afterSeq),
-                genKv(tr('genFile'), filePath, true),
-                ...extraUsage.map(([name, value]) => genKv(name, value)),
-                genKv(tr('genEffortsOffered'), offeredText),
-                genKv(tr('genRouteSource'), merged.routeSource),
-                genKv(tr('genFinishKind'), finishText),
-                genKv(tr('genChunks'), merged.chunks),
-                genKv(tr('genTiming'), timingText),
-                genKv(tr('genTimeout'), timeoutText),
-                genKv(tr('genTurnReason'), merged.turnReason),
-                genKv(tr('genContextWindow'), contextText),
-                genKv(tr('genConfig'), configText),
-                genKv(tr('genHostVersion'), hostText),
-                genKv('session', record.session, true)),
-              command !== ''
-                ? h('div', { className: 'qp-gen-locate' },
-                    h('code', { className: 'qp-gen-cmd' }, command),
-                    makeButton({
-                      'data-copy': buttonState,
-                      onClick: () => { onCopyLocate(key, command) },
-                    }, buttonState === 'ok' ? tr('genCopied') : buttonState === 'fail' ? tr('genCopyFailed') : tr('genLocate')))
-                : null)))
-      }
-
       const itemOf = (record) => {
         const key = `${record.ts}:${record.turn}`
         const usage = record.usage
@@ -1499,6 +1550,7 @@ window.__ModuleLoader__.load({
           metaTitle.push(tr('genDuration', { ms: record.durationMs }))
         }
         const isOpen = expanded === key
+        const detailId = panelId + '-record-' + key
         const filePath = dataDir !== null && typeof record.file === 'string' ? `${dataDir}/${record.file}` : (record.file ?? null)
         // 结局徽章的失败原因（error）做悬停提示，徽章本身只有短词放不下
         const outcomeBadge = record.outcome !== undefined && record.outcome !== 'ok'
@@ -1515,7 +1567,7 @@ window.__ModuleLoader__.load({
           // 所以内层打开时外层气泡自动隐藏，同一时刻最多一个气泡（原生 title 时代浏览器
           // 同样只显示最内层）。嵌套结构因此保留：行空白处悬停看路由，单元格悬停看细节。
           withTip(h('button', {
-            type: 'button', className: 'qp-gen-row', 'aria-expanded': isOpen ? 'true' : 'false',
+            type: 'button', className: 'qp-gen-row', 'aria-expanded': isOpen, 'aria-controls': detailId,
             // 整行悬停显示路由：模型列在窄面板下隐藏时仍能看到
             onClick: () => { setExpanded(isOpen ? '' : key) },
           },
@@ -1542,7 +1594,9 @@ window.__ModuleLoader__.load({
               : null,
             h('span', { className: 'qp-gen-row-chevron', 'aria-hidden': true }, CHEVRON_ICON)),
             (String(record.provider ?? '?') + '/' + String(record.model ?? '')).replace(/\/$/, '')),
-          isOpen ? detailOf(record, key, filePath) : null)
+          h('div', { id: detailId, hidden: !isOpen }, isOpen
+            ? detailOf(record, key, filePath, { tr, copyState, detailCache: detailCacheRef.current, failedDetailKeys, onCopyLocate })
+            : null))
       }
 
       /** 「刷新记录」：清缓存重新拉列表；加载失败时点它就是重试。 */
@@ -1573,23 +1627,24 @@ window.__ModuleLoader__.load({
 
       // 标题行：有宿主的 DisclosureRow 就用它（和对话里「思考过程」折叠行同一套交互与样式），
       // 整行可点、折叠时图标 hover 出 chevron、展开时 chevron 朝上；没有则用本包自绘的等价结构
+      const panelBody = h('div', { id: panelId, className: open ? 'qp-gen-body' : undefined, hidden: !open }, body, hint)
       if (DisclosureRow !== null) {
         return h('div', { className: 'qp-card' },
-          h(DisclosureRow, {
+          h(HostDisclosure, {
             icon: GEN_LIST_ICON, title: tr('genToggle'), open, expandable: true, expandOnRowClick: true,
-            onToggle,
+            onToggle, controls: panelId,
             // 包一层 span 并挡冒泡：DisclosureRow 是否接受数组 children 不确定；
             // 点「刷新记录 / 打开记录文件夹」不应顺手把面板收起
             headerAccessory: open
               ? h('span', { className: 'qp-gen-head-actions', role: 'presentation', onClick: (event) => event.stopPropagation() },
                   refreshButton, folderButton)
               : null,
-          }, body === null && hint === null ? null : h('div', { className: 'qp-gen-body' }, body, hint)))
+          }, panelBody))
       }
       return h('div', { className: 'qp-card' },
         h('div', {
           className: 'qp-gen-head', role: 'button', tabIndex: 0, 'aria-expanded': open ? 'true' : 'false',
-          'aria-label': tr('genToggle'),
+          'aria-label': tr('genToggle'), 'aria-controls': panelId,
           onClick: onToggle,
           onKeyDown: (event) => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); onToggle() } },
         },
@@ -1599,7 +1654,7 @@ window.__ModuleLoader__.load({
             open ? refreshButton : null,
             open ? folderButton : null,
             h('span', { className: 'qp-gen-chevron', 'data-open': open ? 'true' : undefined, 'aria-hidden': 'true' }, CHEVRON_ICON))),
-        body === null && hint === null ? null : h('div', { className: 'qp-gen-body' }, body, hint))
+        panelBody)
     }
     /**
      * 「风格」行正下方的提示词区：两种风格共用同一款容器——外层 div →
@@ -1729,6 +1784,7 @@ window.__ModuleLoader__.load({
       const [saveNote, setSaveNote] = React.useState('')
       const [promptInvalid, setPromptInvalid] = React.useState(false)
       // 高级选项折叠区默认收起：低频项不与常用项抢位置
+      const advancedId = React.useId()
       const [advancedOpen, setAdvancedOpen] = React.useState(false)
       const [detailTab, setDetailTab] = React.useState('prompt')
       const focusPromptOnOpen = React.useRef(false)
@@ -1803,8 +1859,8 @@ window.__ModuleLoader__.load({
           followSessionModel: draft.followSessionModel !== false,
           redact: draft.redact !== false,
           writeSessionLog: draft.writeSessionLog === true,
-          // 数字输入的中间态可能是数字字符串：夹到 5–600 并取整，非法输入落回默认 120
-          timeoutSeconds: Math.min(600, Math.max(5, Math.round(draftNumber(draft.timeoutSeconds, 120)))),
+          // 超时按 5 秒步长取整并夹到 5–600，非法输入回落到 120。
+          timeoutSeconds: Math.min(600, Math.max(5, Math.round(draftNumber(draft.timeoutSeconds, 120) / 5) * 5)),
           // 高级项同样不把 NaN / 空串发给 host：非法（空、非数字）落回各自默认，越界夹回范围
           maxChars: Math.min(200, Math.max(8, Math.round(draftNumber(draft.maxChars, 64)))),
           temperature: Math.min(2, Math.max(0, Math.round(draftNumber(draft.temperature, 1.2) * 10) / 10)),
@@ -1919,20 +1975,20 @@ window.__ModuleLoader__.load({
         h('div', { className: 'qp-card qp-group-card' }, ...children))
 
       const advancedToggle = () => setAdvancedOpen((current) => !current)
-      const advancedBody = advancedOpen ? h('div', { className: 'qp-advanced-body' },
+      const advancedBody = h('div', { id: advancedId, className: advancedOpen ? 'qp-advanced-body' : undefined, hidden: !advancedOpen }, advancedOpen ? h(React.Fragment, null,
         numberRow('temperature', 'advTemperature', 'advTemperatureHint', 0, 2, 0.1),
         numberRow('timeoutSeconds', 'timeoutSeconds', 'timeoutSecondsHint', 5, 600, 5, 'unitSeconds'),
         toggleRow('includeInterrupted', 'advIncludeInterrupted', 'advIncludeInterruptedHint'),
         toggleRow('writeSessionLog', 'writeSessionLog', 'writeSessionLogHint'),
-        numberRow('historyPerSession', 'advHistoryPerSession', 'advHistoryPerSessionHint', 4, 512, 1, 'unitItems')) : null
+        numberRow('historyPerSession', 'advHistoryPerSession', 'advHistoryPerSessionHint', 4, 512, 1, 'unitItems')) : null)
       const advanced = DisclosureRow !== null
-        ? h(DisclosureRow, {
-          icon: ADV_SLIDERS_ICON, title: tr('advanced'), open: advancedOpen, expandable: true, expandOnRowClick: true, onToggle: advancedToggle,
+        ? h(HostDisclosure, {
+          icon: ADV_SLIDERS_ICON, title: tr('advanced'), open: advancedOpen, expandable: true, expandOnRowClick: true, onToggle: advancedToggle, controls: advancedId,
         }, advancedBody)
         : h(React.Fragment, null,
           h('button', {
             type: 'button', className: 'qp-adv-head', 'aria-expanded': advancedOpen,
-            'aria-label': tr('advanced'), onClick: advancedToggle,
+            'aria-label': tr('advanced'), 'aria-controls': advancedId, onClick: advancedToggle,
           },
             h('span', { className: 'qp-gen-head-title' }, ADV_SLIDERS_ICON, tr('advanced')),
             h('span', { className: 'qp-gen-chevron', 'data-open': advancedOpen ? 'true' : undefined, 'aria-hidden': true }, CHEVRON_ICON)),
