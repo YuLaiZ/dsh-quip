@@ -126,7 +126,7 @@ The full project layout, the three persisted data layers, the `plugin:dsh-quip/q
 
 ## Development & Tests
 
-The plugin runtime requires Node.js **22.15.0 or later**. Installing dev dependencies and running the full suite requires a version compatible with the pinned `jsdom` (`^22.22.2 || ^24.15.0 || >=26.0.0`). Run these commands from the repository root.
+The plugin follows the DSH host’s Node.js requirements. The repository maintenance scripts in `scripts/` use built-in zstd and require **Node.js 22.15.0 or later**. Installing dev dependencies and running the full suite requires a version compatible with the pinned `jsdom` (`^22.22.2 || ^24.15.0 || >=26.0.0`). Run these commands from the repository root.
 
 ```bash
 npm install

@@ -73,7 +73,7 @@ Paragraph 3: language and style boundaries (plain text only, no emojis, etc.).
 
 ### Step 4: Run checks & tests
 
-The plugin runtime requires Node.js **22.15.0 or later**. Installing dev dependencies and running the full suite requires a version compatible with the pinned `jsdom` (`^22.22.2 || ^24.15.0 || >=26.0.0`). Install dependencies first from the repository root.
+The plugin follows the DSH host’s Node.js requirements. The repository maintenance scripts in `scripts/` use built-in zstd and require **Node.js 22.15.0 or later**. Installing dev dependencies and running the full suite requires a version compatible with the pinned `jsdom` (`^22.22.2 || ^24.15.0 || >=26.0.0`). Install dependencies first from the repository root.
 
 ```bash
 npm install
@@ -100,7 +100,7 @@ See [prompts/README.md](./prompts/README.md) for a quick format reference.
 
 ### 1. Automated tests
 
-The plugin runtime requires Node.js **22.15.0 or later**. Installing dev dependencies and running the full suite requires a version compatible with the pinned `jsdom` (`^22.22.2 || ^24.15.0 || >=26.0.0`). Install dependencies first from the repository root.
+The plugin follows the DSH host’s Node.js requirements. The repository maintenance scripts in `scripts/` use built-in zstd and require **Node.js 22.15.0 or later**. Installing dev dependencies and running the full suite requires a version compatible with the pinned `jsdom` (`^22.22.2 || ^24.15.0 || >=26.0.0`). Install dependencies first from the repository root.
 
 ```bash
 npm install
@@ -126,6 +126,6 @@ Open the printed URL in your browser and navigate to **Settings → Whale-chan Q
 ## 4. Pull Request Checklist
 
 - [ ] **Bilingual parity**: New or updated prompts, fallbacks, UI copy, and docs are updated in both Chinese and English.
-- [ ] **Zero extra runtime dependencies & zero build step**: Keep Host modules native Node.js 22 ESM and Client in single-file `src/client.js`, preferring DSH `@deepseek-ai/dsh-client-ui-primitives` with clean fallbacks.
+- [ ] **Zero extra runtime dependencies & zero build step**: Keep Host modules native Node.js ESM and Client in single-file `src/client.js`, preferring DSH `@deepseek-ai/dsh-client-ui-primitives` with clean fallbacks.
 - [ ] **Data & API docs in sync**: If you change config fields, persisted formats, or HTTP/SSE endpoints, update [docs/DATA-FORMAT.md](./docs/DATA-FORMAT.md) and [docs/DATA-FORMAT.en.md](./docs/DATA-FORMAT.en.md).
 - [ ] **Checks pass**: `npm run check && npm test` and `git diff --check` pass cleanly.

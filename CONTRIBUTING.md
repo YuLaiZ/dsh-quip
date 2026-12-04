@@ -73,7 +73,7 @@ Paragraph 3: language and style boundaries (plain text only, no emojis, etc.).
 
 ### 第 4 步：运行检查与测试
 
-插件运行要求 Node.js **22.15.0 或更高版本**。安装开发依赖和运行全量测试时，请使用满足当前 `jsdom` 要求的版本（`^22.22.2 || ^24.15.0 || >=26.0.0`），先在仓库根目录安装依赖。
+插件运行所需的 Node.js 版本跟随 DSH 宿主。仓库的 `scripts/` 运维脚本使用 Node.js 内置的 zstd，需要 **Node.js 22.15.0 或更高版本**。安装开发依赖和运行全量测试时，请使用满足当前 `jsdom` 要求的版本（`^22.22.2 || ^24.15.0 || >=26.0.0`），先在仓库根目录安装依赖。
 
 ```bash
 npm install
@@ -100,7 +100,7 @@ npm test        # quip-lib、host-smoke、client-render、scripts 四组测试
 
 ### 1. 运行自动化测试
 
-插件运行要求 Node.js **22.15.0 或更高版本**。安装开发依赖和运行全量测试时，请使用满足当前 `jsdom` 要求的版本（`^22.22.2 || ^24.15.0 || >=26.0.0`），先在仓库根目录安装依赖。
+插件运行所需的 Node.js 版本跟随 DSH 宿主。仓库的 `scripts/` 运维脚本使用 Node.js 内置的 zstd，需要 **Node.js 22.15.0 或更高版本**。安装开发依赖和运行全量测试时，请使用满足当前 `jsdom` 要求的版本（`^22.22.2 || ^24.15.0 || >=26.0.0`），先在仓库根目录安装依赖。
 
 ```bash
 npm install
@@ -126,6 +126,6 @@ DSH_HOME=/tmp/dsh-quip-dev dsh web --no-open --port 0
 ## 四、PR 提交前自检清单
 
 - [ ] **中英文同步**：新增或修改的提示词、兜底池、UI 文案与相关文档已同步更新中英文。
-- [ ] **零多余运行时依赖**：插件保持轻量与零构建，Host 端使用 Node.js 22 原生 ESM，Client 端保持单文件 `src/client.js` 并优先复用 DSH 宿主 `@deepseek-ai/dsh-client-ui-primitives`（保留降级实现）。
+- [ ] **零多余运行时依赖**：插件保持轻量与零构建，Host 端使用 Node.js 原生 ESM，Client 端保持单文件 `src/client.js` 并优先复用 DSH 宿主 `@deepseek-ai/dsh-client-ui-primitives`（保留降级实现）。
 - [ ] **不破坏数据契约**：涉及配置字段、落盘结构或 HTTP/SSE 端点变更时，同步更新 [docs/DATA-FORMAT.md](./docs/DATA-FORMAT.md) 与 [docs/DATA-FORMAT.en.md](./docs/DATA-FORMAT.en.md)。
 - [ ] **全量测试通过**：`npm run check && npm test` 与 `git diff --check` 全部通过。
