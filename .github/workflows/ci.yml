@@ -1,0 +1,38 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        node: [22, 24]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+          cache: npm
+      - run: npm ci
+      - run: npm run check
+      - run: npm test
+      - name: Verify npm package contents
+        run: |
+          npm pack --dry-run --json > "$RUNNER_TEMP/npm-pack.json"
+          node --input-type=module - "$RUNNER_TEMP/npm-pack.json" <<'JS'
+          import assert from 'node:assert/strict'
+          import { readFileSync } from 'node:fs'
+
+          const parsed = JSON.parse(readFileSync(process.argv[2], 'utf8'))
+          const { files } = Array.isArray(parsed) ? parsed[0] : Object.values(parsed)[0]
+          assert.ok(Array.isArray(files) && files.length > 0, 'Expected file list from npm pack')
+          const unexpected = files.filter(({ path }) => /^(assets|scripts|tests|\.github)\//.test(path))
+          assert.deepEqual(unexpected.map(({ path }) => path), [], 'Unexpected files in npm package')
+          JS

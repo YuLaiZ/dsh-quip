@@ -52,30 +52,36 @@ Paragraph 3: language and style boundaries (plain text only, no emojis, etc.).
 
 #### Prompt & Fallback Guidelines
 - **Do not repeat shared output rules**: Length budget, single-line plain text formatting, factual grounding, and the skip sentinel live in `prompts/common/{zh,en}.md` and are appended automatically.
-- **Paragraph spacing**: Separate persona paragraphs with blank lines for readability in GitHub and editors; the loader strips blank spacing lines before joining paragraphs for the model.
-- **Tone boundaries**: Keep built-in styles plain text with no emojis. Self-roasting or teasing should target the task or the AI itself—never the user.
-- **Fallback pools**: Use `- ` bullet items and provide around 6 lines per language matching the persona's voice (sampled when a model call fails, times out, or returns empty).
+- **Persona paragraphs**: Write at least two paragraphs in each language. Keep each paragraph on one physical line and leave exactly one blank line between paragraphs. The loader drops the blank lines.
+- **Tone boundaries**: Keep built-in styles plain text and include the exact phrase `不要加 emoji` in each Chinese persona. Self-roasting or teasing should target the task or the AI itself—never the user.
+- **Fallback pools**: Use `- ` bullet items and provide exactly 6 lines per language for each style matching the persona's voice (sampled when a model call fails, times out, or returns empty). Each shared neutral pool in `prompts/common/{zh,en}.md` must keep exactly 4 lines.
 
 ### Step 2: Register the style in code & docs
 
 1. **[src/styles.js](./src/styles.js)**: Add `<style-id>` to `STYLE_IDS` (controls both loading and settings dropdown order).
-2. **[src/client.js](./src/client.js)**: Add localized labels under both `DICTS.zh.styles` and `DICTS.en.styles`.
+2. **[src/client.js](./src/client.js)**: Add localized labels under both `DICTS.zh.styles` and `DICTS.en.styles`, and update the fallback style array used when `/status` omits `styles`.
 3. **[src/config.js](./src/config.js)**: Update the `.description(...)` of the `style` schema field.
-4. **[README.md](./README.md)** & **[README.en.md](./README.en.md)**: Add a row to the built-in styles table.
+4. **[README.md](./README.md)** & **[README.en.md](./README.en.md)**: Update the persona count and enumeration in both Highlights sections and add a row to both style tables.
+5. **`locale/*.json`**: Update the built-in persona count in each `meta.description`.
+6. **[docs/DATA-FORMAT.md](./docs/DATA-FORMAT.md)** & **[docs/DATA-FORMAT.en.md](./docs/DATA-FORMAT.en.md)**: Update the built-in style enumeration in both file inventories.
 
 ### Step 3: Update tests
 
-- **[tests/quip-lib.mjs](./tests/quip-lib.mjs)**: Update the `STYLE_IDS` assertion (and fallback count assertion if your pool size differs from 6).
-- **[tests/client-render.mjs](./tests/client-render.mjs)**: Update mock style maps if needed.
+- **[tests/host-smoke.mjs](./tests/host-smoke.mjs)**: Update the ordered `STYLE_IDS` assertion, keeping the default `bigfish` first. Every Chinese system prompt must contain `不要加 emoji` and the shared phrase `不必逐字计数`. The tests also pin the default style, the first Chinese and English `bigfish` fallback lines and its length-template placeholders, require `/status` to expose all style fallback pools, and verify that an empty custom prompt falls back to the `bigfish` prompt and pool.
+- **[tests/quip-lib.mjs](./tests/quip-lib.mjs)**: Update the `STYLE_IDS` assertion. Both preset maps must have the same ordered keys. The tests enforce multiple single-line persona paragraphs, exactly 6 fallbacks per style per language, and exactly 4 neutral fallbacks per language. Existing assertions also check the `bigfish` persona names (大肥鱼 / Whale-chan), English output rules, and English fallback text.
+- **[tests/client-render.mjs](./tests/client-render.mjs)**: Update `styles` in the `/status` mock and add both localized prompts to `stylePromptsMock` / `stylePromptsByLangMock`. Extend the template or fallback fixtures when adding coverage for the new style.
 
 ### Step 4: Run checks & tests
 
+The plugin runtime requires Node.js **22.15.0 or later**. Installing dev dependencies and running the full suite requires a version compatible with the pinned `jsdom` (`^22.22.2 || ^24.15.0 || >=26.0.0`). Install dependencies first from the repository root.
+
 ```bash
-npm run check
-npm test
+npm install
+npm run check   # Syntax checks for src/*.js, tests/*.mjs, and scripts/*.mjs
+npm test        # quip-lib, host-smoke, client-render, and scripts test suites
 ```
 
-Ensure `quip-lib`, `host-smoke`, and `client-render` all pass.
+All four suites must pass: `quip-lib`, `host-smoke`, `client-render`, and `scripts`.
 
 ---
 
@@ -94,9 +100,12 @@ See [prompts/README.md](./prompts/README.md) for a quick format reference.
 
 ### 1. Automated tests
 
+The plugin runtime requires Node.js **22.15.0 or later**. Installing dev dependencies and running the full suite requires a version compatible with the pinned `jsdom` (`^22.22.2 || ^24.15.0 || >=26.0.0`). Install dependencies first from the repository root.
+
 ```bash
-npm run check   # Syntax checks across src/*.js
-npm test        # Unit tests + host mock smoke tests + client jsdom render tests (never touches ~/.dsh)
+npm install
+npm run check   # Syntax checks for src/*.js, tests/*.mjs, and scripts/*.mjs
+npm test        # quip-lib, host-smoke, client-render, and scripts test suites
 ```
 
 ### 2. Previewing real host UI in an isolated `DSH_HOME`

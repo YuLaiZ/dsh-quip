@@ -20,7 +20,7 @@ This document covers the repository file layout, the three persisted data layers
 | `src/llm-stream.js` | **LLM stream consumer**: `collectStreamResult`, timeout abort racing, failure normalization, and safe JSON snapshotting | Yes |
 | `src/prompt-loader.js` | **Markdown loader**: zero-dependency parser & startup validator for `prompts/` sections, paragraphs, fallback lists, and template placeholders | Yes |
 | `src/styles.js` | **Styles & rule assembly**: loads presets from `prompts/`, builds output rules and placeholder templates, skip-sentinel checks, custom fallback parsing, and fallback pool lookup | Yes |
-| `src/quip-lib.js` | **Pure material utilities**: event folding, 5-rule secret redaction (idempotent, non-destructive to regular identifiers/integers), recent-turn summaries, and bilingual material rendering | Yes |
+| `src/quip-lib.js` | **Pure material utilities**: event folding, pattern-based credential redaction (idempotent, non-destructive to regular identifiers/integers), recent-turn summaries, and bilingual material rendering | Yes |
 | `src/client.js` | **Client plugin**: `conversation.chat.turnTail` renderer, `conversation.input.dock` early session subscription & UI language reporting, grouped `settings.section` UI (host `Switch` / `Menu` / `SegmentedControl` / `SegmentedTabs` / `DisclosureRow` with clean fallbacks, Prompt/Fallback tabs with live length preview), and tiered generation log panel; built-in `zh`/`en` UI strings | Yes |
 | `locale/zh.json` / `locale/en.json` | Plugin marketplace metadata (`meta.title` / `meta.description` / `meta.detail`) | Yes |
 | `cordis.patch.yml` | Bundle patch inserting `{ id: quip, name: '@yulaiz/dsh-quip' }` | Yes |
@@ -35,6 +35,9 @@ This document covers the repository file layout, the three persisted data layers
 | `scripts/purge-legacy-records.mjs` | One-off tool to replace legacy pre-v1 records with `plugin:dsh-quip/purged` placeholders while keeping multi-frame zstd layout | No |
 | `scripts/repair-zstd-frames.mjs` | Utility to restore multi-frame zstd layout on single-frame compressed session logs | No |
 | `scripts/restore-workspace-membership.mjs` | Utility to reattach detached sessions back into workspace membership | No |
+| `scripts/session-zstd.mjs` / `scripts/maintenance-files.mjs` | Shared maintenance helpers for `node:zlib` zstd frame validation and safe file replacement | No |
+| `tests/scripts.mjs` | Maintenance script tests using temporary fixtures | No |
+| `assets/` | Icon source artwork kept in the repository | No |
 
 ---
 
@@ -119,30 +122,51 @@ DSH requires `seq === lineIndex` with no gaps, and expects multi-frame `.jsonl.z
 
 Files are named `generations-<YYYYMMDD-HHmmss>.jsonl` (with optional `-N` collision suffix), capped at 500 lines per file (append-only). Directory changes are detected via a `name:size:mtime` signature on `/generations` requests, and legacy single-file `generations.jsonl` is automatically migrated on startup.
 
-Each JSON line mirrors the trace object:
-- Identity & coordinates: `ts`, `session`, `turn`, `style`, `recordSeq`, `step`, `messageId`, `afterSeq`, `afterMessageId`, `turnEndSeq`, `file`
-- Language selection: `outputLanguage` (`auto`, `zh`, or `en`) and `effectiveLanguage` (`zh` or `en`); older entries may omit both fields
-- Routing & metadata: `provider`, `model`, `reasoningEffort`, `configuredReasoningEffort`, `effortsOffered`, `providerDefaultEffort`, `modelContextWindow`, `modelDefaultMaxTokens`, `temperature`, `purpose`, `routeSource`
-- Config & versions: `maxChars`, `includeReasoning`, `includeRecentContext`, `fallbackEnabled`, `writeSessionLog`, `redacted`, `pluginVersion`, `hostVersion`
-- Content & outcome: `material`, `systemPrompt`, `text`, `rawText`, `reasoningText`, `outcome`, `source`, `usage`, `durationMs`, `chunks`, `timing` (`routeMs`, `rebuildMs`, `firstChunkMs`, `firstTextMs`, `streamMs`, `persistMs`), `finishKind`, `failure`, `replayState`, `timedOut`, `timeoutMs`, `turnReason`, `error`
+Each JSON line contains the following fields:
+
+| Fields | Meaning |
+|---|---|
+| `ts` / `session` / `turn` / `style` | Start time in Unix milliseconds, session ID, turn, and effective style |
+| `outputLanguage` / `effectiveLanguage` | Configured language (`auto` / `zh` / `en`) and the resolved language for this turn (`zh` / `en`). Older records may omit both |
+| `recordSeq` / `step` / `messageId` / `afterSeq` / `afterMessageId` / `turnEndSeq` | Session log coordinates. `recordSeq` is `null` when no session log record was written |
+| `file` | Filename containing the record |
+| `provider` / `model` / `reasoningEffort` / `configuredReasoningEffort` | Attempted route, effective reasoning effort, and configured effort before resolving `auto` |
+| `effortsOffered` / `providerDefaultEffort` / `modelContextWindow` / `modelDefaultMaxTokens` | Advertised reasoning levels, default effort, context window, and default output limit. Window and limit are omitted when unavailable |
+| `temperature` / `purpose` / `routeSource` | Sampling temperature, auxiliary call category (`dsh-quip/generate`), and route source (`session` / `config`) |
+| `maxChars` / `includeReasoning` / `includeRecentContext` / `fallbackEnabled` / `writeSessionLog` / `redacted` | Configuration snapshot. Valid records without a successful session log write are eligible for local cold recovery. Older records may omit `includeRecentContext` |
+| `pluginVersion` / `hostVersion` | Plugin version and host version (from `DSH_CLIENT_VERSION`) |
+| `material` / `systemPrompt` | Full material and system prompt sent to the model. The `bigfish` style omits the current turn’s duration and tool sections. Lines in user messages, assistant replies, and reasoning that match material headings are rendered as quotes. |
+| `text` / `rawText` / `reasoningText` | Final display text, full untrimmed model output, and the quip model's own reasoning |
+| `outcome` / `source` | Call outcome (`ok` / `empty` / `timeout` / `aborted` / `error` / `skip` / `no-provider`) and text source (`model` / `fallback` / `skip` / `no-provider` / `error`) |
+| `usage` / `durationMs` / `chunks` / `timing` | Provider token usage, total duration, chunk count, and six timings (`routeMs` / `rebuildMs` / `firstChunkMs` / `firstTextMs` / `streamMs` / `persistMs`) |
+| `finishKind` / `failure` / `replayState` / `timedOut` / `timeoutMs` / `turnReason` / `error` | Finish reason, structured failure (including `session-disposed`), provider replay metadata, timeout flag and threshold, turn end reason, and error summary |
+
+The generation panel's **Copy location command** requires `find`, `zstd`, and `jq` in a POSIX shell on macOS or Linux.
 
 ---
 
 ## 3. HTTP / SSE Endpoints
 
-| Endpoint | Auth | Purpose |
-|---|---|---|
-| `GET /api/quip/v1/health` | Anonymous | Version & persistence diagnostics (`persistence.enabled` and `persistence.ok`; `enabled: false, ok: true` when session writing is off; when enabled, `writerLabel: 'host-probed'` and `instanceMatch: 'match'` indicate healthy probing, `'pending'` before first write) |
-| `GET /api/quip/v1/status` | Anonymous | Current `config`, `providers`, `styles`, `outputLanguages`, `autoLanguage`, `stylePrompts`, `stylePromptsByLang`, `stylePromptTemplatesByLang`, `styleFallbacks`, `styleFallbacksByLang`, `neutralFallbacks`, `neutralFallbacksByLang`, `outputRules`, `outputRulesByLang`, `outputRulesAutoByLang`, `outputRuleTemplatesByLang`, `outputRuleTemplatesAutoByLang`, `defaults`, `sessions`, `sessionModels`, `dataDir`. Optional `?uiLanguage=zh\|en` supplies the preview language for that response when DSH has no explicit preference |
-| `GET /api/quip/v1/quips?session=<id>` | Required | Session quip list (cold read merges session log records and local `generations/` records) and `watch: { enabled, subagent, includeInterrupted, generating }`. Optional `uiLanguage=zh\|en` is stored per session for `auto` when DSH has no explicit preference |
-| `GET /api/quip/v1/watch?session=<id>` | Required | SSE stream emitting quip frames (`data` + `text`/`source`/`time`) and state frames `{ state: 'generating' \| 'done', turn }` |
-| `GET /api/quip/v1/generations` | Required | `?limit=` returns slimmed list (up to 500, replacing large fields with `*Chars` lengths); `?session=<id>&ts=<ms>` returns the full entry |
-| `POST /api/quip/v1/config` | Required | Validates and persists configuration updates |
+| Endpoint | Access | Request | Response |
+|---|---|---|---|
+| `GET /api/quip/v1/health` | DSH authentication | No parameters | `200` with `{ ok, name, version, persistence }`. `persistence` contains `enabled`, `ok`, `writerLabel`, `instanceMatch`, `hostSessionUrl`, `writerUrl`, `candidates`, `appended`, `failed`, and `lastError`. With session log writing disabled, `enabled: false, ok: true` |
+| `GET /api/quip/v1/status` | DSH authentication | Optional `uiLanguage=zh\|en` for this response's preview when DSH has no explicit language preference | `200` with `config`, `providers`, `styles`, `outputLanguages`, `autoLanguage`, `stylePrompts`, `stylePromptsByLang`, `stylePromptTemplatesByLang`, `styleFallbacks`, `styleFallbacksByLang`, `neutralFallbacks`, `neutralFallbacksByLang`, `outputRules`, `outputRulesByLang`, `outputRulesAutoByLang`, `outputRuleTemplatesByLang`, `outputRuleTemplatesAutoByLang`, `defaults`, `sessions`, `sessionModels`, `dataDir` |
+| `GET /api/quip/v1/quips` | DSH authentication | Required nonempty `session`. Optional `uiLanguage=zh\|en` for per-session `auto` language selection | `200` with `{ quips, watch }`. The list keeps the newest `historyPerSession` entries after merging log and local records on cold read. `watch` contains `{ enabled, subagent, includeInterrupted, generating }`, with pending turn numbers in ascending order. Missing or empty `session` returns `400` |
+| `GET /api/quip/v1/watch` | DSH authentication | Required nonempty `session` | `200` with `text/event-stream`, initial `retry: 3000` (ms), and a `: ping` heartbeat every 25 seconds. Missing or empty `session` returns `400` |
+| `GET /api/quip/v1/generations` | DSH authentication | Optional `session` filter and `limit` (default 20, positive values rounded and capped at 500). Nonempty `session` plus `ts` (Unix ms) selects one full record and bypasses the list limit | `200` with `{ generations }`, from the 500 most recent cached records. List mode replaces `material`, `systemPrompt`, `rawText`, and `reasoningText` with their `*Chars` lengths. Detail mode returns an array with one full record or an empty array |
+| `POST /api/quip/v1/config` | DSH authentication | JSON configuration patch, either directly or wrapped in `{ config: patch }` | `200` with `{ config }` after saving. A non-POST request returns `405`. Missing `configEditor` or plugin entry returns `503`. Invalid JSON, a body over 64 KiB, or validation or save failure returns `400` |
+
+All six endpoints use the DSH host’s default authentication. JSON errors use `{ error: string }`. An absent or empty `session` on `/quips` or `/watch` returns `{ error: "missing session parameter" }`.
+
+With session log writing enabled, `persistence.ok` is true once the writer is ready, its instance status is anything other than `mismatch`, and either no write has been attempted or the latest write succeeded. A write failure sets `lastError`, and the next successful write clears it. `failed` retains the cumulative failure count.
+
+**SSE frames.** Each message carries JSON in a `data:` line. A quip frame contains the runtime entry (record `data` plus `text`, `source`, and `time`). State frames carry `{ state, turn }`. `generating` marks the start, `done` ends an attempt with no quip, and `rewind` invalidates entries from that turn onward. A quip frame itself ends the attempt.
 
 ---
 
 ## 4. Writer Probing & Compatibility
 
+- Minimum Node.js version is `22.15.0` (see `engines.node`).
 - Minimum DSH version: `0.2.0-rc.1` (see `engines.dsh`).
 - **How persistence works**: DSH's `appendPluginRecord` accesses private `#` fields on `Session`, so V8 brand checks bind to the exact `dsh-session` module instance loaded by the host process. The plugin calls `session.append(null)` to trigger a harmless `TypeError`, extracts the host `dsh-session` module URL via `Error.prepareStackTrace`, and `import()`s that exact URL to hit the host's module cache.
 - If a future DSH change alters `Session` internals and breaks probing, quip generation and live UI rendering continue to work, while session log persistence is skipped; check `/api/quip/v1/health` (`persistence`) to diagnose.
