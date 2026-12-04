@@ -17,29 +17,20 @@ const KEY_QUALIFIERS = new Set(['api', 'access', 'auth', 'secret', 'private', 's
 const CREDENTIAL_WORDS = new Set(['token', 'secret', 'password', 'passwd', 'authorization', 'credential', 'cookie'])
 const CHINESE_CREDENTIAL_KEY = /^(?:密码|密钥|口令|令牌|私钥|凭据)$/
 const COMPOUND_CREDENTIAL = /(?:token|secret|password|passwd|authorization|credential|cookie)$/
+const METADATA_SUFFIX = /^(?:count|size|len|length|max|min|ttl|timeout|days|limit|enabled|cache|type|name|header|prefix|file|path|dir)$/
+const LOCAL_FILE_PATH = /^(?:\.{1,2}[/\\]|~\/|[A-Za-z]:[/\\]|\/(?!\/)[^/\r\n]+\/)/
 
-/**
- * 值剥掉一层首尾成对引号后是否为纯整数。只用于 token 类的整数豁免：6006、"6006"、'128'
- * 是计数或限流字段；含其它字符（负号、小数点等）不算——豁免越窄越符合宁可错杀的基调。
- * @param {string | undefined} value - 紧邻的原始值（未剥引号）。
- * @returns {boolean} 是否纯整数字面量。
- */
-function isIntegerLiteral(value) {
-  if (typeof value !== 'string') return false
-  const first = value[0]
-  const last = value[value.length - 1]
-  const quoted = value.length >= 2 && (first === '"' || first === "'" || first === '`') && first === last
-  return /^[0-9]+$/.test(quoted ? value.slice(1, -1) : value)
-}
-
-/** 检查所有键名词段，整数豁免只适用于没有其他凭据词的 token 类键。 */
 function isSensitiveKey(key, value) {
-  if (CHINESE_CREDENTIAL_KEY.test(key)) return true
+  const literal = value.replace(/^(["'`])([\s\S]*)\1$/, '$2')
+  if (/^(?:true|false|yes|no|null|undefined)$/i.test(literal) || LOCAL_FILE_PATH.test(literal)) return false
   const parts = key.replace(/([a-z0-9])([A-Z])/g, '$1 $2')
     .replace(/([A-Z]+)([A-Z][a-z])/g, '$1 $2')
     .toLowerCase()
     .split(/[_-]+|\s+/)
     .map((part) => part.replace(/(key|token|secret|password|passwd|authorization|credential|cookie)s$/, '$1'))
+  if (METADATA_SUFFIX.test(parts.at(-1))) return false
+  if (/^cookies$/i.test(key) && /^\d{1,3}$/.test(literal)) return false
+  if (CHINESE_CREDENTIAL_KEY.test(key)) return true
   let hasToken = false
   for (const [index, part] of parts.entries()) {
     if ((part === 'key' && KEY_QUALIFIERS.has(parts[index - 1]))
@@ -48,11 +39,20 @@ function isSensitiveKey(key, value) {
     if (credential === 'token') hasToken = true
     else if (credential !== undefined) return true
   }
-  return hasToken && !isIntegerLiteral(value)
+  return hasToken && !/^\d+$/.test(literal)
+}
+
+const hasCredentialCharacters = (value) => /[^A-Za-z]/.test(value) || (/[a-z]/.test(value) && /[A-Z]/.test(value))
+
+function isBasicCredential(value) {
+  if (/^[a-z]+$/.test(value)) return false
+  if (value.endsWith('=') || (value.length >= 12 && hasCredentialCharacters(value))) return true
+  // 短凭据也可能有效，例如 dTpw 解码为 u:p。
+  return /^[^:\x00-\x1f\x7f]*:[^\x00-\x1f\x7f]*$/.test(Buffer.from(value, 'base64').toString('latin1'))
 }
 
 /**
- * 脱敏按 URL userinfo、凭据键值、已知凭据格式和带上下文的长串做模式匹配，不解码。
+ * 脱敏按 URL userinfo、凭据键值、已知凭据格式和带上下文的长串做模式匹配。
  * URL 保留用户名和 @ 后的地址；键值保留键名、分隔符及下标，替换整个匹配值。
  * 引号值支持单行闭合与反斜杠转义。裸值遇空白、标点或非 ASCII 即停止，
  * 因此无引号的多词值只处理首段，非 ASCII 开头的裸值、Markdown 表格及 YAML 多行值
@@ -88,8 +88,10 @@ export function redactSecrets(text) {
     .replace(/-----BEGIN ((?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?)-----[\s\S]*?-----END \1-----/g, '[redacted]')
     .replace(/\b((?:ssh-(?:rsa|dss|ed25519)|ecdsa-sha2-nistp(?:256|384|521)))[ \t]+[A-Za-z0-9+/]{16,}={0,2}/g, '$1 [redacted]')
     .replace(/\b(?:(?:(?:sk|pk|rk|ghp|gho|ghu|ghs|ghr|xox[baprs])[_-]|github_pat_)[A-Za-z0-9_-]{16,}|AKIA[A-Z0-9]{16}|AIza[A-Za-z0-9_-]{16,}|eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*)\b/g, '[redacted]')
-    .replace(/\b(Bearer)[ \t]+[A-Za-z0-9._~+/-]{8,}={0,2}/gi, '$1 [redacted]')
-    .replace(/\b(Basic)[ \t]+(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{4}|[A-Za-z0-9+/]{3}=|[A-Za-z0-9+/]{2}==)(?![A-Za-z0-9+/=])/gi, '$1 [redacted]')
+    .replace(/\b(Bearer[ \t]+)([A-Za-z0-9._~+/-]{8,}={0,2})(?![A-Za-z0-9._~+/=-]|[ \t]*[:：])/gi,
+      (whole, scheme, value) => hasCredentialCharacters(value.replace(/\.+$/, '')) ? scheme + '[redacted]' : whole)
+    .replace(/\b(Basic[ \t]+)((?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{4}|[A-Za-z0-9+/]{3}=|[A-Za-z0-9+/]{2}==))(?![A-Za-z0-9+/=])/gi,
+      (whole, scheme, value) => isBasicCredential(value) ? scheme + '[redacted]' : whole)
     .replace(/(?<![\w-])((?:key|tokens?|secrets?|auth|passwords?|credentials?|apikey|sign)(?:[ \t]*[:=：][ \t]*|[ \t]+))([A-Za-z0-9+][A-Za-z0-9+/]{31,}={0,2})(?![\w+/=.-])/gi,
       (whole, context, value) => {
         if (/^tokens?\b/i.test(context) && /^\d+$/.test(value)) return whole
@@ -225,9 +227,17 @@ export function materialWorthQuip(material) {
     || material.firstReasoning !== null || material.toolCalls > 0
 }
 
-/** 引用正文中与素材标题同形的行，保留行内引用和普通正文。 */
+const MATERIAL_INSTRUCTIONS = Object.values(COMMON_PROMPTS).flatMap((prompts) =>
+  [prompts['material-closing'], prompts['recent-quips-preamble']])
+const MATERIAL_HEADING = /^(?:【(?:本轮(?:用户发言|助手回复|工具使用|耗时|助手思考过程)|最近几轮前情)[】（]|\[(?:User message|Assistant repl(?:y|ies)|Tools used|Turn duration|Assistant reasoning|Recent turn context)(?:\]| \()|-\s+(?:第\s+\d+\s*轮|Turn\s+\d+\b))/
+
+/** 引用正文中与素材标题、前情条目或固定指令同形的行。 */
 function quoteMaterialHeadings(text) {
-  return text.replace(/^[^\S\r\n]*(?=【(?:本轮(?:用户发言|助手回复|工具使用|耗时|助手思考过程)|最近几轮前情)[】（]|\[(?:User message|Assistant repl(?:y|ies)|Tools used|Turn duration|Assistant reasoning|Recent turn context)(?:\]| \())/gm, '> $&')
+  return text.replace(/^[^\r\n]+/gm, (line) => {
+    const content = line.trimStart()
+    return MATERIAL_HEADING.test(content) || MATERIAL_INSTRUCTIONS.some((instruction) => content.startsWith(instruction))
+      ? '> ' + line : line
+  })
 }
 
 /** 「第 N 步：正文」或「Step N: text」；没有步号时只有正文。 */

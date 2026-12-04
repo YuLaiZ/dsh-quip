@@ -70,6 +70,12 @@ export const headerFrameOk = (plaintext) => {
   }
 }
 
+export const decompressHeaderFrame = (buffer, frame) => {
+  const header = decompressFrame(buffer, frame)
+  if (!headerFrameOk(header)) throw new Error('first frame is not exactly one session header line')
+  return header
+}
+
 export const validateSessionPlaintext = (plaintext) => {
   const headerEnd = plaintext.indexOf(10) + 1
   if (!headerFrameOk(plaintext.subarray(0, headerEnd))) {
@@ -95,8 +101,7 @@ export const packSession = (plaintext) => {
 export const verifySessionPack = (buffer, expectedPlaintext) => {
   const frames = completeFrames(buffer)
   if (frames.length !== 2) throw new Error(`expected 2 zstd frames, got ${frames.length}`)
-  const header = decompressFrame(buffer, frames[0])
-  if (!headerFrameOk(header)) throw new Error('first frame is not exactly one session header line')
+  const header = decompressHeaderFrame(buffer, frames[0])
   const plaintext = Buffer.concat([header, decompressFrame(buffer, frames[1])])
   if (!plaintext.equals(expectedPlaintext)) throw new Error('plaintext changed during repack')
   validateSessionPlaintext(plaintext)

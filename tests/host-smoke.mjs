@@ -16,7 +16,12 @@ import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join, dirname } from 'node:path'
 import { pathToFileURL } from 'node:url'
+import { validateConfigPatch } from '../src/config.js'
 import { NEUTRAL_FALLBACKS, NEUTRAL_FALLBACKS_EN, SKIP_SENTINEL, STYLE_IDS, buildOutputRules, buildSystemPrompt, fallbackPoolOf, isSkipSentinel } from '../src/styles.js'
+
+process.on('unhandledRejection', (err) => { throw err })
+
+const packageVersion = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version
 
 // ---- 临时目录：假 dsh-session 包 + 生成记录目录 ----
 const root = realpathSync(mkdtempSync(join(tmpdir(), 'dsh-quip-test-')))
@@ -75,7 +80,7 @@ let localePreference = 'zh'
 let settingsDescribeThrows = false
 let applyConfigEdits = false
 
-const LONG_OUTPUT = '鲸'.repeat(500) + '原文末尾'
+let displayOutput = ''
 const okStream = (text) => (async function* () {
   for (const piece of text.match(/./gu) ?? []) {
     yield { type: 'text-delta', index: 0, text: piece }
@@ -127,7 +132,7 @@ const ctx = {
           yield { type: 'finish', reason: { kind: 'error', failure: { message: 'insufficient quota', code: 'ACCOUNT_QUOTA_EXCEEDED', status: 429 } } }
         })()
       }
-      if (streamMode === 'oversize') return okStream(LONG_OUTPUT)
+      if (streamMode === 'display') return okStream(displayOutput)
       if (streamMode === 'action') return okStream(SKIP_SENTINEL + '只是引用，活已经干完了')
       if (streamMode === 'quoted') return okStream('"把引号也当成我的一部分"')
       if (streamMode === 'errorPartial') {
@@ -316,9 +321,8 @@ const rebuildEvents2 = [
   { type: 'step/end', seq: 304, time: Date.now() - 900, data: { turn: 80, step: 2 } },
 ]
 
-// 流程 9b 补折封顶场景的夹具：目标轮（turn 7）带完整 turn/end，其后紧跟已经开跑的
-// 下一轮（turn 8）——模拟快照读取与下一轮开始之间的竞态。补折必须停在目标轮的
-// turn/end，把下一轮的发言与回复挡在素材外。
+// 流程 9b 的快照已有目标轮（turn 7）的 turn/end，随后是下一轮（turn 8）。
+// 补折包含已落盘的目标轮结束事件，并在下一轮 turn/start 前停止。
 const rebuildEvents3 = [
   { type: 'turn/start', seq: 401, time: Date.now() - 2000, data: { turn: 7 } },
   { type: 'user/message', seq: 402, time: Date.now() - 1800, data: { source: { kind: 'user' }, content: [{ type: 'text', text: '目标轮发言' }] } },
@@ -330,9 +334,8 @@ const rebuildEvents3 = [
   { type: 'turn/end', seq: 408, time: Date.now() - 300, data: { turn: 8, reason: { kind: 'completed' } } },
 ]
 
-// 流程 9c 补折封顶场景的夹具：目标轮（turn 7）的 turn/end 尚未持久化（模拟快照窗口），
-// 其后已经紧跟下一轮（turn 8）。两个封顶条件各挡一段：turn/end 条件在 9b 生效，
-// turn/start 防御条件在这里生效——没有本轮 turn/end 可停时，见到下一轮 turn/start 就停。
+// 流程 9c 的快照缺少目标轮（turn 7）的 turn/end，仍包含下一轮（turn 8）。
+// 补折同样以接下来的 turn/start 为右边界，收尾信息由实时 turn/end 补齐。
 const rebuildEvents4 = [
   { type: 'turn/start', seq: 501, time: Date.now() - 2000, data: { turn: 7 } },
   { type: 'user/message', seq: 502, time: Date.now() - 1800, data: { source: { kind: 'user' }, content: [{ type: 'text', text: '未结束轮发言' }] } },
@@ -397,12 +400,14 @@ function logFixtureOf(id) {
   if (id === 'session-lang-auto') return { events: [], session: { origin: null, delegationDepth: 0 } }
   if (id === 'session-dedupe') return { events: dedupeEvents }
   if (id === 'session-reload') return { events: reloadEvents }
-  // 主流程会话：日志 = 冷读夹具 + 本会话实时写进假写入器的 record。真实宿主里实时
-  // 俏皮话同样落进会话日志——/quips 的补读按这份快照替换缓存时不会丢实时条目
+  // 主流程历史先于实时轮 1。格式兼容夹具单独用于冷读和切换日志写入的会话。
+  // 快照包含已写入的实时 record，补读时可以与现有缓存合并。
   if (id === 'session-test-1' || id === 'session-write-toggle') {
     return {
       events: [
-        ...coldLogEvents,
+        ...(id === 'session-test-1'
+          ? [{ type: 'plugin:dsh-quip/quip', seq: 0, time: 7000, ignorable: true, data: currentRecord(0, 1, 'model', '主流程的历史尾注') }]
+          : coldLogEvents),
         ...fakeSession.calls
           .filter((call) => call.session?.id === id)
           .map((call, index) => ({ type: 'plugin:dsh-quip/quip', seq: 900 + index, time: 9000 + index, ignorable: true, data: call.data })),
@@ -585,6 +590,10 @@ const postConfig = async (payload) => {
   return { status: res.statusCode, body: res.body }
 }
 
+for (const temperature of [0.3, 0.7, 1.1]) {
+  assert.deepEqual(validateConfigPatch({ temperature }, config), { temperature })
+}
+
 // ---- POST /config 拒绝非对象配置 ----
 {
   const before = configEdits.length
@@ -686,8 +695,7 @@ assert.deepEqual(fakeSession.calls[0].data.usage, { inputTokens: 321, outputToke
   await routes.get('/api/quip/v1/quips').handler({ url: '/api/quip/v1/quips?session=session-test-1' }, res)
   const body = JSON.parse(res.body)
   assert.equal(res.statusCode, 200)
-  // 补读把冷读夹具里的 2 条历史读回，与实时生成的 turn 1 一起返回（日志条目在前）
-  assert.equal(body.quips.length, 3, 'the refill merges log history with the live quip')
+  assert.deepEqual(body.quips.map((entry) => entry.turn), [0, 1], 'the refill merges log history with the live quip')
   const live = body.quips.find((entry) => entry.turn === 1)
   assert.ok(live, 'the live quip survives the refill')
   assert.equal(live.text, '（叉腰）这波我自己都觉得很可以')
@@ -762,7 +770,7 @@ assert.deepEqual(fakeSession.calls[0].data.usage, { inputTokens: 321, outputToke
   assert.equal(t1.includeReasoning, true, 'includeReasoning snapshot')
   assert.equal(t1.fallbackEnabled, true, 'fallbackEnabled mirrors the fallback config')
   assert.equal(t1.redacted, true, 'redacted mirrors the redact config')
-  assert.equal(t1.pluginVersion, '0.1.0')
+  assert.equal(t1.pluginVersion, packageVersion)
   assert.equal(t1.hostVersion, process.env.DSH_CLIENT_VERSION ?? null, 'hostVersion comes from DSH_CLIENT_VERSION, else null')
   assert.equal('maxTokens' in t1, false, 'maxTokens is a dead field: new records never carry it')
 }
@@ -933,11 +941,11 @@ assert.equal(fakeSession.calls.length, 2, 'second append attempted (not short-ci
   assert.equal(body.persistence.ok, false, 'health reports not ok after a failed append')
 }
 // 俏皮话本身仍在内存里（SSE/端点可读），不因持久化失败丢句。
-// 夹具中的历史轮次 5、7 晚于新起点 2，回退会把它们从缓存裁掉。
+// 历史轮和此前生成的尾注也仍在缓存中。
 {
   const res = makeRes()
   await routes.get('/api/quip/v1/quips').handler({ url: '/api/quip/v1/quips?session=session-test-1' }, res)
-  assert.deepEqual(JSON.parse(res.body).quips.map((quip) => quip.turn), [1, 2])
+  assert.deepEqual(JSON.parse(res.body).quips.map((quip) => quip.turn), [0, 1, 2])
 }
 fakeSession.state.mode = 'ok'
 
@@ -1063,61 +1071,6 @@ await wait(500) // > QUIP_TIMEOUT_MS(150) + 余量
   assert.equal(t7?.source, 'fallback')
 }
 
-// ---- 流程 6b：额度耗尽这类失败必须可见，不能被记成 ok ----
-{
-  streamMode = 'empty'
-  emit({ type: 'turn/start', time: Date.now() - 1000, data: { turn: 11 }, seq: 40 })
-  emit({ type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: '第十一轮' }] }, seq: 41 })
-  emit({ type: 'turn/end', time: Date.now(), data: { turn: 11, reason: { kind: 'completed' } }, seq: 42 })
-  await wait(150)
-  {
-    const res = makeRes()
-    await routes.get('/api/quip/v1/generations').handler({ url: '/api/quip/v1/generations?limit=5' }, res)
-    const t11 = JSON.parse(res.body).generations.find((entry) => entry.turn === 11)
-    assert.ok(t11, 'turn 11 traced')
-    assert.equal(t11.outcome, 'empty', 'no-text stream is recorded as empty, not ok')
-    assert.match(t11.error, /returned no text/)
-    assert.equal(t11.finishKind, 'stop', 'the empty stream did end with a stop finish')
-    assert.equal(t11.failure, null, 'a stop finish carries no failure')
-    // 兜底仍然给出一句，用户不至于什么都没有
-    assert.equal(t11.source, 'fallback')
-    assert.ok(t11.text !== '', 'fallback still supplies a line')
-  }
-  {
-    // 「调用了模型但零输出 → 兜底」与「没调模型 → 兜底」在 record 里靠 outcome 区分；
-    // 前者带那次调用的真实 usage（全 0），后者 usage 为 null
-    const rec11 = fakeSession.calls.map((c) => c.data).find((d) => d?.turn === 11)
-    assert.ok(rec11, 'turn 11 record was appended')
-    assert.equal(rec11.plugin.source, 'fallback')
-    assert.equal(rec11.plugin.outcome, 'empty', 'outcome tells "model was called but returned nothing"')
-    assert.deepEqual(rec11.usage, { inputTokens: 0, outputTokens: 0, totalTokens: 0 }, 'real usage of the empty call is kept')
-    assert.deepEqual(rec11.message.source, { kind: 'dsh-quip' }, 'still a fallback line, not a model line')
-  }
-  // finish chunk 自带 error 时同样记失败并保留原始原因
-  streamMode = 'finishError'
-  emit({ type: 'turn/start', time: Date.now() - 1000, data: { turn: 12 }, seq: 43 })
-  emit({ type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: '第十二轮' }] }, seq: 44 })
-  emit({ type: 'turn/end', time: Date.now(), data: { turn: 12, reason: { kind: 'completed' } }, seq: 45 })
-  await wait(150)
-  {
-    const res = makeRes()
-    await routes.get('/api/quip/v1/generations').handler({ url: '/api/quip/v1/generations?limit=5' }, res)
-    const t12 = JSON.parse(res.body).generations.find((entry) => entry.turn === 12)
-    assert.equal(t12.outcome, 'error', 'a finish-chunk error is a failure')
-    assert.match(t12.error, /insufficient quota/, 'the model error survives into the trace')
-    assert.equal(t12.finishKind, 'error', 'finish kind records the failure ending')
-    assert.deepEqual(t12.failure, { message: 'insufficient quota', code: 'ACCOUNT_QUOTA_EXCEEDED', status: 429 }, 'failure is kept verbatim')
-  }
-  {
-    // 失败事实也精简进会话日志 record，让日志读者不用回查生成记录就能归因
-    const rec12 = fakeSession.calls.map((c) => c.data).find((d) => d?.turn === 12)
-    assert.ok(rec12, 'turn 12 record was appended')
-    assert.equal(rec12.plugin.finish, 'error', 'record carries the finish kind')
-    assert.deepEqual(rec12.plugin.failure, { code: 'ACCOUNT_QUOTA_EXCEEDED', message: 'insufficient quota', status: 429 }, 'record failure is the trimmed summary')
-  }
-  streamMode = 'ok'
-}
-
 // ---- 流程 7：思考等级解析 ----
 {
   streamMode = 'ok'
@@ -1181,24 +1134,59 @@ await wait(500) // > QUIP_TIMEOUT_MS(150) + 余量
   config.includeReasoning = true
 }
 
-// ---- 流程 7b：quip 占最后一步之后的槽位，主对话的重试不影响它 ----
+// ---- 额度耗尽这类失败必须可见，不能被记成 ok ----
 {
-  streamMode = 'ok'
-  const beforeR = fakeSession.calls.length
-  // 主对话最后一步 step 1 重试了两次：那条 assistant/message 按 token-usage 的规则是 (20, 1, 2)
-  emit({ type: 'turn/start', time: Date.now() - 1000, data: { turn: 20 }, seq: 70 })
-  emit({ type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: '重试轮' }] }, seq: 71 })
-  emit({ type: 'step/end', data: { turn: 20, step: 1 }, seq: 72 })
-  emit({ type: 'llm/retry-started', data: { turn: 20, step: 1, retry: 1 }, seq: 73 })
-  emit({ type: 'llm/retry-started', data: { turn: 20, step: 1, retry: 2 }, seq: 74 })
-  emit({ type: 'turn/end', time: Date.now(), data: { turn: 20, reason: { kind: 'completed' } }, seq: 75 })
+  streamMode = 'empty'
+  emit({ type: 'turn/start', time: Date.now() - 1000, data: { turn: 11 }, seq: 40 })
+  emit({ type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: '第十一轮' }] }, seq: 41 })
+  emit({ type: 'turn/end', time: Date.now(), data: { turn: 11, reason: { kind: 'completed' } }, seq: 42 })
   await wait(150)
-  const recR = fakeSession.calls[beforeR].data
-  assert.equal(recR.turn, 20)
-  assert.equal(recR.step, 2, 'quip takes the slot after the last step: 1 + 1')
-  assert.equal('attempt' in recR, false, 'no attempt field even when the main loop retried: those retries belong to step 1')
-  // 主对话那条重试后成功的消息按 token-usage 规则是 (20, 1, 2)；quip 是 (20, 2, 0)——不同槽
-  assert.notDeepEqual([recR.turn, recR.step, 0], [20, 1, 2], 'quip slot differs from the retried main-loop message')
+  {
+    const res = makeRes()
+    await routes.get('/api/quip/v1/generations').handler({ url: '/api/quip/v1/generations?limit=5' }, res)
+    const t11 = JSON.parse(res.body).generations.find((entry) => entry.turn === 11)
+    assert.ok(t11, 'turn 11 traced')
+    assert.equal(t11.outcome, 'empty', 'no-text stream is recorded as empty, not ok')
+    assert.match(t11.error, /returned no text/)
+    assert.equal(t11.finishKind, 'stop', 'the empty stream did end with a stop finish')
+    assert.equal(t11.failure, null, 'a stop finish carries no failure')
+    // 兜底仍然给出一句，用户不至于什么都没有
+    assert.equal(t11.source, 'fallback')
+    assert.ok(t11.text !== '', 'fallback still supplies a line')
+  }
+  {
+    // 「调用了模型但零输出 → 兜底」与「没调模型 → 兜底」在 record 里靠 outcome 区分；
+    // 前者带那次调用的真实 usage（全 0），后者 usage 为 null
+    const rec11 = fakeSession.calls.map((c) => c.data).find((d) => d?.turn === 11)
+    assert.ok(rec11, 'turn 11 record was appended')
+    assert.equal(rec11.plugin.source, 'fallback')
+    assert.equal(rec11.plugin.outcome, 'empty', 'outcome tells "model was called but returned nothing"')
+    assert.deepEqual(rec11.usage, { inputTokens: 0, outputTokens: 0, totalTokens: 0 }, 'real usage of the empty call is kept')
+    assert.deepEqual(rec11.message.source, { kind: 'dsh-quip' }, 'still a fallback line, not a model line')
+  }
+  // finish chunk 自带 error 时同样记失败并保留原始原因
+  streamMode = 'finishError'
+  emit({ type: 'turn/start', time: Date.now() - 1000, data: { turn: 12 }, seq: 43 })
+  emit({ type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: '第十二轮' }] }, seq: 44 })
+  emit({ type: 'turn/end', time: Date.now(), data: { turn: 12, reason: { kind: 'completed' } }, seq: 45 })
+  await wait(150)
+  {
+    const res = makeRes()
+    await routes.get('/api/quip/v1/generations').handler({ url: '/api/quip/v1/generations?limit=5' }, res)
+    const t12 = JSON.parse(res.body).generations.find((entry) => entry.turn === 12)
+    assert.equal(t12.outcome, 'error', 'a finish-chunk error is a failure')
+    assert.match(t12.error, /insufficient quota/, 'the model error survives into the trace')
+    assert.equal(t12.finishKind, 'error', 'finish kind records the failure ending')
+    assert.deepEqual(t12.failure, { message: 'insufficient quota', code: 'ACCOUNT_QUOTA_EXCEEDED', status: 429 }, 'failure is kept verbatim')
+  }
+  {
+    // 失败事实也精简进会话日志 record，让日志读者不用回查生成记录就能归因
+    const rec12 = fakeSession.calls.map((c) => c.data).find((d) => d?.turn === 12)
+    assert.ok(rec12, 'turn 12 record was appended')
+    assert.equal(rec12.plugin.finish, 'error', 'record carries the finish kind')
+    assert.deepEqual(rec12.plugin.failure, { code: 'ACCOUNT_QUOTA_EXCEEDED', message: 'insufficient quota', status: 429 }, 'record failure is the trimmed summary')
+  }
+  streamMode = 'ok'
 }
 
 // ---- 流程 8：跟随会话模型 ----
@@ -1245,18 +1233,38 @@ await wait(500) // > QUIP_TIMEOUT_MS(150) + 余量
 }
 
 
-// ---- 流程 8d：模型原文不再加工——带包裹引号的输出原样成为最终文本 ----
+// ---- quip 占最后一步之后的槽位，主对话的重试不影响它 ----
+{
+  streamMode = 'ok'
+  const beforeR = fakeSession.calls.length
+  // 主对话最后一步 step 1 重试了两次：那条 assistant/message 按 token-usage 的规则是 (20, 1, 2)
+  emit({ type: 'turn/start', time: Date.now() - 1000, data: { turn: 20 }, seq: 61 })
+  emit({ type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: '重试轮' }] }, seq: 62 })
+  emit({ type: 'step/end', data: { turn: 20, step: 1 }, seq: 63 })
+  emit({ type: 'llm/retry-started', data: { turn: 20, step: 1, retry: 1 }, seq: 64 })
+  emit({ type: 'llm/retry-started', data: { turn: 20, step: 1, retry: 2 }, seq: 65 })
+  emit({ type: 'turn/end', time: Date.now(), data: { turn: 20, reason: { kind: 'completed' } }, seq: 66 })
+  await wait(150)
+  const recR = fakeSession.calls[beforeR].data
+  assert.equal(recR.turn, 20)
+  assert.equal(recR.step, 2, 'quip takes the slot after the last step: 1 + 1')
+  assert.equal('attempt' in recR, false, 'no attempt field even when the main loop retried: those retries belong to step 1')
+  // 主对话那条重试后成功的消息按 token-usage 规则是 (20, 1, 2)；quip 是 (20, 2, 0)——不同槽
+  assert.notDeepEqual([recR.turn, recR.step, 0], [20, 1, 2], 'quip slot differs from the retried main-loop message')
+}
+
+// ---- 流程 8d：展示文本保留引号——带包裹引号的输出原样成为最终文本 ----
 {
   streamMode = 'quoted'
-  emit({ type: 'turn/start', time: Date.now() - 1000, data: { turn: 21 }, seq: 61 })
-  emit({ type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: '第二十一轮' }] }, seq: 62 })
-  emit({ type: 'turn/end', time: Date.now(), data: { turn: 21, reason: { kind: 'completed' } }, seq: 63 })
+  emit({ type: 'turn/start', time: Date.now() - 1000, data: { turn: 21 }, seq: 67 })
+  emit({ type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: '第二十一轮' }] }, seq: 68 })
+  emit({ type: 'turn/end', time: Date.now(), data: { turn: 21, reason: { kind: 'completed' } }, seq: 69 })
   await wait(120)
   const res = makeRes()
   await routes.get('/api/quip/v1/generations').handler({ url: '/api/quip/v1/generations?limit=5' }, res)
   const t21 = JSON.parse(res.body).generations.find((entry) => entry.turn === 21)
   assert.equal(t21.source, 'model')
-  // 只去首尾空白：包裹整句的一对引号保留，不再剥掉；写进会话日志的也是同一句
+  // 这条短输出保留包裹整句的引号，写进会话日志的文本与展示一致。
   assert.equal(t21.text, '"把引号也当成我的一部分"', 'quoted model output is shown verbatim')
   assert.equal(fakeSession.calls.at(-1).data.message.content[0].text, '"把引号也当成我的一部分"', 'record text equals the shown text')
   streamMode = 'ok'
@@ -1290,6 +1298,258 @@ await wait(500) // > QUIP_TIMEOUT_MS(150) + 余量
   emit({ type: 'turn/end', time: Date.now(), data: { turn: 77, reason: { kind: 'completed' } }, seq: 40 }, sess)
   await wait(80)
   assert.equal(generatedCalls.length, before2, 'a turn/end whose turn is absent from the log is dropped quietly')
+}
+
+// ---- 流程 9b：目标轮结束事件已落盘，补折在下一轮 turn/start 前停止 ----
+{
+  // 读会话日志与下一轮开始之间存在竞态：readSession 的快照里可能已经有下一轮的事件。
+  // 下一轮的 turn/start、发言、回复与 turn/end 都排除在补折范围之外。
+  const sess = { id: 'session-rebuild3', header: { origin: null, delegationDepth: 0 } }
+  const before = generatedCalls.length
+  // 只发目标轮的实时 turn/end（seq 404 与夹具一致，最终 turnEndSeq 取实时事件的 seq）
+  emit({ type: 'turn/end', time: Date.now(), data: { turn: 7, reason: { kind: 'completed' } }, seq: 404 }, sess)
+  await wait(150)
+  assert.equal(generatedCalls.length, before + 1, 'rebuild3: the capped rebuild still generates for the target turn')
+  const material = generatedCalls.at(-1).messages[0].content[0].text
+  assert.ok(material.includes('目标轮发言') && material.includes('目标轮回复'), 'rebuild3: material carries the target turn texts')
+  assert.ok(!material.includes('下一轮发言') && !material.includes('下一轮回复'), 'rebuild3: material excludes the next turn')
+  const rec = fakeSession.calls.at(-1).data
+  assert.equal(rec.turn, 7, 'rebuild3: the session-log record pins to the target turn')
+  const t7 = await fullTraceOf(7, 'session-rebuild3')
+  assert.ok(t7, 'rebuild3: traced')
+  assert.equal(t7.turn, 7)
+  assert.equal(t7.afterSeq, 403, 'rebuild3: afterSeq is the target turn\'s last assistant message')
+  assert.equal(t7.turnEndSeq, 404, 'rebuild3: turnEndSeq is the target turn\'s own end seq')
+  assert.ok(t7.messageId.startsWith('quip-') && t7.messageId.includes('-7-'), 'rebuild3: messageId pins the record to turn 7: ' + t7.messageId)
+  assert.ok(Number.isFinite(t7.step), 'rebuild3: step is a finite number')
+  assert.ok(typeof t7.timing.rebuildMs === 'number' && t7.timing.rebuildMs >= 0, 'rebuild3: rebuildMs is a non-negative number on the rebuilt path')
+}
+
+// ---- 流程 9c：目标轮结束事件未落盘，补折仍在下一轮 turn/start 前停止 ----
+{
+  // 日志补折遇到下一轮 turn/start 就停。本轮结束原因与 turnEndSeq 由实时 turn/end 补齐。
+  const sess = { id: 'session-rebuild4', header: { origin: null, delegationDepth: 0 } }
+  const before = generatedCalls.length
+  // 实时 turn/end 的 seq 507：夹具里下一轮 turn/end 用 508，两者不重叠
+  emit({ type: 'turn/end', time: Date.now(), data: { turn: 7, reason: { kind: 'completed' } }, seq: 507 }, sess)
+  await wait(150)
+  assert.equal(generatedCalls.length, before + 1, 'rebuild4: the guard-capped rebuild still generates for the open turn')
+  const material = generatedCalls.at(-1).messages[0].content[0].text
+  assert.ok(material.includes('未结束轮发言') && material.includes('未结束轮回复'), 'rebuild4: material carries the open turn texts')
+  assert.ok(!material.includes('越界轮发言') && !material.includes('越界轮回复'), 'rebuild4: material stops before the next turn that started without an end')
+  const rec = fakeSession.calls.at(-1).data
+  assert.equal(rec.turn, 7, 'rebuild4: the session-log record pins to the target turn')
+  const t7 = await fullTraceOf(7, 'session-rebuild4')
+  assert.ok(t7, 'rebuild4: traced')
+  assert.equal(t7.turn, 7)
+  assert.equal(t7.afterSeq, 503, 'rebuild4: afterSeq is the open turn\'s last assistant message')
+  assert.equal(t7.turnEndSeq, 507, 'rebuild4: turnEndSeq comes from the live turn/end event')
+}
+
+// ---- 结束形态按宿主协议判定 ----
+{
+  let seq = 64
+  const runTurn = async (turn) => {
+    emit({ type: 'turn/start', time: Date.now() - 1000, data: { turn }, seq: seq++ })
+    emit({ type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: `第${turn}轮` }] }, seq: seq++ })
+    emit({ type: 'turn/end', time: Date.now(), data: { turn, reason: { kind: 'completed' } }, seq: seq++ })
+    await wait(150)
+  }
+  const scenarios = [
+    {
+      // 半句 + finish error：失败先于文本，半句绝不展示
+      mode: 'errorPartial', turn: 30,
+      check: (t, rec) => {
+        assert.equal(t.outcome, 'error', '30: finish error makes the call a failure')
+        assert.equal(t.source, 'fallback', '30: partial text is not shown')
+        assert.ok(t.text !== '半句还没说完' && t.text !== '', '30: the shown line is a fallback line')
+        assert.equal(t.finishKind, 'error', '30: finish kind is error')
+        assert.equal(t.failure.code, 'ACCOUNT_QUOTA_EXCEEDED', '30: failure carries the provider code')
+        assert.equal(t.failure.status, 429, '30: failure carries the http status verbatim')
+        assert.equal(rec.plugin.source, 'fallback', '30: record source is fallback')
+        assert.equal(rec.plugin.outcome, 'error', '30: record outcome is error')
+        assert.equal(rec.plugin.finish, 'error', '30: record finish is error')
+        assert.deepEqual(rec.plugin.failure, { code: 'ACCOUNT_QUOTA_EXCEEDED', message: 'insufficient quota', status: 429 }, '30: record failure is the trimmed summary')
+        assert.equal(rec.message.content[0].text, t.text, '30: record text equals the shown text')
+        assert.equal(rec.usage, null, '30: no usage chunk arrived → usage is null')
+        assert.ok('finish' in rec.plugin && 'failure' in rec.plugin, '30: record plugin carries finish and failure keys')
+      },
+    },
+    {
+      // 半句 + finish aborted：宿主侧中止，部分输出同样不展示
+      mode: 'abortedPartial', turn: 31,
+      check: (t, rec) => {
+        assert.equal(t.outcome, 'aborted', '31: finish aborted is its own outcome')
+        assert.equal(t.source, 'fallback', '31: partial text is not shown')
+        assert.ok(t.text !== '半句还没说完' && t.text !== '', '31: the shown line is a fallback line')
+        assert.equal(t.finishKind, 'aborted', '31: finish kind is aborted')
+        assert.match(t.error, /aborted/, '31: the error names the abort')
+        assert.match(t.error, /cancelled/, '31: the failure message survives into the error')
+        assert.equal(rec.plugin.finish, 'aborted', '31: record finish is aborted')
+        assert.deepEqual(rec.plugin.failure, { code: 'ABORTED', message: 'cancelled' }, '31: record failure has no status key')
+      },
+    },
+    {
+      // 半句 + finish max-tokens：宿主已经正常收尾，收到的文本照常展示
+      mode: 'maxTokensPartial', turn: 32,
+      check: (t, rec) => {
+        assert.equal(t.outcome, 'ok', '32: max-tokens with text is still ok')
+        assert.equal(t.source, 'model', '32: the text came from the model')
+        assert.equal(t.text, '撞上限的半句', '32: the partial text is shown verbatim')
+        assert.equal(t.finishKind, 'max-tokens', '32: finish kind records the limit ending')
+        assert.equal(t.failure, null, '32: max-tokens carries no failure')
+        assert.equal(rec.message.source.kind, 'model', '32: record is a model line')
+        assert.equal(rec.plugin.finish, 'max-tokens', '32: record finish is max-tokens')
+        assert.equal('failure' in rec.plugin, false, '32: no failure key on a clean ending')
+      },
+    },
+    {
+      // 无文本 + usage + finish error：与「正常结束但零输出」可区分——这是失败，不是 empty
+      mode: 'errorEmpty', turn: 33,
+      check: (t, rec) => {
+        assert.equal(t.outcome, 'error', '33: finish error is an error, not empty')
+        assert.notEqual(t.outcome, 'empty', '33: a failed call is not misrecorded as empty')
+        assert.equal(t.source, 'fallback', '33: fallback supplies the line')
+        assert.equal(t.finishKind, 'error', '33: finish kind is error')
+        assert.equal(t.failure.code, 'INVALID_CREDENTIAL', '33: failure carries the auth code')
+        assert.deepEqual(t.usage, { inputTokens: 0, outputTokens: 0, totalTokens: 0 }, '33: the received usage is still recorded')
+        assert.deepEqual(rec.plugin.failure, { code: 'INVALID_CREDENTIAL', message: 'bad key', status: 401 }, '33: record failure is the trimmed summary')
+      },
+    },
+    {
+      // 无文本 + usage，流直接结束（无 finish）：这才是 empty；与 33 的 error 形成对照
+      mode: 'noFinishEmpty', turn: 34,
+      check: (t, rec) => {
+        assert.equal(t.outcome, 'empty', '34: a stream without finish and without text is empty')
+        assert.equal(t.finishKind, null, '34: no finish chunk → finishKind null')
+        assert.equal(t.failure, null, '34: no finish chunk → no failure')
+        assert.match(t.error, /finish=none/, '34: the error names the missing finish')
+      },
+    },
+    {
+      // 有文本，无 finish 流结束：宿主组装器按正常收尾对待，展示
+      mode: 'noFinishText', turn: 35,
+      check: (t) => {
+        assert.equal(t.outcome, 'ok', '35: text without a finish is still ok')
+        assert.equal(t.text, '没有终态的一句', '35: the text is shown verbatim')
+        assert.equal(t.finishKind, null, '35: no finish chunk → finishKind null')
+      },
+    },
+    {
+      // 哨兵 + finish error：失败先于 skip，哨兵救不了这轮
+      mode: 'skipOnError', turn: 36,
+      check: (t) => {
+        assert.equal(t.outcome, 'error', '36: failure wins over the skip sentinel')
+        assert.equal(t.source, 'fallback', '36: fallback supplies the line')
+      },
+    },
+    {
+      // 哨兵 + finish stop：模型自己决定不说，不写会话日志 record
+      mode: 'skipOnStop', turn: 37,
+      check: (t, rec) => {
+        assert.equal(t.outcome, 'skip', '37: sentinel with a clean stop is a skip')
+        assert.equal(t.source, 'skip', '37: nothing was shown')
+        assert.equal(t.finishKind, 'stop', '37: finish kind is stop')
+        assert.equal(rec, undefined, '37: skip writes no session-log record')
+      },
+    },
+    {
+      // 思考增量 + 正文 + usage + 带 replayState 的 stop
+      mode: 'reasoning', turn: 38,
+      check: async (t) => {
+        assert.equal(t.outcome, 'ok', '38: reasoning + text + stop is ok')
+        // usage 原样透传：provider 多报的字段（cachedTokens）也保留
+        assert.deepEqual(t.usage, { inputTokens: 9, outputTokens: 7, reasoningTokens: 3, cachedTokens: 11 }, '38: usage is passed through verbatim, extra fields kept')
+        assert.equal(t.finishKind, 'stop', '38: finish kind is stop')
+        // replayState / reasoningText 是大字段，只在单条全文里
+        const full = await fullTraceOf(38)
+        assert.ok(full, '38: full trace retrievable')
+        assert.equal(full.reasoningText, '先想想', '38: reasoning deltas concatenate into the trace')
+        assert.deepEqual(full.replayState, { response: { id: 'resp_1' } }, '38: replay state is kept verbatim')
+      },
+    },
+    {
+      // 迭代中途抛带 failure 的异常（宿主 LlmError 形状）：失败事实取 failure 原样
+      mode: 'throwsLlmError', turn: 39,
+      check: (t) => {
+        assert.equal(t.outcome, 'error', '39: a thrown stream is a failure')
+        assert.deepEqual(t.failure, { message: 'stream closed', code: 'STREAM_CLOSED' }, '39: the LlmError failure is kept verbatim')
+        assert.ok(t.text !== '半句', '39: partial text is not shown')
+        assert.match(t.error, /stream closed/, '39: the thrown message survives into the error')
+        assert.equal(t.finishKind, null, '39: no finish chunk arrived')
+      },
+    },
+    {
+      // 迭代中途抛普通异常：失败事实折成 { code: error.name, message }
+      mode: 'throwsPlain', turn: 40,
+      check: (t) => {
+        assert.equal(t.outcome, 'error', '40: a plain throw is a failure')
+        assert.deepEqual(t.failure, { code: 'Error', message: 'boom' }, '40: a plain error is folded into a failure fact')
+      },
+    },
+  ]
+  for (const { mode, turn, check } of scenarios) {
+    streamMode = mode
+    await runTurn(turn)
+    const res = makeRes()
+    await routes.get('/api/quip/v1/generations').handler({ url: '/api/quip/v1/generations?limit=50' }, res)
+    const t = JSON.parse(res.body).generations.find((entry) => entry.turn === turn)
+    assert.ok(t, `${mode}: turn ${turn} traced`)
+    const rec = fakeSession.calls.map((c) => c.data).find((d) => d?.turn === turn)
+    await check(t, rec)
+  }
+  streamMode = 'ok'
+}
+
+// ---- 超时配置（QUIP_TIMEOUT_MS 优先）与没有兜底时的死字段 ----
+{
+  let seq = 100
+  const runTurn = async (turn) => {
+    emit({ type: 'turn/start', time: Date.now() - 1000, data: { turn }, seq: seq++ })
+    emit({ type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: `第${turn}轮` }] }, seq: seq++ })
+    emit({ type: 'turn/end', time: Date.now(), data: { turn, reason: { kind: 'completed' } }, seq: seq++ })
+    await wait(150)
+  }
+  // 轮 50：环境变量清掉后，配置 timeoutSeconds 生效（秒 → 毫秒）
+  streamMode = 'ok'
+  delete process.env.QUIP_TIMEOUT_MS
+  config.timeoutSeconds = 45
+  await runTurn(50)
+  const t50 = await fullTraceOf(50)
+  assert.ok(t50, '50: traced')
+  assert.equal(t50.timeoutMs, 45000, 'timeoutSeconds applies when QUIP_TIMEOUT_MS is absent')
+  assert.equal(t50.timedOut, false, 'a fast turn does not trip the 45 s timeout')
+  // 轮 51：环境变量优先于配置
+  process.env.QUIP_TIMEOUT_MS = '150'
+  await runTurn(51)
+  const t51 = await fullTraceOf(51)
+  assert.ok(t51, '51: traced')
+  assert.equal(t51.timeoutMs, 150, 'QUIP_TIMEOUT_MS overrides timeoutSeconds')
+  assert.equal(t51.timedOut, false)
+  // 轮 52：模型失败 + 兜底关闭 → 无文本可展示，也不写会话日志
+  config.fallback = false
+  streamMode = 'fail'
+  await runTurn(52)
+  const t52 = await fullTraceOf(52)
+  assert.ok(t52, '52: traced')
+  assert.equal(t52.outcome, 'error')
+  assert.equal(t52.source, 'error', 'no text anywhere → source stays error')
+  assert.equal(t52.text, '', 'fallback disabled → nothing is shown')
+  assert.equal(t52.timing.persistMs, null, 'no session-log append was attempted → persistMs stays null')
+  assert.equal(t52.recordSeq, null, 'no session-log append → no seq')
+  assert.equal(fakeSession.calls.map((c) => c.data).find((d) => d?.turn === 52), undefined, 'no session-log record without a shown line')
+  // 离开本块前恢复环境变量与配置快照
+  delete config.timeoutSeconds
+  config.fallback = true
+  streamMode = 'ok'
+  // /status 暴露两个新配置项（恢复后的默认值）
+  {
+    const res = makeRes()
+    await routes.get('/api/quip/v1/status').handler({ url: '/api/quip/v1/status' }, res)
+    const body = JSON.parse(res.body)
+    assert.equal(body.config.timeoutSeconds, 120, 'timeoutSeconds defaults to 120')
+    assert.equal(body.config.redact, true, 'redact defaults to on')
+  }
 }
 
 // ---- 流程 10：素材逐字原样、思考取首尾两条、工具计次、脱敏开关 ----
@@ -1448,262 +1708,7 @@ await wait(500) // > QUIP_TIMEOUT_MS(150) + 余量
   assert.ok(typeof tR2.timing.rebuildMs === 'number', 'rebuild2: rebuildMs is a number on the rebuilt path')
 }
 
-// ---- 流程 9b：补折在目标轮的 turn/end 封顶——日志快照里混进下一轮时不折错轮 ----
-{
-  // 读会话日志与下一轮开始之间存在竞态：readSession 的快照里可能已经有下一轮的事件。
-  // 补折停在目标轮的 turn/end，下一轮的发言、回复与其 turn/end 都不能折进本轮素材，
-  // 否则生成记录与写进会话日志的 record 就指到下一轮去了
-  const sess = { id: 'session-rebuild3', header: { origin: null, delegationDepth: 0 } }
-  const before = generatedCalls.length
-  // 只发目标轮的实时 turn/end（seq 404 与夹具一致，最终 turnEndSeq 取实时事件的 seq）
-  emit({ type: 'turn/end', time: Date.now(), data: { turn: 7, reason: { kind: 'completed' } }, seq: 404 }, sess)
-  await wait(150)
-  assert.equal(generatedCalls.length, before + 1, 'rebuild3: the capped rebuild still generates for the target turn')
-  const material = generatedCalls.at(-1).messages[0].content[0].text
-  assert.ok(material.includes('目标轮发言') && material.includes('目标轮回复'), 'rebuild3: material carries the target turn texts')
-  assert.ok(!material.includes('下一轮发言') && !material.includes('下一轮回复'), 'rebuild3: material stops at the target turn end, before the next turn')
-  const rec = fakeSession.calls.at(-1).data
-  assert.equal(rec.turn, 7, 'rebuild3: the session-log record pins to the target turn')
-  const t7 = await fullTraceOf(7, 'session-rebuild3')
-  assert.ok(t7, 'rebuild3: traced')
-  assert.equal(t7.turn, 7)
-  assert.equal(t7.afterSeq, 403, 'rebuild3: afterSeq is the target turn\'s last assistant message')
-  assert.equal(t7.turnEndSeq, 404, 'rebuild3: turnEndSeq is the target turn\'s own end seq')
-  assert.ok(t7.messageId.startsWith('quip-') && t7.messageId.includes('-7-'), 'rebuild3: messageId pins the record to turn 7: ' + t7.messageId)
-  assert.ok(Number.isFinite(t7.step), 'rebuild3: step is a finite number')
-  assert.ok(typeof t7.timing.rebuildMs === 'number' && t7.timing.rebuildMs >= 0, 'rebuild3: rebuildMs is a non-negative number on the rebuilt path')
-}
-
-// ---- 流程 9c：目标轮 turn/end 未持久化时补折由 turn/start 防御封顶——下一轮仍不能折进来 ----
-{
-  // 本轮 turn/end 还没落进日志、下一轮已经开跑：turn/end 封顶条件不会命中，
-  // 防御条件见到下一轮 turn/start 就停。本轮的结束原因与 turnEndSeq 照旧由
-  // 实时的 turn/end 事件补上
-  const sess = { id: 'session-rebuild4', header: { origin: null, delegationDepth: 0 } }
-  const before = generatedCalls.length
-  // 实时 turn/end 的 seq 507：夹具里下一轮 turn/end 用 508，两者不重叠
-  emit({ type: 'turn/end', time: Date.now(), data: { turn: 7, reason: { kind: 'completed' } }, seq: 507 }, sess)
-  await wait(150)
-  assert.equal(generatedCalls.length, before + 1, 'rebuild4: the guard-capped rebuild still generates for the open turn')
-  const material = generatedCalls.at(-1).messages[0].content[0].text
-  assert.ok(material.includes('未结束轮发言') && material.includes('未结束轮回复'), 'rebuild4: material carries the open turn texts')
-  assert.ok(!material.includes('越界轮发言') && !material.includes('越界轮回复'), 'rebuild4: material stops before the next turn that started without an end')
-  const rec = fakeSession.calls.at(-1).data
-  assert.equal(rec.turn, 7, 'rebuild4: the session-log record pins to the target turn')
-  const t7 = await fullTraceOf(7, 'session-rebuild4')
-  assert.ok(t7, 'rebuild4: traced')
-  assert.equal(t7.turn, 7)
-  assert.equal(t7.afterSeq, 503, 'rebuild4: afterSeq is the open turn\'s last assistant message')
-  assert.equal(t7.turnEndSeq, 507, 'rebuild4: turnEndSeq comes from the live turn/end event')
-}
-
-// ---- 流程 6c：结束形态按宿主协议判定 ----
-{
-  let seq = 64
-  const runTurn = async (turn) => {
-    emit({ type: 'turn/start', time: Date.now() - 1000, data: { turn }, seq: seq++ })
-    emit({ type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: `第${turn}轮` }] }, seq: seq++ })
-    emit({ type: 'turn/end', time: Date.now(), data: { turn, reason: { kind: 'completed' } }, seq: seq++ })
-    await wait(150)
-  }
-  const scenarios = [
-    {
-      // 半句 + finish error：失败先于文本，半句绝不展示
-      mode: 'errorPartial', turn: 30,
-      check: (t, rec) => {
-        assert.equal(t.outcome, 'error', '30: finish error makes the call a failure')
-        assert.equal(t.source, 'fallback', '30: partial text is not shown')
-        assert.ok(t.text !== '半句还没说完' && t.text !== '', '30: the shown line is a fallback line')
-        assert.equal(t.finishKind, 'error', '30: finish kind is error')
-        assert.equal(t.failure.code, 'ACCOUNT_QUOTA_EXCEEDED', '30: failure carries the provider code')
-        assert.equal(t.failure.status, 429, '30: failure carries the http status verbatim')
-        assert.equal(rec.plugin.source, 'fallback', '30: record source is fallback')
-        assert.equal(rec.plugin.outcome, 'error', '30: record outcome is error')
-        assert.equal(rec.plugin.finish, 'error', '30: record finish is error')
-        assert.deepEqual(rec.plugin.failure, { code: 'ACCOUNT_QUOTA_EXCEEDED', message: 'insufficient quota', status: 429 }, '30: record failure is the trimmed summary')
-        assert.equal(rec.message.content[0].text, t.text, '30: record text equals the shown text')
-        assert.equal(rec.usage, null, '30: no usage chunk arrived → usage is null')
-        assert.ok('finish' in rec.plugin && 'failure' in rec.plugin, '30: record plugin carries finish and failure keys')
-      },
-    },
-    {
-      // 半句 + finish aborted：宿主侧中止，部分输出同样不展示
-      mode: 'abortedPartial', turn: 31,
-      check: (t, rec) => {
-        assert.equal(t.outcome, 'aborted', '31: finish aborted is its own outcome')
-        assert.equal(t.source, 'fallback', '31: partial text is not shown')
-        assert.ok(t.text !== '半句还没说完' && t.text !== '', '31: the shown line is a fallback line')
-        assert.equal(t.finishKind, 'aborted', '31: finish kind is aborted')
-        assert.match(t.error, /aborted/, '31: the error names the abort')
-        assert.match(t.error, /cancelled/, '31: the failure message survives into the error')
-        assert.equal(rec.plugin.finish, 'aborted', '31: record finish is aborted')
-        assert.deepEqual(rec.plugin.failure, { code: 'ABORTED', message: 'cancelled' }, '31: record failure has no status key')
-      },
-    },
-    {
-      // 半句 + finish max-tokens：宿主已经正常收尾，收到的文本照常展示
-      mode: 'maxTokensPartial', turn: 32,
-      check: (t, rec) => {
-        assert.equal(t.outcome, 'ok', '32: max-tokens with text is still ok')
-        assert.equal(t.source, 'model', '32: the text came from the model')
-        assert.equal(t.text, '撞上限的半句', '32: the partial text is shown verbatim')
-        assert.equal(t.finishKind, 'max-tokens', '32: finish kind records the limit ending')
-        assert.equal(t.failure, null, '32: max-tokens carries no failure')
-        assert.equal(rec.message.source.kind, 'model', '32: record is a model line')
-        assert.equal(rec.plugin.finish, 'max-tokens', '32: record finish is max-tokens')
-        assert.equal('failure' in rec.plugin, false, '32: no failure key on a clean ending')
-      },
-    },
-    {
-      // 无文本 + usage + finish error：与「正常结束但零输出」可区分——这是失败，不是 empty
-      mode: 'errorEmpty', turn: 33,
-      check: (t, rec) => {
-        assert.equal(t.outcome, 'error', '33: finish error is an error, not empty')
-        assert.notEqual(t.outcome, 'empty', '33: a failed call is not misrecorded as empty')
-        assert.equal(t.source, 'fallback', '33: fallback supplies the line')
-        assert.equal(t.finishKind, 'error', '33: finish kind is error')
-        assert.equal(t.failure.code, 'INVALID_CREDENTIAL', '33: failure carries the auth code')
-        assert.deepEqual(t.usage, { inputTokens: 0, outputTokens: 0, totalTokens: 0 }, '33: the received usage is still recorded')
-        assert.deepEqual(rec.plugin.failure, { code: 'INVALID_CREDENTIAL', message: 'bad key', status: 401 }, '33: record failure is the trimmed summary')
-      },
-    },
-    {
-      // 无文本 + usage，流直接结束（无 finish）：这才是 empty；与 33 的 error 形成对照
-      mode: 'noFinishEmpty', turn: 34,
-      check: (t, rec) => {
-        assert.equal(t.outcome, 'empty', '34: a stream without finish and without text is empty')
-        assert.equal(t.finishKind, null, '34: no finish chunk → finishKind null')
-        assert.equal(t.failure, null, '34: no finish chunk → no failure')
-        assert.match(t.error, /finish=none/, '34: the error names the missing finish')
-      },
-    },
-    {
-      // 有文本，无 finish 流结束：宿主组装器按正常收尾对待，展示
-      mode: 'noFinishText', turn: 35,
-      check: (t) => {
-        assert.equal(t.outcome, 'ok', '35: text without a finish is still ok')
-        assert.equal(t.text, '没有终态的一句', '35: the text is shown verbatim')
-        assert.equal(t.finishKind, null, '35: no finish chunk → finishKind null')
-      },
-    },
-    {
-      // 哨兵 + finish error：失败先于 skip，哨兵救不了这轮
-      mode: 'skipOnError', turn: 36,
-      check: (t) => {
-        assert.equal(t.outcome, 'error', '36: failure wins over the skip sentinel')
-        assert.equal(t.source, 'fallback', '36: fallback supplies the line')
-      },
-    },
-    {
-      // 哨兵 + finish stop：模型自己决定不说，不写会话日志 record
-      mode: 'skipOnStop', turn: 37,
-      check: (t, rec) => {
-        assert.equal(t.outcome, 'skip', '37: sentinel with a clean stop is a skip')
-        assert.equal(t.source, 'skip', '37: nothing was shown')
-        assert.equal(t.finishKind, 'stop', '37: finish kind is stop')
-        assert.equal(rec, undefined, '37: skip writes no session-log record')
-      },
-    },
-    {
-      // 思考增量 + 正文 + usage + 带 replayState 的 stop
-      mode: 'reasoning', turn: 38,
-      check: async (t) => {
-        assert.equal(t.outcome, 'ok', '38: reasoning + text + stop is ok')
-        // usage 原样透传：provider 多报的字段（cachedTokens）也保留
-        assert.deepEqual(t.usage, { inputTokens: 9, outputTokens: 7, reasoningTokens: 3, cachedTokens: 11 }, '38: usage is passed through verbatim, extra fields kept')
-        assert.equal(t.finishKind, 'stop', '38: finish kind is stop')
-        // replayState / reasoningText 是大字段，只在单条全文里
-        const full = await fullTraceOf(38)
-        assert.ok(full, '38: full trace retrievable')
-        assert.equal(full.reasoningText, '先想想', '38: reasoning deltas concatenate into the trace')
-        assert.deepEqual(full.replayState, { response: { id: 'resp_1' } }, '38: replay state is kept verbatim')
-      },
-    },
-    {
-      // 迭代中途抛带 failure 的异常（宿主 LlmError 形状）：失败事实取 failure 原样
-      mode: 'throwsLlmError', turn: 39,
-      check: (t) => {
-        assert.equal(t.outcome, 'error', '39: a thrown stream is a failure')
-        assert.deepEqual(t.failure, { message: 'stream closed', code: 'STREAM_CLOSED' }, '39: the LlmError failure is kept verbatim')
-        assert.ok(t.text !== '半句', '39: partial text is not shown')
-        assert.match(t.error, /stream closed/, '39: the thrown message survives into the error')
-        assert.equal(t.finishKind, null, '39: no finish chunk arrived')
-      },
-    },
-    {
-      // 迭代中途抛普通异常：失败事实折成 { code: error.name, message }
-      mode: 'throwsPlain', turn: 40,
-      check: (t) => {
-        assert.equal(t.outcome, 'error', '40: a plain throw is a failure')
-        assert.deepEqual(t.failure, { code: 'Error', message: 'boom' }, '40: a plain error is folded into a failure fact')
-      },
-    },
-  ]
-  for (const { mode, turn, check } of scenarios) {
-    streamMode = mode
-    await runTurn(turn)
-    const res = makeRes()
-    await routes.get('/api/quip/v1/generations').handler({ url: '/api/quip/v1/generations?limit=50' }, res)
-    const t = JSON.parse(res.body).generations.find((entry) => entry.turn === turn)
-    assert.ok(t, `${mode}: turn ${turn} traced`)
-    const rec = fakeSession.calls.map((c) => c.data).find((d) => d?.turn === turn)
-    await check(t, rec)
-  }
-  streamMode = 'ok'
-}
-
-// ---- 流程 6d：超时配置（QUIP_TIMEOUT_MS 优先）与没有兜底时的死字段 ----
-{
-  let seq = 100
-  const runTurn = async (turn) => {
-    emit({ type: 'turn/start', time: Date.now() - 1000, data: { turn }, seq: seq++ })
-    emit({ type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: `第${turn}轮` }] }, seq: seq++ })
-    emit({ type: 'turn/end', time: Date.now(), data: { turn, reason: { kind: 'completed' } }, seq: seq++ })
-    await wait(150)
-  }
-  // 轮 50：环境变量清掉后，配置 timeoutSeconds 生效（秒 → 毫秒）
-  streamMode = 'ok'
-  delete process.env.QUIP_TIMEOUT_MS
-  config.timeoutSeconds = 45
-  await runTurn(50)
-  const t50 = await fullTraceOf(50)
-  assert.ok(t50, '50: traced')
-  assert.equal(t50.timeoutMs, 45000, 'timeoutSeconds applies when QUIP_TIMEOUT_MS is absent')
-  assert.equal(t50.timedOut, false, 'a fast turn does not trip the 45 s timeout')
-  // 轮 51：环境变量优先于配置
-  process.env.QUIP_TIMEOUT_MS = '150'
-  await runTurn(51)
-  const t51 = await fullTraceOf(51)
-  assert.ok(t51, '51: traced')
-  assert.equal(t51.timeoutMs, 150, 'QUIP_TIMEOUT_MS overrides timeoutSeconds')
-  assert.equal(t51.timedOut, false)
-  // 轮 52：模型失败 + 兜底关闭 → 无文本可展示，也不写会话日志
-  config.fallback = false
-  streamMode = 'fail'
-  await runTurn(52)
-  const t52 = await fullTraceOf(52)
-  assert.ok(t52, '52: traced')
-  assert.equal(t52.outcome, 'error')
-  assert.equal(t52.source, 'error', 'no text anywhere → source stays error')
-  assert.equal(t52.text, '', 'fallback disabled → nothing is shown')
-  assert.equal(t52.timing.persistMs, null, 'no session-log append was attempted → persistMs stays null')
-  assert.equal(t52.recordSeq, null, 'no session-log append → no seq')
-  assert.equal(fakeSession.calls.map((c) => c.data).find((d) => d?.turn === 52), undefined, 'no session-log record without a shown line')
-  // 离开本块前恢复环境变量与配置快照
-  delete config.timeoutSeconds
-  config.fallback = true
-  streamMode = 'ok'
-  // /status 暴露两个新配置项（恢复后的默认值）
-  {
-    const res = makeRes()
-    await routes.get('/api/quip/v1/status').handler({ url: '/api/quip/v1/status' }, res)
-    const body = JSON.parse(res.body)
-    assert.equal(body.config.timeoutSeconds, 120, 'timeoutSeconds defaults to 120')
-    assert.equal(body.config.redact, true, 'redact defaults to on')
-  }
-}
-
-// ---- 流程 6e：POST /config 写回（timeoutSeconds 类型与范围校验） ----
+// ---- POST /config 写回（timeoutSeconds 类型与范围校验） ----
 {
   const editsBefore = configEdits.length
   const ok = await postConfig({ config: { timeoutSeconds: 600, redact: false } })
@@ -1729,9 +1734,8 @@ await wait(500) // > QUIP_TIMEOUT_MS(150) + 余量
   const freshName = names[2]
   assert.match(freshName, /^generations-\d{8}-\d{6}\.jsonl$/, 'file name is the first record\'s local time')
   const lines = readFileSync(join(dir, freshName), 'utf8').split('\n').filter(Boolean)
-  // 触发生成的轮次：1 2(brand-fail) 3(sse) 6(llm-fail) 7(timeout) 8 9 10 11(empty) 12(finish-error)
-  // 13 14 15(跟随/固定路由) 20(step+1) 21(quoted) 5(rebuild) 7(rebuild3/4 封顶补折) = 18 条；
-  // 30–40(流程 6c 结束形态，error/aborted/skip/empty/ok/timeout 等每次尝试都记) = 11 条；
+  // 主流程至轮 21 共 15 次生成，另 3 次来自独立的日志补折会话（rebuild、rebuild3、rebuild4）。
+  // 30–40(结束形态，error/aborted/skip/empty/ok/timeout 等每次尝试都记) = 11 条；
   // 50 51(超时配置) 52(无兜底失败) = 3 条；
   // 60 61 62 63 64 65 66(流程 10 素材逐字/思考首尾/百步/脱敏开关) + 80(session-rebuild2 补折) = 8 条，共 40 条
   assert.equal(lines.length, 40, 'one generation record per attempted turn, all in the fresh file')
@@ -2181,6 +2185,33 @@ const runTurnOn = async (...args) => {
   assert.deepEqual((await watchOf('session-dispose')).generating, [], 'dispose: the in-flight turn is cleared from watch.generating')
 }
 
+// ---- 实时回退：从轮 3 回到轮 2，缓存中仅保留回退点之前的尾注 ----
+{
+  const sess = { id: 'session-regression-live-rewind', header: {} }
+  const getTurns = async () => {
+    const res = makeRes()
+    await routes.get('/api/quip/v1/quips').handler({ url: `/api/quip/v1/quips?session=${sess.id}` }, res)
+    assert.equal(res.statusCode, 200)
+    return JSON.parse(res.body).quips.map(({ turn }) => turn)
+  }
+  assert.deepEqual(await getTurns(), [])
+  const watcher = attachWatcher(sess.id)
+  try {
+    for (const turn of [1, 2, 3]) {
+      emitTurnOn(sess, turn, '回退前已生成尾注')
+      await drain()
+    }
+    assert.deepEqual(await getTurns(), [1, 2, 3])
+    const readsBeforeRewind = sessionQueryReads
+    emit({ type: 'turn/start', seq: 9010, time: Date.now(), data: { turn: 2 } }, sess)
+    assert.deepEqual(dataFramesOf(watcher).at(-1), { state: 'rewind', turn: 2 })
+    assert.deepEqual(await getTurns(), [1], 'live cache drops the old turn and all later quips before the new turn finishes')
+    assert.equal(sessionQueryReads, readsBeforeRewind, 'the result comes from the live cache')
+  } finally {
+    disposeSession(sess)
+  }
+}
+
 // ---- 回退：旧生成退出不清理新占位，冷读过滤旧分支并恢复半行后的本地记录 ----
 {
   const sess = { id: 'session-rewind-quips', header: {} }
@@ -2233,11 +2264,12 @@ const runTurnOn = async (...args) => {
     messageId: 'local-rewind-2', text: '新分支的本地恢复', source: 'model', writeSessionLog: true, recordSeq: null }
   const oldTrace = { ...trace, turn: 3, ts: base + 26, turnEndSeq: 26, messageId: 'old-3', text: '回退点之后的旧分支' }
   const fixture = join(dataDir, 'generations', 'generations-20990101-000000.jsonl')
-  writeFileSync(fixture, ['{"ts":' + JSON.stringify(trace), JSON.stringify(oldTrace), ''].join('\n'))
+  const priorTrace = { ...trace, turn: 1, ts: base + 15, turnEndSeq: 13, messageId: 'local-before-rewind', text: '半行前的完整尾注' }
+  writeFileSync(fixture, [JSON.stringify(priorTrace), '{"ts":' + JSON.stringify(trace), JSON.stringify(oldTrace), ''].join('\n'))
   try {
     const res = makeRes()
     await routes.get('/api/quip/v1/quips').handler({ url: '/api/quip/v1/quips?session=' + sess.id }, res)
-    assert.deepEqual(JSON.parse(res.body).quips.map((entry) => entry.text), [trace.text])
+    assert.deepEqual(JSON.parse(res.body).quips.map((entry) => entry.text), [priorTrace.text, trace.text])
   } finally {
     rmSync(fixture)
   }
@@ -2594,10 +2626,20 @@ const runTurnOn = async (...args) => {
     config.writeSessionLog = configEdits.at(-1).writeSessionLog
     await runTurnOn(sess, 284, '再次关闭写入')
     assert.equal(fakeSession.calls.length, before + 1)
+    const lastTrace = await fullTraceOf(284, sess.id)
     disposeSession(sess)
-    const restored = await getQuips()
-    assert.deepEqual(restored.map((quip) => quip.turn).filter((turn) => turn >= 282).sort((a, b) => a - b), [282, 283, 284],
-      'cold read merges local and session entries after switching modes')
+    // 模拟日志里的对应 record 缺失，避免同轮去重掩盖本地恢复误收已写入条目。
+    const alreadyWritten = { ...newTrace, turn: 285, messageId: 'already-written-locally', text: '已写入，不应从本地补回' }
+    const fixture = join(dataDir, 'generations', 'generations-20990101-000000.jsonl')
+    writeFileSync(fixture, JSON.stringify(alreadyWritten) + '\n')
+    try {
+      const restored = (await getQuips()).filter(({ turn }) => turn >= 282).sort((a, b) => a.turn - b.turn)
+      assert.deepEqual(restored.map(({ turn, text }) => [turn, text]), [
+        [282, trace.text], [283, written.data.message.content[0].text], [284, lastTrace.text],
+      ], 'cold read merges session records and unwritten local quips, skipping already written traces')
+    } finally {
+      rmSync(fixture)
+    }
   } finally {
     config.writeSessionLog = true
   }
@@ -2777,14 +2819,27 @@ const regressionSession = (name) => ({
   const before = generatedCalls.length
   config.includeInterrupted = true
   try {
-    emitTurnOn(sess, 1, '这轮被用户中断', 'interrupted')
-    await drain()
-    assert.equal(generatedCalls.length, before + 1)
-    const trace = await fullTraceOf(1, sess.id)
-    assert.equal(trace.outcome, 'ok')
-    assert.equal(trace.turnReason, 'interrupted')
-    assert.ok(trace.text)
-    assert.equal(dataFramesOf(watcher).at(-1).text, trace.text)
+    const reasons = ['interrupted', 'aborted']
+    for (const [index, reason] of reasons.entries()) {
+      const turn = index + 1
+      emitTurnOn(sess, turn, '这轮被用户中断', reason)
+      await drain()
+      assert.equal(generatedCalls.length, before + turn, reason)
+      const trace = await fullTraceOf(turn, sess.id)
+      assert.equal(trace.outcome, 'ok')
+      assert.equal(trace.turnReason, reason)
+      assert.ok(trace.text)
+      assert.equal(dataFramesOf(watcher).at(-1).text, trace.text)
+    }
+    config.includeInterrupted = false
+    for (const [index, reason] of reasons.entries()) {
+      const turn = index + reasons.length + 1
+      emitTurnOn(sess, turn, '关闭开关后不生成尾注', reason)
+      await drain()
+      assert.equal(generatedCalls.length, before + reasons.length, reason)
+      assert.deepEqual(dataFramesOf(watcher).at(-1), { state: 'done', turn })
+      assert.equal(await fullTraceOf(turn, sess.id), undefined)
+    }
   } finally {
     config.includeInterrupted = false
     disposeSession(sess)
@@ -2795,7 +2850,8 @@ const regressionSession = (name) => ({
   await watchOf(sess.id)
   const watcher = attachWatcher(sess.id)
   const savedMaxChars = config.maxChars
-  config.maxChars = 40
+  const savedWriteSessionLog = config.writeSessionLog
+  config.writeSessionLog = true
   try {
     streamMode = 'action'
     assert.equal(isSkipSentinel(SKIP_SENTINEL), true)
@@ -2807,15 +2863,35 @@ const regressionSession = (name) => ({
     for (const name of ['constructor', 'toString']) {
       assert.equal(buildSystemPrompt(name, ''), buildSystemPrompt('bigfish', ''))
     }
-    streamMode = 'oversize'
-    emitTurnOn(sess, 2, '模型偶尔不遵守长度要求')
-    await drain()
-    const trace = await fullTraceOf(2, sess.id)
-    assert.equal(trace.rawText, LONG_OUTPUT)
-    assert.equal(trace.text, '鲸'.repeat(399) + '…')
-    assert.equal(dataFramesOf(watcher).at(-1).text, trace.text)
+    streamMode = 'display'
+    const samples = [
+      [40, '鲸'.repeat(400), '鲸'.repeat(400)],
+      [40, '鲸'.repeat(401), '鲸'.repeat(399) + '…'],
+      [200, '鲸'.repeat(800), '鲸'.repeat(800)],
+      [200, '鲸'.repeat(801), '鲸'.repeat(799) + '…'],
+      [40, '鲸'.repeat(399) + '🐋', '鲸'.repeat(399) + '🐋'],
+      [40, '鲸'.repeat(398) + '🐋鱼尾', '鲸'.repeat(398) + '🐋…'],
+      [40, '鲸'.repeat(398) + ' 鱼尾', '鲸'.repeat(398) + '…'],
+    ]
+    for (const [index, [maxChars, output, expected]] of samples.entries()) {
+      const turn = index + 2
+      config.maxChars = maxChars
+      displayOutput = output
+      const writesBefore = fakeSession.calls.length
+      emitTurnOn(sess, turn, '检查异常长输出的展示上限')
+      await drain()
+      const trace = await fullTraceOf(turn, sess.id)
+      assert.equal(trace.rawText, output)
+      assert.equal(trace.text, expected, `display sample ${index + 1}`)
+      assert.equal(dataFramesOf(watcher).at(-1).text, expected)
+      assert.equal(fakeSession.calls.length, writesBefore + 1)
+      const record = fakeSession.calls.at(-1).data
+      assert.equal(record.turn, turn)
+      assert.equal(record.message.content[0].text, expected)
+    }
   } finally {
     config.maxChars = savedMaxChars
+    config.writeSessionLog = savedWriteSessionLog
     streamMode = 'ok'
     disposeSession(sess)
   }
@@ -3001,7 +3077,15 @@ const regressionSession = (name) => ({
 {
   const fakeWriterUrl = pathToFileURL(join(fakeSessionDir, 'lib', 'index.js')).href
   const probe = new fakeSession.Session()
-  assert.equal(probeHostSessionUrl(probe), fakeWriterUrl)
+  const previousPrepareStackTrace = Error.prepareStackTrace
+  const customPrepareStackTrace = (error) => error.message
+  Error.prepareStackTrace = customPrepareStackTrace
+  try {
+    assert.equal(probeHostSessionUrl(probe), fakeWriterUrl)
+    assert.equal(Error.prepareStackTrace, customPrepareStackTrace, 'the probe restores the previous stack formatter')
+  } finally {
+    Error.prepareStackTrace = previousPrepareStackTrace
+  }
   const alternate = join(root, 'other-dsh-session.mjs')
   writeFileSync(alternate, 'export class Session { append(events) { return events.length } }')
   const alternateUrl = pathToFileURL(alternate).href

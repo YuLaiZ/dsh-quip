@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * 把“磁盘上有会话文件、但不在任何工作区账本里且未归档”的会话重新挂回所属工作区。
+ * 把磁盘上存在、但缺少工作区账本归属的会话重新挂回所属工作区，保留归档状态。
  *
  * 背景：DSH 的工作区记录（~/.dsh/storages/workspace.json 的 tables.workspaces[*].sessionIds）
  * 是界面列表的唯一来源。会话一旦因会话文件判读失败而不在内存索引里，任意一次工作区写入
@@ -23,8 +23,8 @@ import { homedir } from 'node:os'
 import { basename, dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { parseArgs } from 'node:util'
-import { collectLogs, replaceFile, writeBackup } from './maintenance-files.mjs'
-import { decompressLog, headerFrameOk } from './session-zstd.mjs'
+import { collectLogs, replaceFile, requireDirectory, writeBackup } from './maintenance-files.mjs'
+import { completeFrames, decompressFrame, decompressHeaderFrame } from './session-zstd.mjs'
 
 export const hasUserMessage = (events) => events.split('\n').some((line) => {
   let event
@@ -34,12 +34,11 @@ export const hasUserMessage = (events) => events.split('\n').some((line) => {
 
 /** 空会话没有真人输入，不加入工作区列表。 */
 export const readSummary = (file) => {
-  const plaintext = decompressLog(readFileSync(file))
-  const headerEnd = plaintext.indexOf(10) + 1
-  const headerLine = plaintext.subarray(0, headerEnd)
-  if (!headerFrameOk(headerLine)) throw new Error('first plaintext line is not a complete session header')
-  const header = JSON.parse(headerLine.toString('utf8'))
-  return { header, hasUserMessage: hasUserMessage(plaintext.subarray(headerEnd).toString('utf8')) }
+  const buffer = readFileSync(file)
+  const [headerFrame, ...eventFrames] = completeFrames(buffer)
+  const header = JSON.parse(decompressHeaderFrame(buffer, headerFrame).toString('utf8'))
+  const events = Buffer.concat(eventFrames.map((frame) => decompressFrame(buffer, frame)))
+  return { header, hasUserMessage: hasUserMessage(events.toString('utf8')) }
 }
 
 export const restoreMembership = ({ storage, sessionsRoot, onlyWorkspace, dryRun = true, backupFile }) => {
@@ -59,16 +58,19 @@ export const restoreMembership = ({ storage, sessionsRoot, onlyWorkspace, dryRun
   const files = collectLogs(sessionsRoot)
   let orphaned = 0
   let emptyShells = 0
+  let archivedRestored = 0
+  let needsRepair = 0
   const assignments = []
   const unresolved = []
   for (const file of files) {
     const sessionId = basename(dirname(file))
     // 子代理会话（无 session- 前缀）本就不进账本，跳过。
-    if (!sessionId.startsWith('session-') || accounted.has(sessionId) || archived.has(sessionId)) continue
+    if (!sessionId.startsWith('session-') || accounted.has(sessionId)) continue
     orphaned += 1
     let summary
     try { summary = readSummary(file) } catch (error) {
-      unresolved.push({ sessionId, reason: `header unreadable: ${error.message}` })
+      needsRepair += 1
+      unresolved.push({ sessionId, reason: `${file}: ${error.message}; run repair-zstd-frames.mjs first` })
       continue
     }
     const { header, hasUserMessage: hasMessage } = summary
@@ -89,6 +91,7 @@ export const restoreMembership = ({ storage, sessionsRoot, onlyWorkspace, dryRun
     }
     accounted.add(sessionId)
     assignments.push({ sessionId, path: record.path })
+    if (archived.has(sessionId)) archivedRestored += 1
   }
 
   if (!dryRun && assignments.length > 0) {
@@ -101,7 +104,7 @@ export const restoreMembership = ({ storage, sessionsRoot, onlyWorkspace, dryRun
       }
     })
   }
-  return { scanned: files.length, orphaned, emptyShells, assignments, unresolved }
+  return { scanned: files.length, orphaned, emptyShells, archivedRestored, needsRepair, assignments, unresolved }
 }
 
 const main = () => {
@@ -114,10 +117,12 @@ const main = () => {
     'only-workspace': { type: 'string' },
   } })
   const dryRun = !values.apply || values['dry-run'] === true
+  requireDirectory(values['sessions-root'], '--sessions-root')
+  requireDirectory(values['only-workspace'], '--only-workspace')
   const dshHome = process.env.DSH_HOME ?? join(homedir(), '.dsh')
   const backupRoot = join(dshHome, 'workspace-restore-backup', new Date().toISOString().replace(/[:.]/g, '-'))
   const backupFile = values['no-backup'] ? undefined : join(backupRoot, 'workspace.json.before-restore')
-  const { scanned, orphaned, emptyShells, assignments, unresolved } = restoreMembership({
+  const { scanned, orphaned, emptyShells, archivedRestored, needsRepair, assignments, unresolved } = restoreMembership({
     storage: values.storage ?? join(dshHome, 'storages', 'workspace.json'),
     sessionsRoot: values['sessions-root'] ?? join(dshHome, 'sessions'),
     onlyWorkspace: values['only-workspace'],
@@ -134,7 +139,7 @@ const main = () => {
   if (!dryRun && assignments.length > 0 && backupFile !== undefined) console.log(`backup: ${backupRoot}`)
 
   console.log('')
-  console.log(`${prefix}scanned ${scanned} session logs: ${orphaned} unaccounted, ${emptyShells} empty shells skipped, ${assignments.length} ${dryRun ? 'would restore' : 'restored'}, ${unresolved.length} unresolved`)
+  console.log(`${prefix}scanned ${scanned} session logs: ${orphaned} unaccounted, ${emptyShells} empty shells skipped, ${assignments.length} ${dryRun ? 'would restore' : 'restored'} (${archivedRestored} archived), ${unresolved.length} unresolved (${needsRepair} need repair)`)
   if (!dryRun) {
     for (const [path, count] of restoredByPath) console.log(`  ${path}: +${count}`)
   }

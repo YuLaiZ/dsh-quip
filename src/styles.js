@@ -25,8 +25,8 @@ export const RECENT_QUIPS_PREAMBLE_EN = COMMON_PROMPTS.en['recent-quips-preamble
  */
 export function isSkipSentinel(text) {
   if (typeof text !== 'string') return false
-  const normalized = text.replace(/\s+/g, '')
-  return normalized === SKIP_SENTINEL || normalized === SKIP_SENTINEL_EN.replace(/\s+/g, '')
+  const normalized = text.replace(/\s+/g, '').replace(/[。.！!]$/, '').toLowerCase()
+  return normalized === SKIP_SENTINEL || normalized === SKIP_SENTINEL_EN.replace(/\s+/g, '').toLowerCase()
 }
 
 /**

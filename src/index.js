@@ -80,7 +80,7 @@ export const inject = ['webServer', 'llm']
 const API_PREFIX = '/api/quip/v1'
 /** SSE 心跳间隔（毫秒），低于常见代理空闲超时。 */
 const SSE_HEARTBEAT_MS = 25_000
-/** 本包版本（health 端点与日志用；与 package.json 同步）。 */
+/** 本包版本，供 health 端点与日志使用。 */
 const { version: VERSION } = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
 /**
  * 宿主（桌面客户端）版本，记进生成记录供排查：桌面壳在构建时内联版本号，并把它放进
@@ -264,7 +264,7 @@ export function apply(ctx, config) {
   const subagentBySession = new Map()
   /** 各活会话已观察到的最高轮号与有效分支回退起点。 */
   const liveBranches = new Map()
-  /** 关闭按 Session 实例标记，重新打开的同 id 会话可正常运行。 */
+  /** 关闭按实例标记，依赖宿主 prepare() 每次新建 Session 实例的契约。升级宿主时需复核。 */
   const disposedSessions = new WeakSet()
   /** 在途任务按会话和轮次索引，退场时用任务引用核对归属。 */
   const abortsInFlight = new Map()

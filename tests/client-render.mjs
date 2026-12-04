@@ -9,16 +9,38 @@ import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { JSDOM, VirtualConsole } from 'jsdom'
 
+process.on('unhandledRejection', (err) => { throw err })
+
+const unexpectedMessages = []
+for (const level of ['error', 'warn']) {
+  const original = console[level]
+  console[level] = (...args) => {
+    unexpectedMessages.push({ level, args })
+    original.apply(console, args)
+  }
+}
+
 globalThis.IS_REACT_ACT_ENVIRONMENT = true
 const require = createRequire(import.meta.url)
 const React = require('react')
+
+const source = readFileSync(new URL('../src/client.js', import.meta.url), 'utf8')
+const dictionaries = source.match(/^    const DICTS = (\{[\s\S]*?^    \})$/m)
+assert.ok(dictionaries, 'client dictionary literal exists')
+const { zh, en } = new Function(`return (${dictionaries[1]})`)()
+const dictionaryKeys = (dictionary) => Object.keys(dictionary).sort().flatMap((key) => {
+  const value = dictionary[key]
+  return value !== null && typeof value === 'object'
+    ? [key, ...dictionaryKeys(value).map((child) => `${key}.${child}`)]
+    : [key]
+})
+assert.deepEqual(dictionaryKeys(zh), dictionaryKeys(en), 'Chinese and English dictionaries have identical keys')
 
 // ---- jsdom 全局 ----
 const virtualConsole = new VirtualConsole().forwardTo(console, { jsdomErrors: 'none' })
 virtualConsole.on('jsdomError', (error) => {
   if (error.type === 'css-parsing' && error.message === 'Could not parse CSS stylesheet') return
   console.error(error)
-  if (error.type === 'unhandled-exception') process.exitCode = 1
 })
 const dom = new JSDOM('<!doctype html><html lang="zh-CN"><body><div id="root"></div></body></html>', {
   url: 'http://127.0.0.1:65412/',
@@ -1215,9 +1237,15 @@ assert.notEqual(tailEntry.options.id, settingsEntry.options.id, 'tail and settin
   const root = createRoot(container)
   try {
     // 刚结束 0.5 秒：正常时间窗内没有 done 帧会显示占位
-    const turn11 = { turn: 11, end: { time: Date.now() - 500, data: { reason: { kind: 'completed' } } }, status: 'closed' }
+    const tailFor = (turn) => container.querySelector(`[data-quip-turn="${turn}"]`)
     await actFn(async () => {
-      root.render(React.createElement(tailEntry.component, { sessionId: 's-settled', turn: turn11, seq: 10, openFile: () => {} }))
+      root.render([10, 11, 12, 13].map((turn) => React.createElement(tailEntry.component, {
+        key: turn,
+        sessionId: 's-settled',
+        turn: { turn, end: { time: Date.now() - (turn === 13 ? 20_000 : 500), data: { reason: { kind: 'completed' } } }, status: 'closed' },
+        seq: turn,
+        openFile: () => {},
+      })))
     })
     await settle()
     const es = esInstances.find((instance) => instance.url.includes('session=s-settled'))
@@ -1226,15 +1254,31 @@ assert.notEqual(tailEntry.options.id, settingsEntry.options.id, 'tail and settin
     watchFixture = { ...watchFixture, enabled: true }
     await actFn(async () => { es.onopen?.() })
     await settle(1)
-    assert.ok(container.innerHTML.includes('data-quip-waiting="true"'), 'freshly ended turn inside the window shows the placeholder before done')
+    assert.equal(tailFor(11)?.hasAttribute('data-quip-waiting'), true, 'freshly ended turn initially waits')
     await actFn(async () => { es.emit({ state: 'done', turn: 11 }) })
-    assert.ok(!container.innerHTML.includes('data-quip-waiting'), 'done frame keeps the placeholder away even inside the window')
+    assert.equal(tailFor(11), null, 'done frame hides the placeholder inside the wait window')
+    await actFn(async () => {
+      es.emit({ turn: 10, text: '回退点之前的尾注' })
+      es.emit({ turn: 11, text: '旧分支第十一轮' })
+      es.emit({ state: 'done', turn: 12 })
+      es.emit({ turn: 12, text: '旧分支第十二轮' })
+      es.emit({ state: 'generating', turn: 13 })
+    })
+    assert.match(tailFor(10).textContent, /回退点之前的尾注/)
+    assert.match(tailFor(11).textContent, /旧分支第十一轮/)
+    assert.match(tailFor(12).textContent, /旧分支第十二轮/)
+    assert.equal(tailFor(13)?.hasAttribute('data-quip-waiting'), true, 'older turn waits only while pending')
+
     await actFn(async () => { es.emit({ state: 'rewind', turn: 11 }) })
-    assert.ok(container.querySelector('[data-quip-waiting]'), 'rewind clears the settled state inside the wait window')
+    assert.match(tailFor(10).textContent, /回退点之前的尾注/)
+    assert.doesNotMatch(container.textContent, /旧分支第十[一二]轮/)
+    assert.equal(tailFor(11)?.hasAttribute('data-quip-waiting'), true, 'rewind clears the settled state at the rewind point')
+    assert.equal(tailFor(12)?.hasAttribute('data-quip-waiting'), true, 'rewind clears the next turn’s settled state')
+    assert.equal(tailFor(13), null, 'rewind clears the later turn’s pending state')
     await actFn(async () => { es.emit({ state: 'done', turn: 11 }) })
-    assert.equal(container.querySelector('[data-quip-waiting]'), null)
+    assert.equal(tailFor(11), null)
     await actFn(async () => { es.emit({ state: 'generating', turn: 11 }) })
-    assert.ok(container.querySelector('[data-quip-waiting]'), 'same-turn generation clears the earlier done state')
+    assert.equal(tailFor(11)?.hasAttribute('data-quip-waiting'), true, 'same-turn generation clears the earlier done state')
   } finally {
     await actFn(async () => root.unmount())
     container.remove()
@@ -1895,7 +1939,6 @@ assert.notEqual(tailEntry.options.id, settingsEntry.options.id, 'tail and settin
   const stubbedRequire = (id) => (id === '@deepseek-ai/dsh-client-ui-primitives' ? primitivesStub : require(id))
   // client.js 是 ESM，重复 import 走缓存；这里用同一份源码重新实例化一个 factory，
   // 让 primitives 的 require 命中桩（只影响这个块里拿到的组件实例）
-  const source = readFileSync(new URL('../src/client.js', import.meta.url), 'utf8')
   const instantiateClient = new Function('window', source)
   const prevLoader = dom.window.__ModuleLoader__
   let stubLoaded = null
@@ -2021,14 +2064,18 @@ assert.notEqual(tailEntry.options.id, settingsEntry.options.id, 'tail and settin
     assert.equal(narrow.getAttribute('aria-expanded'), 'false')
     generationListMock = [listRecord, listRecord2, listRecord3,
       ...Array.from({ length: 17 }, (_, index) => ({ ...listRecord2, ts: recordTs + 10 + index, turn: 10 + index }))]
-    await click(container.querySelector('[data-host-disclosure="查看生成记录"] button[aria-expanded]'))
+    const hostTrigger = container.querySelector('[data-host-disclosure="查看生成记录"] button[aria-expanded]')
+    assert.ok(hostTrigger, 'the generation log has a host disclosure trigger')
+    assert.equal(hostTrigger.getAttribute('aria-expanded'), 'false')
+    await click(hostTrigger)
     await settle(2)
-    const stubRow = container.querySelector('.qp-gen-row')
+    assert.equal(hostTrigger.getAttribute('aria-expanded'), 'true')
+    const hostContent = document.getElementById(hostTrigger.getAttribute('aria-controls'))
+    assert.ok(hostContent && !hostContent.hidden, 'the host disclosure points to its visible generation log')
+    const stubRow = hostContent.querySelector('.qp-gen-row')
+    assert.ok(stubRow, 'generation row rendered in the expanded log')
     const rowDetails = document.getElementById(stubRow.getAttribute('aria-controls'))
-    const hostTrigger = container.querySelector('[data-host-disclosure] [aria-expanded="true"]')
-    assert.ok(rowDetails !== null, 'the generation row points to its details')
-    assert.ok(document.getElementById(hostTrigger.getAttribute('aria-controls')) !== null, 'the host disclosure points to its expanded content')
-    assert.ok(stubRow !== null, 'generation row rendered for the tooltip check')
+    assert.ok(rowDetails && hostContent.contains(rowDetails), 'the generation row points to its details in the log')
     assert.equal(stubRow.getAttribute('title'), null, 'generation row carries no native title with the host Tooltip')
     assert.equal(container.querySelector('.qp-gen-file').getAttribute('title'), null, 'file cell carries no native title with the host Tooltip')
     assert.equal(container.querySelector('.qp-gen-model').getAttribute('title'), null, 'model cell carries no native title with the host Tooltip')
@@ -2543,4 +2590,5 @@ assert.notEqual(tailEntry.options.id, settingsEntry.options.id, 'tail and settin
 }
 
 dom.window.close()
-if (!process.exitCode) console.log('client jsdom render smoke: ALL OK')
+assert.deepEqual(unexpectedMessages, [], 'no unexpected console.error or console.warn calls')
+console.log('client jsdom render smoke: ALL OK')

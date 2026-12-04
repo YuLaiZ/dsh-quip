@@ -25,8 +25,8 @@ import { homedir } from 'node:os'
 import { dirname, join, relative } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { parseArgs } from 'node:util'
-import { collectLogs, replaceFile, writeBackup } from './maintenance-files.mjs'
-import { decompressLog, packSession, verifySessionPack } from './session-zstd.mjs'
+import { collectLogs, replaceFile, requireDirectory, writeBackup } from './maintenance-files.mjs'
+import { decompressLog, packSession, validateSessionPlaintext, verifySessionPack } from './session-zstd.mjs'
 
 const QUIP_TYPE = 'plugin:dsh-quip/quip'
 const PURGED_TYPE = 'plugin:dsh-quip/purged'
@@ -38,16 +38,16 @@ export const purgeRecords = (plaintext) => {
   let kept = 0
   let unchangedStart = 0
   const chunks = []
-  for (let start = 0; start < plaintext.length;) {
+  for (let start = validateSessionPlaintext(plaintext); start < plaintext.length;) {
     const newline = plaintext.indexOf(10, start)
     const end = newline === -1 ? plaintext.length : newline + 1
-    let event
-    try { event = JSON.parse(plaintext.subarray(start, end).toString('utf8')) } catch { /* 写回前统一校验 JSONL。 */ }
+    const event = JSON.parse(plaintext.subarray(start, end).toString('utf8'))
     if (event?.type === QUIP_TYPE) {
       if (isCurrent(event.data)) kept += 1
       else {
         purged += 1
         const { seq, time } = event
+        if (!Number.isFinite(time)) throw new Error(`legacy record at seq ${seq} must have a finite numeric time`)
         const placeholder = JSON.stringify({ type: PURGED_TYPE, seq, time, data: {}, ignorable: true })
         chunks.push(plaintext.subarray(unchangedStart, start), Buffer.from(placeholder))
         unchangedStart = newline === -1 ? end : newline
@@ -79,6 +79,7 @@ const main = () => {
     'data-dir': { type: 'string' },
   } })
   const dryRun = !values.apply || values['dry-run'] === true
+  requireDirectory(values['sessions-root'], '--sessions-root')
   const dshHome = process.env.DSH_HOME ?? join(homedir(), '.dsh')
   const sessionsRoot = values['sessions-root'] ?? join(dshHome, 'sessions')
   const dataDir = values['data-dir'] ?? join(dshHome, 'quip')
@@ -86,31 +87,40 @@ const main = () => {
   const files = collectLogs(sessionsRoot)
   let totalPurged = 0
   let totalKept = 0
+  let failed = 0
   for (const file of files) {
-    const backupFile = values['no-backup'] ? undefined : join(backupRoot, relative(dirname(sessionsRoot), file))
-    const { purged, kept } = purgeLog(file, { dryRun, backupFile })
-    totalPurged += purged
-    totalKept += kept
-    if (purged > 0) console.log(`${dryRun ? '[dry-run] ' : ''}${relative(sessionsRoot, file)}: purged ${purged}, kept ${kept}`)
+    try {
+      const backupFile = values['no-backup'] ? undefined : join(backupRoot, relative(dirname(sessionsRoot), file))
+      const { purged, kept } = purgeLog(file, { dryRun, backupFile })
+      totalPurged += purged
+      totalKept += kept
+      if (purged > 0) console.log(`${dryRun ? '[dry-run] ' : ''}${relative(sessionsRoot, file)}: purged ${purged}, kept ${kept}`)
+    } catch (error) {
+      failed += 1
+      console.error(`${file} | FAILED: ${error.message}`)
+    }
   }
 
-  // 旧版单文件和新版目录均整体移走。
+  // 会话扫描全部成功后，再整体移走生成记录。
   let moved = 0
-  for (const name of ['generations.jsonl', 'generations']) {
-    const genPath = join(dataDir, name)
-    if (!existsSync(genPath)) continue
-    if (dryRun) { console.log(`[dry-run] would remove ${genPath}`); continue }
-    if (!values['no-backup']) mkdirSync(backupRoot, { recursive: true })
-    const target = values['no-backup'] ? genPath + '.trash' : join(backupRoot, name)
-    if (existsSync(target)) throw new Error(`refusing to overwrite ${target}`)
-    renameSync(genPath, target)
-    moved += 1
-    console.log(`removed ${genPath}`)
+  if (failed === 0) {
+    for (const name of ['generations.jsonl', 'generations']) {
+      const genPath = join(dataDir, name)
+      if (!existsSync(genPath)) continue
+      if (dryRun) { console.log(`[dry-run] would remove ${genPath}`); continue }
+      if (!values['no-backup']) mkdirSync(backupRoot, { recursive: true })
+      const target = values['no-backup'] ? genPath + '.trash' : join(backupRoot, name)
+      if (existsSync(target)) throw new Error(`refusing to overwrite ${target}`)
+      renameSync(genPath, target)
+      moved += 1
+      console.log(`removed ${genPath}`)
+    }
   }
 
   console.log('')
-  console.log(`${dryRun ? '[dry-run] ' : ''}scanned ${files.length} session logs: purged ${totalPurged} legacy records, kept ${totalKept} current records`)
+  console.log(`${dryRun ? '[dry-run] ' : ''}scanned ${files.length} session logs: purged ${totalPurged} legacy records, kept ${totalKept} current records, ${failed} failed`)
   if (!dryRun && !values['no-backup'] && (totalPurged > 0 || moved > 0)) console.log(`backup: ${backupRoot}`)
+  if (failed > 0) process.exitCode = 1
 }
 
 if (fileURLToPath(import.meta.url) === process.argv[1]) main()

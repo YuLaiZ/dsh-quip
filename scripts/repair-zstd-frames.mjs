@@ -25,8 +25,8 @@ import { homedir } from 'node:os'
 import { join, relative } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { parseArgs } from 'node:util'
-import { collectLogs, replaceFile, writeBackup } from './maintenance-files.mjs'
-import { completeFrames, decompressFrame, decompressLog, headerFrameOk, packSession, verifySessionPack } from './session-zstd.mjs'
+import { collectLogs, replaceFile, requireDirectory, writeBackup } from './maintenance-files.mjs'
+import { completeFrames, decompressFrame, decompressHeaderFrame, decompressLog, packSession, verifySessionPack } from './session-zstd.mjs'
 
 export { scanFrames, headerFrameOk } from './session-zstd.mjs'
 
@@ -36,9 +36,8 @@ export const inspect = (file) => {
     const buffer = readFileSync(file)
     const frames = completeFrames(buffer)
     frameCount = frames.length
-    if (!headerFrameOk(decompressFrame(buffer, frames[0]))) {
-      return { ok: false, reason: 'first frame is not exactly one session header line', frames: frameCount }
-    }
+    decompressHeaderFrame(buffer, frames[0])
+    for (const frame of frames.slice(1)) decompressFrame(buffer, frame)
     return { ok: true, reason: '', frames: frameCount }
   } catch (error) {
     return { ok: false, reason: error.message, frames: frameCount }
@@ -68,6 +67,7 @@ const main = () => {
     'sessions-root': { type: 'string' },
   } })
   const dryRun = !values.apply || values['dry-run'] === true
+  requireDirectory(values['sessions-root'], '--sessions-root')
   const dshHome = process.env.DSH_HOME ?? join(homedir(), '.dsh')
   const sessionsRoot = values['sessions-root'] ?? join(dshHome, 'sessions')
   const backupRoot = join(dshHome, 'zstd-frame-repair-backup', new Date().toISOString().replace(/[:.]/g, '-'))

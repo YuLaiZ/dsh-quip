@@ -1,9 +1,21 @@
 import { closeSync, mkdirSync, openSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 
+export const requireDirectory = (path, option) => {
+  if (path === undefined) return
+  let stat
+  try { stat = statSync(path) } catch (error) {
+    throw new Error(`${option}: cannot access directory ${JSON.stringify(path)} (${error.code ?? error.message})`, { cause: error })
+  }
+  if (!stat.isDirectory()) throw new Error(`${option}: not a directory: ${JSON.stringify(path)}`)
+}
+
 export const collectLogs = (dir, out = []) => {
   let entries
-  try { entries = readdirSync(dir, { withFileTypes: true }) } catch { return out }
+  try { entries = readdirSync(dir, { withFileTypes: true }) } catch (error) {
+    if (error.code === 'ENOENT') return out
+    throw error
+  }
   for (const entry of entries) {
     const path = join(dir, entry.name)
     if (entry.isDirectory()) collectLogs(path, out)

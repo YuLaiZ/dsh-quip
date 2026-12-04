@@ -5,7 +5,7 @@ import { syncBuiltinESMExports } from 'node:module'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { zstdCompressSync, zstdDecompressSync } from 'node:zlib'
+import { constants, zstdCompressSync, zstdDecompressSync } from 'node:zlib'
 import { purgeLog } from '../scripts/purge-legacy-records.mjs'
 import { headerFrameOk, inspect, repairLog, repack, scanFrames } from '../scripts/repair-zstd-frames.mjs'
 import { hasUserMessage, restoreMembership } from '../scripts/restore-workspace-membership.mjs'
@@ -13,8 +13,7 @@ import { verifySessionPack } from '../scripts/session-zstd.mjs'
 
 const jsonLine = (value) => JSON.stringify(value) + '\n'
 const headerFor = (cwd) => jsonLine({ type: 'session', cwd })
-const workspace = '/fixture/workspace'
-const header = headerFor(workspace)
+const header = headerFor('/fixture/workspace')
 const userData = { source: { kind: 'user' }, content: [{ type: 'text', text: '测试输入' }] }
 const userEvent = jsonLine({ data: userData, seq: 0, type: 'user/message' })
 const legacyEvent = jsonLine({ type: 'plugin:dsh-quip/quip', seq: 1, time: 123, data: { v: 0 } })
@@ -22,6 +21,12 @@ const currentEvent = '{ "type": "plugin:dsh-quip/quip", "seq": 2, "data": {"v":1
 const purgedEvent = jsonLine({ type: 'plugin:dsh-quip/purged', seq: 1, time: 123, data: {}, ignorable: true })
 const compress = (value) => zstdCompressSync(Buffer.from(value))
 const framed = (...parts) => Buffer.concat(parts.map(compress))
+const withBadChecksum = (plaintext) => {
+  const frame = zstdCompressSync(Buffer.from(plaintext), { params: { [constants.ZSTD_c_checksumFlag]: 1 } })
+  assert.ok(frame[4] & 4, '夹具包含内容校验和')
+  frame[frame.length - 1] ^= 1
+  return frame
+}
 const merged = framed(header + userEvent + legacyEvent + currentEvent)
 const original = framed(header, userEvent, legacyEvent + currentEvent)
 
@@ -40,13 +45,24 @@ const runNode = (home, args) => {
   })
   assert.ifError(result.error)
   assert.equal(result.signal, null)
+  return result
+}
+
+const scriptUrl = (name) => new URL(`../scripts/${name}.mjs`, import.meta.url)
+const scriptArgs = (name, args) => [fileURLToPath(scriptUrl(name)), ...args]
+const runNodeExpectSuccess = (home, args) => {
+  const result = runNode(home, args)
   assert.equal(result.status, 0, result.stderr)
   assert.equal(result.stderr, '')
   return result.stdout
 }
-
-const scriptUrl = (name) => new URL(`../scripts/${name}.mjs`, import.meta.url)
-const runCli = (home, name, ...args) => runNode(home, [fileURLToPath(scriptUrl(name)), ...args])
+const runCli = (home, name, ...args) => runNodeExpectSuccess(home, scriptArgs(name, args))
+const runCliExpectFail = (home, name, ...args) => {
+  const result = runNode(home, scriptArgs(name, args))
+  assert.equal(result.status, 1, result.stderr || result.stdout)
+  assert.ok(result.stderr.trim(), 'CLI failure reports an error on stderr')
+  return result
+}
 
 const assertTwoFrames = (buffer, expectedHeader, expectedRest) => {
   const { frames, tornStart } = scanFrames(buffer)
@@ -140,6 +156,31 @@ const testPurge = (home) => {
   assert.deepEqual(purgeLog(file, { dryRun: false }), { file, purged: 0, kept: 1 })
 }
 
+const testPurgeFailures = (home) => {
+  const badFile = sessionFile(home, 'session-bad')
+  const goodFile = sessionFile(home, 'session-good')
+  const withoutTime = jsonLine({ type: 'plugin:dsh-quip/quip', seq: 2, data: { v: 0 } })
+  // 先遇到一条能替换的记录，再遇到缺 time 的旧记录，整个坏文件应保持原样。
+  const badLog = framed(header, userEvent + legacyEvent + withoutTime)
+  writeFixture(badFile, badLog)
+  writeFixture(goodFile, original)
+  const generations = join(home, 'quip', 'generations.jsonl')
+  writeFixture(generations, 'old generation\n')
+
+  for (const mode of ['--dry-run', '--apply']) {
+    const { stdout, stderr } = runCliExpectFail(home, 'purge-legacy-records', mode)
+    assert.ok(stderr.includes(badFile), '失败输出标出坏文件路径')
+    assert.match(stderr, /legacy record at seq 2 must have a finite numeric time/)
+    assert.match(stdout, /session-good.*purged 1, kept 1/)
+    assert.match(stdout, /scanned 2 session logs: purged 1 legacy records, kept 1 current records, 1 failed/)
+    assert.deepEqual(readFileSync(badFile), badLog, '坏文件保持原字节，未写入占位行')
+    assert.ok(!existsSync(badFile + '.purge-tmp'))
+    assert.equal(readFileSync(generations, 'utf8'), 'old generation\n', '部分清理失败时保留生成记录')
+    if (mode === '--dry-run') assert.deepEqual(readFileSync(goodFile), original)
+    else assertTwoFrames(readFileSync(goodFile), header, userEvent + purgedEvent + currentEvent)
+  }
+}
+
 const testRepair = (home) => {
   const file = sessionFile(home, 'session-repair')
   writeFixture(file, merged)
@@ -155,17 +196,31 @@ const testRepair = (home) => {
   assert.deepEqual(inspect(file), { ok: true, reason: '', frames: 2 })
   assert.ok(!existsSync(file + '.repair-tmp'))
 
-  const truncated = Buffer.concat([original, compress(userEvent).subarray(0, -1)])
-  writeFileSync(file, truncated)
-  assert.match(runCli(home, 'repair-zstd-frames'), /\[dry-run\].*truncated zstd frame/)
-  assert.equal(inspect(file).ok, false)
-  assert.throws(() => repairLog(file), /truncated zstd frame/)
-  assert.deepEqual(readFileSync(file), truncated)
+  const truncated = readFileSync(file).subarray(0, -1)
+  const badChecksum = Buffer.concat([compress(header), withBadChecksum(userEvent + legacyEvent + currentEvent)])
+  assert.equal(scanFrames(badChecksum).frames.length, 2, '校验和错误的文件仍有两个完整帧')
+  for (const [badLog, reason] of [[truncated, /truncated zstd frame/], [badChecksum, /checksum/i]]) {
+    writeFileSync(file, badLog)
+    const report = inspect(file)
+    assert.equal(report.ok, false)
+    assert.match(report.reason, reason)
+    assert.match(runCli(home, 'repair-zstd-frames'), reason)
+    assert.throws(() => repairLog(file), reason)
+    const { stdout, stderr } = runCliExpectFail(home, 'repair-zstd-frames', '--apply')
+    assert.match(stderr, /session-repair.*FAILED/)
+    assert.match(stderr, reason)
+    assert.match(stdout, /1 need repair, 0 repaired, 1 failed/)
+    assert.deepEqual(readFileSync(file), badLog)
+    assert.ok(!existsSync(file + '.repair-tmp'))
+  }
   writeFileSync(file, Buffer.concat([original, Buffer.from('junk')]))
   assert.match(inspect(file).reason, /invalid frame magic/)
 }
 
 const testRestore = (home) => {
+  const workspace = join(home, 'workspace')
+  mkdirSync(workspace, { recursive: true })
+  const header = headerFor(workspace)
   const fakeUser = jsonLine({ type: 'user/message', data: { source: { kind: 'agent' }, nested: { kind: 'user' } } })
   assert.ok(hasUserMessage(userEvent))
   assert.ok(hasUserMessage(jsonLine({ type: 'user/message', data: userData })))
@@ -190,15 +245,19 @@ const testRestore = (home) => {
   writeFixture(sessionFile(home, 'session-empty'), framed(header))
   writeFixture(sessionFile(home, 'session-other'), framed(headerFor('/fixture/other'), userEvent))
   const report = restoreMembership(opts)
-  assert.deepEqual(report, {
-    scanned: 6, orphaned: 3, emptyShells: 1,
-    assignments: [{ sessionId: 'session-missing', path: workspace }], unresolved: [],
+  const { assignments, ...counts } = report
+  assert.deepEqual(counts, {
+    scanned: 6, orphaned: 4, emptyShells: 1, archivedRestored: 1, needsRepair: 0, unresolved: [],
   })
-  assert.match(runCli(home, 'restore-workspace-membership', '--only-workspace', workspace), /1 would restore/)
+  assert.deepEqual(new Set(assignments.map(({ sessionId, path }) => {
+    assert.equal(path, workspace)
+    return sessionId
+  })), new Set(['session-archived', 'session-missing']))
+  assert.match(runCli(home, 'restore-workspace-membership', '--only-workspace', workspace), /2 would restore \(1 archived\)/)
   assert.equal(readFileSync(storage, 'utf8'), before)
   assertRenameFailureCleans(storage, '.restore-tmp', () => restoreMembership({ ...opts, dryRun: false }))
 
-  assert.match(runCli(home, 'restore-workspace-membership', '--apply', '--only-workspace', workspace), /1 restored/)
+  assert.match(runCli(home, 'restore-workspace-membership', '--apply', '--only-workspace', workspace), /2 restored \(1 archived\)/)
   const backupRoot = join(home, 'workspace-restore-backup')
   const [timestamp] = readdirSync(backupRoot)
   assert.equal(readFileSync(join(backupRoot, timestamp, 'workspace.json.before-restore'), 'utf8'), before)
@@ -207,25 +266,78 @@ const testRestore = (home) => {
   assert.equal(raw, JSON.stringify(after, null, 2) + '\n')
   const updatedAt = after.tables.workspaces.main.updatedAt
   assert.equal(new Date(updatedAt).toISOString(), updatedAt)
-  document.tables.workspaces.main.sessionIds.push('session-missing')
+  document.tables.workspaces.main.sessionIds.push(...assignments.map(({ sessionId }) => sessionId))
   document.tables.workspaces.main.updatedAt = updatedAt
   assert.deepEqual(after, document)
   assert.deepEqual(restoreMembership(opts).assignments, [])
   assert.ok(!existsSync(storage + '.restore-tmp'))
 }
 
+const testRestoreFailure = (home) => {
+  const workspace = join(home, 'workspace')
+  mkdirSync(workspace, { recursive: true })
+  const storage = join(home, 'storages', 'workspace.json')
+  const before = jsonLine({
+    unit: { name: 'workspace' },
+    tables: { workspaces: { main: { path: workspace, sessionIds: [] } } },
+  })
+  writeFixture(storage, before)
+  const file = sessionFile(home, 'session-corrupt')
+  // 压缩字节有效，但 header 与事件被错误地压在同一帧，宿主无法按首帧读 header。
+  const badLog = framed(headerFor(workspace) + userEvent)
+  assert.equal(scanFrames(badLog).frames.length, 1)
+  writeFixture(file, badLog)
+  const report = restoreMembership({ storage, sessionsRoot: join(home, 'sessions') })
+  assert.deepEqual(report.assignments, [])
+  assert.equal(report.needsRepair, 1)
+  assert.equal(report.unresolved[0]?.sessionId, 'session-corrupt')
+
+  for (const mode of ['--dry-run', '--apply']) {
+    const { stdout, stderr } = runCliExpectFail(home, 'restore-workspace-membership', mode)
+    assert.ok(stderr.includes(file), '失败输出标出损坏的单帧文件')
+    assert.match(stderr, /first frame is not exactly one session header line/)
+    assert.match(stderr, /run repair-zstd-frames\.mjs first/)
+    assert.match(stdout, /0 (?:would restore|restored) \(0 archived\), 1 unresolved \(1 need repair\)/)
+    assert.equal(readFileSync(storage, 'utf8'), before, '损坏会话未补回账本')
+    assert.deepEqual(readFileSync(file), badLog)
+    assert.ok(!existsSync(storage + '.restore-tmp'))
+  }
+}
+
+const scripts = ['purge-legacy-records', 'repair-zstd-frames', 'restore-workspace-membership']
+const testInvalidPaths = (home) => {
+  const missing = join(home, 'missing')
+  const regularFile = join(home, 'regular-file')
+  writeFixture(regularFile, '')
+  for (const script of scripts) {
+    const options = script === 'restore-workspace-membership'
+      ? ['--sessions-root', '--only-workspace']
+      : ['--sessions-root']
+    for (const option of options) {
+      for (const [path, message] of [[missing, 'cannot access directory'], [regularFile, 'not a directory']]) {
+        const { stdout, stderr } = runCliExpectFail(home, script, option, path)
+        assert.ok(stderr.includes(`${option}: ${message}`))
+        assert.ok(stderr.includes(path))
+        assert.equal(stdout, '')
+      }
+    }
+  }
+}
+
 const root = mkdtempSync(join(tmpdir(), 'dsh-quip-scripts-'))
 try {
   const importHome = join(root, 'imports')
   mkdirSync(importHome)
-  const imports = ['purge-legacy-records', 'repair-zstd-frames', 'restore-workspace-membership']
-    .map((name) => `import ${JSON.stringify(scriptUrl(name).href)}`)
-  assert.equal(runNode(importHome, ['--input-type=module', '--eval', imports.join('\n')]), '')
+  const imports = scripts.map((name) => `import ${JSON.stringify(scriptUrl(name).href)}`)
+  assert.equal(runNodeExpectSuccess(importHome, ['--input-type=module', '--eval', imports.join('\n')]), '')
   assert.deepEqual(readdirSync(importHome), [])
   testFrames()
   testPurge(join(root, 'purge'))
+  testPurgeFailures(join(root, 'purge-failures'))
   testRepair(join(root, 'repair'))
   testRestore(join(root, 'restore'))
+  testRestoreFailure(join(root, 'restore-failure'))
+  testInvalidPaths(join(root, 'invalid-paths'))
 } finally {
   rmSync(root, { recursive: true, force: true })
 }
