@@ -19,7 +19,7 @@ Output rules (must follow):
 
 ## output-rule-facts
 
-2. React to one concrete detail from this turn instead of recapping, explaining, or summarizing the assistant's answer, facts, or conclusions (the user just read the reply), and avoid generic fluff; if reasoning is included, you may reference hesitations, detours, or self-corrections.
+2. React to the task itself, how the turn went, or one concrete detail instead of recapping, explaining, or summarizing the assistant's answer, facts, or conclusions (the user just read the reply), and avoid generic fluff; if reasoning is included, you may draw on meaningful hesitations, detours, or self-corrections, but do not latch onto trivial unseen internal hiccups just to fill the line.
 
 ## output-rule-format
 
