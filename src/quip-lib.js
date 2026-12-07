@@ -143,6 +143,8 @@ export function freshTurnMaterial() {
     endedAt: 0,
     /** 本轮真人发言全文；多条（含用户中途插话 steer）用换行连接。 */
     userText: '',
+    /** 按时间顺序记录本轮每条非空真人发言，用于渲染时区分首条发言与中途补充。 */
+    userMessages: [],
     /** 各步可见正文，按时间：{ step, text }。step 来自 assistant/message 的 data.step，没有则为 null。 */
     assistantSteps: [],
     /** 本轮第一条 / 最后一条 trim 后非空的思考：{ step, text }；没有则为 null。 */
@@ -188,6 +190,7 @@ export function foldEvent(material, event, options = {}) {
       if (data.source && data.source.kind !== 'user') return material
       const text = clean(textOf(data.content)).trim()
       if (text === '') return material
+      if (Array.isArray(material.userMessages)) material.userMessages.push(text)
       material.userText = material.userText === '' ? text : material.userText + '\n' + text
       return material
     }
@@ -246,7 +249,7 @@ export function materialWorthQuip(material) {
 
 const MATERIAL_INSTRUCTIONS = Object.values(COMMON_PROMPTS).flatMap((prompts) =>
   [prompts['material-closing'], prompts['recent-quips-preamble']])
-const MATERIAL_HEADING = /^(?:【(?:本轮(?:用户发言|助手回复|工具使用|耗时|助手思考过程)|最近几轮前情)[】（]|\[(?:User message|Assistant repl(?:y|ies)|Tools used|Turn duration|Assistant reasoning|Recent turn context)(?:\]| \()|-\s+(?:第\s+\d+\s*轮|Turn\s+\d+\b))/
+const MATERIAL_HEADING = /^(?:【(?:本轮(?:用户发言|助手回复|工具使用|耗时|助手思考过程)|最近几轮前情|中途补充)[】（]|\[(?:User message|Mid-turn follow-up|Assistant repl(?:y|ies)|Tools used|Turn duration|Assistant reasoning|Recent turn context)(?:\]| \()|-\s+(?:第\s+\d+\s*轮|Turn\s+\d+\b))/
 
 /** 引用正文中与素材标题、前情条目或固定指令同形的行。 */
 function quoteMaterialHeadings(text) {
@@ -408,6 +411,20 @@ export function renderRecentContext(summaries, options = {}) {
   return lines.join('\n')
 }
 
+/** 渲染本轮用户发言：存在多条时标注中途补充，兼容直接写入 userText 的单测或调用方。 */
+function renderUserMessages(material, lang = 'zh') {
+  if (Array.isArray(material.userMessages) && material.userMessages.length > 1) {
+    const marker = lang === 'en' ? '[Mid-turn follow-up]' : '【中途补充】'
+    return material.userMessages
+      .map((text, index) => (index === 0 ? quoteMaterialHeadings(text) : `${marker}\n${quoteMaterialHeadings(text)}`))
+      .join('\n\n')
+  }
+  if (material.userText === '') {
+    return lang === 'en' ? '(no text, possibly a command or attachment)' : '（无文本，可能是命令或附件触发）'
+  }
+  return quoteMaterialHeadings(material.userText)
+}
+
 /**
  * 把素材渲染成给生成模型的用户消息正文。正文不截断，引用可能与素材标题撞车的行。
  * @param {ReturnType<freshTurnMaterial>} material - 折叠后的素材。
@@ -423,7 +440,7 @@ export function renderMaterial(material, options = {}) {
     lines.push(options.recentContext)
   }
   if (lang === 'en') {
-    lines.push(`[User message]\n${material.userText === '' ? '(no text, possibly a command or attachment)' : quoteMaterialHeadings(material.userText)}`)
+    lines.push(`[User message]\n${renderUserMessages(material, 'en')}`)
     const reply = material.assistantSteps.length === 0
       ? '(no visible text output)'
       : material.assistantSteps.map((item) => stepLabel(item.step, item.text, 'en')).join('\n')
@@ -451,7 +468,7 @@ export function renderMaterial(material, options = {}) {
     lines.push(COMMON_PROMPTS[lang]['material-closing'])
     return lines.join('\n\n')
   }
-  lines.push(`【本轮用户发言】\n${material.userText === '' ? '（无文本，可能是命令或附件触发）' : quoteMaterialHeadings(material.userText)}`)
+  lines.push(`【本轮用户发言】\n${renderUserMessages(material, 'zh')}`)
   const reply = material.assistantSteps.length === 0
     ? '（无可见文本输出）'
     : material.assistantSteps.map((item) => stepLabel(item.step, item.text, 'zh')).join('\n')
