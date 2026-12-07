@@ -30,7 +30,7 @@ export function generationTimeoutMs(conf) {
 
 // ---- schemastery ----
 
-// dsh 运行时依赖，零包声明解析；失败则无表单、用默认值
+// 宿主提供的可选 peerDependency，运行时动态解析；缺失时无表单、按默认值运行
 const requireDsh = createRequire(import.meta.url)
 let Schema = null
 try {

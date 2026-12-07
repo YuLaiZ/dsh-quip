@@ -24,10 +24,13 @@ This document covers the repository file layout, the three persisted data layers
 | `src/client.js` | **Client plugin**: `conversation.chat.turnTail` renderer, `conversation.input.dock` early session subscription & UI language reporting, grouped `settings.section` UI (host `Switch` / `Menu` / `SegmentedControl` / `SegmentedTabs` / `DisclosureRow` with clean fallbacks, Prompt/Fallback tabs with live length preview), and tiered generation log panel; built-in `zh`/`en` UI strings | Yes |
 | `locale/zh.json` / `locale/en.json` | Plugin marketplace metadata (`meta.title` / `meta.description` / `meta.detail`) | Yes |
 | `cordis.patch.yml` | Bundle patch inserting `{ id: quip, name: '@yulaiz/dsh-quip' }` | Yes |
-| `package.json` | `@yulaiz/dsh-quip` manifest and `dsh.client` injection targets; sole runtime dependency `@deepseek-ai/schemastery` | Yes |
+| `package.json` | `@yulaiz/dsh-quip` manifest, publish config, and `dsh.client` injection targets; zero runtime dependencies, with `@deepseek-ai/schemastery` and `react` declared as optional `peerDependencies` | Yes |
 | `README.md` / `README.en.md` | Bilingual main guides (installation, usage, settings, and marketplace detail pages) | Yes |
 | `CONTRIBUTING.md` / `CONTRIBUTING.en.md` | Bilingual contributing guides (adding new styles, prompt format rules, isolated `dsh web` preview, and PR checklist) | No |
 | `docs/DATA-FORMAT.md` / `docs/DATA-FORMAT.en.md` | Bilingual technical reference (project layout, data formats, and API contract) | Yes |
+| `docs/images/` | Plugin screenshots displayed in the README and marketplace detail view | Yes |
+| `screenshots.json` | Marketplace screenshot manifest listing display images under `docs/images/` | No |
+| `.gitattributes` | GitHub source-archive rules (`export-ignore` for non-runtime files such as `assets/`, `tests/`, and `scripts/`) | No |
 | `icon.png` / `LICENSE` | Plugin icon and MIT license | Yes |
 | `tests/quip-lib.mjs` | Unit tests for `quip-lib` and bilingual styles/language mapping | No |
 | `tests/host-smoke.mjs` | Host integration smoke tests (mock `dsh-session` in temp dir; never touches `$DSH_HOME`) | No |

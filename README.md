@@ -10,11 +10,16 @@ GitHub：<https://github.com/YuLaiZ/dsh-quip>
 
 **大肥鱼碎碎念**（`dsh-quip`）会在 AI 每次交完作业后，用一次独立的模型调用在末尾补上一句大肥鱼的心里话——修完 Bug 甩尾邀功、踩了坑懒洋洋吐槽，给严肃干活添点赛博陪伴感；同时它只在幕后碎碎念，**完全不进主对话上下文**，绝不干扰正经干活。
 
-```
-用户：帮我修一下登录页的滚动条
-……（助手完成回复）……
- │ 三个文件一发改完，本鱼今天这碗白饭算没白吃          ← 大肥鱼碎碎念（不进主上下文）
-```
+![日常对话末尾的大肥鱼碎碎念效果](docs/images/quip-chat.png)
+
+<details>
+<summary>更多对话效果截图（技术答疑 / 代码检索）</summary>
+
+![技术答疑末尾的大肥鱼碎碎念效果](docs/images/quip-qa.png)
+
+![代码搜索末尾的大肥鱼碎碎念效果](docs/images/quip-code-search.png)
+
+</details>
 
 ---
 
@@ -45,10 +50,10 @@ GitHub：<https://github.com/YuLaiZ/dsh-quip>
 在 DSH 插件页点击 **「添加插件 → 安装第三方插件」**，输入：
 
 ```
-github:YuLaiZ/dsh-quip
+@yulaiz/dsh-quip
 ```
 
-安装后点击 **「立即启用」**，按界面提示重启即可。暂未发布到 npm（发布后可通过 `@yulaiz/dsh-quip` 安装）。
+安装后点击 **「立即启用」**，按界面提示重启即可。也可以直接从 GitHub 源码安装（`github:YuLaiZ/dsh-quip`）。
 
 > Web 版与桌面版各自独立安装，profile 互不相通。
 
@@ -70,6 +75,15 @@ github:YuLaiZ/dsh-quip
 ### 设置页
 
 在 DSH 设置中打开 **大肥鱼碎碎念** 页面，所有配置项均支持热更新，点「保存」即时生效；「恢复默认」只重置草稿，需再点保存生效：
+
+<details>
+<summary>预览设置页截图（人设与表达 / 模型与隐私）</summary>
+
+![设置页：总开关与人设表达](docs/images/settings-persona.png)
+
+![设置页：模型生成与素材隐私](docs/images/settings-model-privacy.png)
+
+</details>
 
 | 配置 | 默认 | 说明 |
 |---|---|---|

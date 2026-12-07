@@ -10,11 +10,16 @@ Coding and planning feeling a little too serious? Invite **Whale-chan** to sit a
 
 After each completed AI turn, **Whale-chan Quips** (`dsh-quip`) spins up an independent model call to drop a one-line aside—bragging after a clean fix, groaning through a gnarly detour, and adding a bit of cyber companionship to the grind. Best of all, it stays strictly backstage and **never enters the main conversation context**.
 
-```
-User: Fix the scrollbar on the login page
-... (assistant finishes replying) ...
- │ Three files fixed in one shot—earned my bowl of rice today.    ← Whale-chan Quip (never enters main context)
-```
+![Whale-chan quip shown at the end of a casual reply (Chinese UI example)](docs/images/quip-chat.png)
+
+<details>
+<summary>More conversation screenshots (technical Q&A / code search)</summary>
+
+![Whale-chan quip shown at the end of a technical Q&A reply (Chinese UI example)](docs/images/quip-qa.png)
+
+![Whale-chan quip shown at the end of a code search reply (Chinese UI example)](docs/images/quip-code-search.png)
+
+</details>
 
 ---
 
@@ -45,10 +50,10 @@ The matcher does not decode or parse input. An unquoted multiword value may be r
 In DSH Settings → Plugins → **Add Plugin → Install Third-Party Plugin**, enter:
 
 ```
-github:YuLaiZ/dsh-quip
+@yulaiz/dsh-quip
 ```
 
-Enable the plugin and restart when prompted. Not yet published to npm (once published, available as `@yulaiz/dsh-quip`).
+Enable the plugin and restart when prompted. You can also install directly from GitHub (`github:YuLaiZ/dsh-quip`).
 
 > Web and Desktop editions maintain separate profiles and plugin installations.
 
@@ -70,6 +75,15 @@ Enable the plugin and restart when prompted. Not yet published to npm (once publ
 ### Settings Page
 
 Open the **Whale-chan Quips** section in DSH Settings. All fields support live updates and apply immediately on **Save**; **Restore defaults** resets only the draft until you save:
+
+<details>
+<summary>Preview settings screenshots (Persona & expression / Model & privacy)</summary>
+
+![Settings page: master switch and persona options (Chinese UI example)](docs/images/settings-persona.png)
+
+![Settings page: model selection and privacy controls (Chinese UI example)](docs/images/settings-model-privacy.png)
+
+</details>
 
 | Field | Default | Description |
 |---|---|---|

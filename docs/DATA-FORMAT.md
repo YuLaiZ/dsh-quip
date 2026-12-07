@@ -24,10 +24,13 @@
 | `src/client.js` | **Client 半边**：`conversation.chat.turnTail` 尾注渲染、`conversation.input.dock` 提前订阅与语言上报、`settings.section` 多卡片分组设置页（宿主 `Switch` / `Menu` / `SegmentedControl` / `SegmentedTabs` / `DisclosureRow` 优先复用、提示词/兜底池 Tab 与长度实时预览）、分层生成记录面板；内置 `zh` / `en` UI 词典 | 是 |
 | `locale/zh.json` / `locale/en.json` | 插件市场元信息（`meta.title` / `meta.description` / `meta.detail`） | 是 |
 | `cordis.patch.yml` | Bundle patch，向 profile 插入 `{ id: quip, name: '@yulaiz/dsh-quip' }` | 是 |
-| `package.json` | `@yulaiz/dsh-quip` 包定义与 `dsh.client` 注入目标；唯一运行时依赖 `@deepseek-ai/schemastery` | 是 |
+| `package.json` | `@yulaiz/dsh-quip` 包定义、发布配置与 `dsh.client` 注入目标；零运行时依赖，`@deepseek-ai/schemastery` 与 `react` 声明为可选 `peerDependencies` | 是 |
 | `README.md` / `README.en.md` | 中英文主文档（安装、使用、设置说明，同时作为插件详情页） | 是 |
 | `CONTRIBUTING.md` / `CONTRIBUTING.en.md` | 中英文贡献指南（新增风格步骤、Markdown 规范、隔离 `dsh web` 预览与 PR 清单） | 否 |
 | `docs/DATA-FORMAT.md` / `docs/DATA-FORMAT.en.md` | 中英文参考文档（文件清单、数据格式与接口契约） | 是 |
+| `docs/images/` | 插件效果截图（供 README 与插件市场详情页展示） | 是 |
+| `screenshots.json` | 插件市场截图清单（声明 `docs/images/` 下的展示图顺序） | 否 |
+| `.gitattributes` | GitHub 源码归档规则（通过 `export-ignore` 排除 `assets/`、`tests/`、`scripts/` 等非运行时文件） | 否 |
 | `icon.png` / `LICENSE` | 插件图标与 MIT 许可证 | 是 |
 | `tests/quip-lib.mjs` | `quip-lib` 与双语风格 / 语言映射单元测试 | 否 |
 | `tests/host-smoke.mjs` | Host 集成冒烟测试（临时目录 mock `dsh-session`，不碰 `$DSH_HOME`） | 否 |

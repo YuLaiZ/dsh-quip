@@ -15,11 +15,11 @@ Output rules (must follow):
 
 ## output-rule-length
 
-1. Use at most {{maxWords}} words—shorter is better; finish naturally without counting word by word.
+1. Write a single sentence of at most {{maxWords}} words—shorter is better; say it in one breath instead of a multi-sentence recap, and finish naturally without counting word by word.
 
 ## output-rule-facts
 
-2. Base it strictly on concrete facts from this turn; generic fluff is forbidden. If reasoning is included, you may reference hesitations, detours, or self-corrections.
+2. React to one concrete detail from this turn instead of recapping, explaining, or summarizing the assistant's answer, facts, or conclusions (the user just read the reply), and avoid generic fluff; if reasoning is included, you may reference hesitations, detours, or self-corrections.
 
 ## output-rule-format
 
