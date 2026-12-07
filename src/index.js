@@ -50,13 +50,16 @@ import {
   resolveOutputLanguage,
 } from './styles.js'
 import {
+  INTERRUPTED_CONTEXT_MAX_EXTRA_TURNS,
   RECENT_CONTEXT_TURNS,
   extractRecentTurnSummaries,
   foldEvent,
   freshTurnMaterial,
+  isInterruptedReason,
   materialWorthQuip,
   renderMaterial,
   renderRecentContext,
+  selectInterruptedContext,
   summarizeTurnMaterial,
 } from './quip-lib.js'
 
@@ -536,17 +539,19 @@ export function apply(ctx, config) {
   }
 
   /**
-   * 取某会话当前轮次之前的最近 RECENT_CONTEXT_TURNS 条轻量前情摘要。
-   * 仅在 `includeRecentContext` 开启时调用；内存不足且未冷读过时从会话日志补齐一次。
+   * 取某会话当前轮次之前的最近若干条轻量前情摘要（默认 `RECENT_CONTEXT_TURNS` 条）。
+   * 供全局轻量前情与中断轮次承接共用；内存不足且未冷读过时从会话日志补齐一次。
    * 冷读返回前若会话已 dispose（`isAborted()` 为真），直接放弃且不回写缓存，防止内存泄漏。
    * @param {string} sessionId - 会话 id。
    * @param {number} currentTurn - 当前轮次号。
    * @param {() => boolean} [isAborted] - 返回会话是否已在途关闭的探测函数。
+   * @param {number} [limit] - 最多返回的前序轮数。
    * @returns {Promise<Array<ReturnType<typeof summarizeTurnMaterial>>>}
    */
-  async function recentSessionContext(sessionId, currentTurn, isAborted) {
+  async function recentSessionContext(sessionId, currentTurn, isAborted, limit = RECENT_CONTEXT_TURNS) {
     if (!Number.isInteger(currentTurn) || currentTurn <= 0) return []
-    const expected = Math.min(Math.max(0, currentTurn - 1), RECENT_CONTEXT_TURNS)
+    const take = Number.isInteger(limit) && limit > 0 ? limit : RECENT_CONTEXT_TURNS
+    const expected = Math.min(Math.max(0, currentTurn - 1), take)
     const existing = (recentTurnSummaries.get(sessionId) ?? []).filter((item) => item.turn < currentTurn)
     if (expected > 0 && !recentContextHydrated.has(sessionId) && existing.length < expected) {
       const sessionQuery = ctx.get('sessionQuery')
@@ -555,7 +560,7 @@ export function apply(ctx, config) {
           const snapshot = await sessionQuery.readSession(sessionId)
           if (isAborted?.() === true) return []
           const events = Array.isArray(snapshot?.events) ? snapshot.events : []
-          const recovered = extractRecentTurnSummaries(events, currentTurn, RECENT_CONTEXT_TURNS, { redact: true })
+          const recovered = extractRecentTurnSummaries(events, currentTurn, Math.max(RECENT_CONTEXT_TURNS, take), { redact: true })
           recentContextHydrated.add(sessionId)
           if (recovered.length > 0) mergeTurnSummaries(sessionId, recovered, { preferExisting: true })
         } catch (error) {
@@ -567,7 +572,7 @@ export function apply(ctx, config) {
     }
     return (recentTurnSummaries.get(sessionId) ?? [])
       .filter((item) => item.turn < currentTurn)
-      .slice(-RECENT_CONTEXT_TURNS)
+      .slice(-take)
   }
 
   /**
@@ -791,10 +796,23 @@ export function apply(ctx, config) {
       ctx.logger.warn(`${PLUGIN_TAG}: style is "custom" but customPrompt is empty; falling back to "${DEFAULT_STYLE_ID}"`)
     }
     const effectiveStyle = emptyCustomPrompt ? DEFAULT_STYLE_ID : conf.style
-    // 轻量前情（可选，默认关闭）：仅在开启时拉取本会话最近 3 轮的脱敏简短摘要，置于本轮素材之前。
-    const recentSummaries = conf.includeRecentContext
-      ? await recentSessionContext(sessionId, material.turn, isCancelled)
-      : []
+    // 轻量前情：开启全局开关时取本会话最近 3 轮摘要；
+    // 关闭时仅在内存已观察到紧邻上一轮（turn - 1）被中断且未出尾注（!includeInterrupted）时，
+    // 自动带上该中断轮及之前相邻间隔 <= 10 分钟的最多 2 轮摘要（纯重启且开关关闭时不额外读盘）。
+    let recentSummaries = []
+    if (conf.includeRecentContext) {
+      recentSummaries = await recentSessionContext(sessionId, material.turn, isCancelled)
+    } else if (!conf.includeInterrupted && Number.isInteger(material.turn) && material.turn > 0) {
+      const prior = (recentTurnSummaries.get(sessionId) ?? []).filter((item) => item.turn < material.turn)
+      const latest = prior.at(-1)
+      if (latest && latest.turn === material.turn - 1 && isInterruptedReason(latest.endedReason)) {
+        const needed = INTERRUPTED_CONTEXT_MAX_EXTRA_TURNS + 1
+        const candidates = prior.length < needed && material.turn > 1 && !recentContextHydrated.has(sessionId)
+          ? await recentSessionContext(sessionId, material.turn, isCancelled, needed)
+          : prior.slice(-needed)
+        recentSummaries = selectInterruptedContext(candidates)
+      }
+    }
     const recentContextText = recentSummaries.length > 0
       ? renderRecentContext(recentSummaries, { lang: effectiveLang, redact: true })
       : ''
@@ -1204,7 +1222,7 @@ export function apply(ctx, config) {
       done()
       return
     }
-    const interrupted = reason === 'aborted' || reason === 'interrupted'
+    const interrupted = isInterruptedReason(reason)
     if (reason !== 'completed' && !(interrupted && conf.includeInterrupted)) {
       done()
       return
@@ -1261,9 +1279,10 @@ export function apply(ctx, config) {
         if (events[i]?.type === 'turn/start' && events[i]?.data?.turn === turn) { start = i; break }
       }
       if (start < 0) return null
-      // 轮次中途重载补折已读过会话日志：若前情开关开启且尚未冷读，顺手复用同一份 events 预热缓存，避免二次读盘
-      if (currentConfig(config).includeRecentContext && !recentContextHydrated.has(session.id)) {
-        const recovered = extractRecentTurnSummaries(events, turn, RECENT_CONTEXT_TURNS, { redact: true })
+      // 轮次中途重载补折已读过会话日志：复用同一份 events 无条件预热前情缓存（零额外 IO），
+      // 既服务全局轻量前情开关，也保证关闭开关时中途重载仍能承接紧邻中断轮。
+      if (!recentContextHydrated.has(session.id)) {
+        const recovered = extractRecentTurnSummaries(events, turn, Math.max(RECENT_CONTEXT_TURNS, INTERRUPTED_CONTEXT_MAX_EXTRA_TURNS + 1), { redact: true })
         recentContextHydrated.add(session.id)
         if (recovered.length > 0) mergeTurnSummaries(session.id, recovered, { preferExisting: true })
       }

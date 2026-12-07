@@ -472,6 +472,24 @@ function logFixtureOf(id) {
       ],
     }
   }
+  if (id === 'session-abort-rebuild') {
+    const base = Date.now() - 120_000
+    return {
+      events: [
+        { type: 'turn/start', seq: 10, time: base, data: { turn: 1 } },
+        { type: 'user/message', seq: 11, time: base + 100, data: { source: { kind: 'user' }, content: [{ type: 'text', text: '重载前轮1正常' }] } },
+        { type: 'assistant/message', seq: 12, time: base + 1000, data: { turn: 1, step: 1, message: { id: 'ar-1', source: { kind: 'model', provider: 'deepseek', model: 'deepseek-chat' }, content: [{ type: 'text', text: '重载前轮1回复' }] } } },
+        { type: 'turn/end', seq: 13, time: base + 2000, data: { turn: 1, reason: { kind: 'completed' } } },
+        { type: 'turn/start', seq: 20, time: base + 30_000, data: { turn: 2 } },
+        { type: 'user/message', seq: 21, time: base + 30_100, data: { source: { kind: 'user' }, content: [{ type: 'text', text: '重载前轮2被停' }] } },
+        { type: 'assistant/message', seq: 22, time: base + 31_000, data: { turn: 2, step: 1, message: { id: 'ar-2', source: { kind: 'model', provider: 'deepseek', model: 'deepseek-chat' }, content: [{ type: 'text', text: '重载前轮2半截' }] } } },
+        { type: 'turn/end', seq: 23, time: base + 32_000, data: { turn: 2, reason: { kind: 'aborted' } } },
+        { type: 'turn/start', seq: 30, time: base + 60_000, data: { turn: 3 } },
+        { type: 'user/message', seq: 31, time: base + 60_100, data: { source: { kind: 'user' }, content: [{ type: 'text', text: '重载后轮3纠偏' }] } },
+        { type: 'assistant/message', seq: 32, time: base + 61_000, data: { turn: 3, step: 1, message: { id: 'ar-3', source: { kind: 'model', provider: 'deepseek', model: 'deepseek-chat' }, content: [{ type: 'text', text: '重载后轮3回复' }] } } },
+      ],
+    }
+  }
   return {
     events: id === 'session-rebuild' ? rebuildEvents
       : id === 'session-rebuild2' ? rebuildEvents2
@@ -2947,6 +2965,77 @@ const runTurnOn = async (...args) => {
     const rebuildMat = generatedCalls.at(-1).messages[0].content[0].text
     assert.ok(rebuildMat.includes('补折前情轮1用户') && rebuildMat.includes('补折前情轮2用户'), 'rebuild pre-hydrates recent context from the same snapshot')
     disposeSession(sessRebuild)
+
+    // 11. 关闭轻量前情时，紧邻上一轮中断（且未开 includeInterrupted）自动补带该中断轮及之前 <= 10 分钟内最多 2 轮
+    const sessAbortCarry = { id: 'session-abort-carry', header: { origin: null, delegationDepth: 0 } }
+    const savedIncludeInterrupted = config.includeInterrupted
+    const emitTimedTurn = async (sess, turn, tStart, tEnd, userText, assistantText, reason = 'completed') => {
+      emit({ type: 'turn/start', seq: turn * 10, time: tStart, data: { turn } }, sess)
+      emit({ type: 'user/message', seq: turn * 10 + 1, time: tStart + 100, data: { source: { kind: 'user' }, content: [{ type: 'text', text: userText }] } }, sess)
+      emit({
+        type: 'assistant/message', seq: turn * 10 + 2, time: tEnd - 100,
+        data: { turn, step: 1, message: { id: `asst-${sess.id}-${turn}`, source: { kind: 'model', provider: 'deepseek', model: 'deepseek-chat' }, content: [{ type: 'text', text: assistantText }] } },
+      }, sess)
+      emit({ type: 'turn/end', seq: turn * 10 + 3, time: tEnd, data: { turn, reason: { kind: reason } } }, sess)
+      await new Promise((resolve) => setTimeout(resolve, 40))
+    }
+    try {
+      config.includeRecentContext = false
+      config.includeInterrupted = false
+      config.outputLanguage = 'zh'
+      const base = 1_700_100_000_000
+      const min = 60_000
+      await emitTimedTurn(sessAbortCarry, 1, base, base + 5_000, '很早之前轮1用户', '很早之前轮1回复', 'completed')
+      await emitTimedTurn(sessAbortCarry, 2, base + 15 * min, base + 15 * min + 5_000, '十分钟内轮2用户', '十分钟内轮2回复', 'completed')
+      const callsBeforeAbort = generatedCalls.length
+      await emitTimedTurn(sessAbortCarry, 3, base + 18 * min, base + 18 * min + 5_000, '被叫停轮3用户', '被叫停轮3半截回复', 'aborted')
+      assert.equal(generatedCalls.length, callsBeforeAbort, 'aborted turn skips quip when includeInterrupted is false')
+
+      await emitTimedTurn(sessAbortCarry, 4, base + 19 * min, base + 19 * min + 5_000, '纠偏后的轮4用户', '纠偏后的轮4回复', 'completed')
+      const afterAbortMat = generatedCalls.at(-1).messages[0].content[0].text
+      assert.ok(afterAbortMat.startsWith('【最近几轮前情'), 'turn after aborted turn auto-includes prior context')
+      assert.ok(afterAbortMat.includes('十分钟内轮2用户') && afterAbortMat.includes('被叫停轮3用户') && afterAbortMat.includes('结束原因 aborted'),
+        'auto-includes interrupted turn and preceding turn within 10 minutes')
+      assert.ok(!afterAbortMat.includes('很早之前轮1用户'), 'excludes turns beyond 10-minute gap')
+
+      // 下一轮紧邻正常完成轮（Turn 4）时，不再自动带前情
+      await emitTimedTurn(sessAbortCarry, 5, base + 20 * min, base + 20 * min + 5_000, '正常轮5用户', '正常轮5回复', 'completed')
+      const normalMat = generatedCalls.at(-1).messages[0].content[0].text
+      assert.ok(!normalMat.includes('最近几轮前情'), 'normal turn following completed turn omits auto context when toggle is off')
+
+      // 开启 includeInterrupted 后，中断轮本身已出尾注，下一轮不再自动补带
+      config.includeInterrupted = true
+      await emitTimedTurn(sessAbortCarry, 6, base + 21 * min, base + 21 * min + 5_000, '开启中断生成的轮6用户', '轮6半截', 'aborted')
+      await emitTimedTurn(sessAbortCarry, 7, base + 22 * min, base + 22 * min + 5_000, '轮7用户', '轮7回复', 'completed')
+      const afterIncludedAbortMat = generatedCalls.at(-1).messages[0].content[0].text
+      assert.ok(!afterIncludedAbortMat.includes('最近几轮前情'), 'does not auto-carry interrupted context when includeInterrupted is true')
+
+      // 中间夹空轮：Turn 8 中断 -> Turn 9 空轮 -> Turn 10 完成，Turn 10 不把相隔一轮的 Turn 8 当成紧邻中断轮
+      config.includeInterrupted = false
+      await emitTimedTurn(sessAbortCarry, 8, base + 23 * min, base + 23 * min + 5_000, '隔空轮前的轮8中断', '轮8半截', 'aborted')
+      emit({ type: 'turn/start', seq: 90, time: base + 24 * min, data: { turn: 9 } }, sessAbortCarry)
+      emit({ type: 'turn/end', seq: 93, time: base + 24 * min + 1_000, data: { turn: 9, reason: { kind: 'completed' } } }, sessAbortCarry)
+      await new Promise((resolve) => setTimeout(resolve, 40))
+      await emitTimedTurn(sessAbortCarry, 10, base + 25 * min, base + 25 * min + 5_000, '空轮后的轮10', '轮10回复', 'completed')
+      const afterEmptyGapMat = generatedCalls.at(-1).messages[0].content[0].text
+      assert.ok(!afterEmptyGapMat.includes('最近几轮前情'), 'does not treat non-adjacent aborted turn across empty turn as immediate predecessor')
+
+      // 轮次中途重载补折（rebuildMaterialFromLog）在关闭 includeRecentContext 时同样预热并承接紧邻中断轮
+      const sessAbortRebuild = { id: 'session-abort-rebuild', header: { origin: null, delegationDepth: 0 } }
+      await routes.get('/api/quip/v1/quips').handler({ url: `/api/quip/v1/quips?session=${sessAbortRebuild.id}` }, makeRes())
+      const readsBeforeAbortRebuild = sessionQueryReads
+      emit({ type: 'turn/end', seq: 33, time: Date.now(), data: { turn: 3, reason: { kind: 'completed' } } }, sessAbortRebuild)
+      await new Promise((resolve) => setTimeout(resolve, 60))
+      assert.equal(sessionQueryReads, readsBeforeAbortRebuild + 1, 'abort-carry rebuild reuses single readSession')
+      const abortRebuildMat = generatedCalls.at(-1).messages[0].content[0].text
+      assert.ok(abortRebuildMat.includes('重载前轮1正常') && abortRebuildMat.includes('重载前轮2被停') && abortRebuildMat.includes('结束原因 aborted'),
+        'rebuildMaterialFromLog pre-hydrates and carries immediately preceding aborted turn even when includeRecentContext is false')
+      disposeSession(sessAbortRebuild)
+    } finally {
+      if (savedIncludeInterrupted === undefined) delete config.includeInterrupted
+      else config.includeInterrupted = savedIncludeInterrupted
+      disposeSession(sessAbortCarry)
+    }
   } finally {
     if (savedIncludeRecentContext === undefined) delete config.includeRecentContext
     else config.includeRecentContext = savedIncludeRecentContext

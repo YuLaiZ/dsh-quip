@@ -17,8 +17,11 @@ import {
   foldEvent,
   renderMaterial,
   RECENT_CONTEXT_TURNS,
+  INTERRUPTED_CONTEXT_MAX_GAP_MS,
+  isInterruptedReason,
   summarizeTurnMaterial,
   extractRecentTurnSummaries,
+  selectInterruptedContext,
   renderRecentContext,
 } from '../src/quip-lib.js'
 import {
@@ -608,6 +611,92 @@ for (const [lang, presets, neutral] of [['zh', STYLES, NEUTRAL_FALLBACKS], ['en'
   manual.userText = '直接赋值兼容'
   assert.ok(renderMaterial(manual, { lang: 'zh' }).includes('【本轮用户发言】\n直接赋值兼容'),
     'direct userText assignment remains compatible without userMessages')
+}
+
+{
+  // selectInterruptedContext：仅紧邻中断轮触发，必带该轮，向前最多追 2 轮且相邻间隔 <= 10 分钟。
+  const t0 = 1_700_000_000_000
+  const min = 60_000
+  const makeSummary = (turn, startedAt, endedAt, endedReason = 'completed') => ({
+    turn,
+    startedAt,
+    endedAt,
+    userSummary: `用户${turn}`,
+    assistantSummary: `助手${turn}`,
+    toolCalls: 0,
+    durationSec: Math.max(1, Math.round((endedAt - startedAt) / 1000)),
+    endedReason,
+  })
+  assert.equal(isInterruptedReason('aborted'), true)
+  assert.equal(isInterruptedReason('interrupted'), true)
+  assert.equal(isInterruptedReason('completed'), false)
+
+  // 紧邻上一轮未中断 -> 空
+  assert.deepEqual(selectInterruptedContext([makeSummary(1, t0, t0 + 5_000, 'completed')]), [])
+
+  // 4 轮且均在 10 分钟内，第 4 轮中断 -> 只带第 2、3、4 轮（紧邻中断轮 + 最多 2 轮）
+  const dense = [
+    makeSummary(1, t0, t0 + 10_000, 'completed'),
+    makeSummary(2, t0 + 2 * min, t0 + 2 * min + 10_000, 'completed'),
+    makeSummary(3, t0 + 5 * min, t0 + 5 * min + 10_000, 'aborted'),
+    makeSummary(4, t0 + 8 * min, t0 + 8 * min + 10_000, 'interrupted'),
+  ]
+  assert.deepEqual(selectInterruptedContext(dense).map((s) => s.turn), [2, 3, 4],
+    'includes interrupted turn plus at most 2 preceding turns within 10 minutes')
+
+  // 第 2 轮与第 3 轮间隔 > 10 分钟 -> 只带第 3、4 轮，不越过断档带第 2 轮
+  const withGap = [
+    makeSummary(1, t0, t0 + 10_000, 'completed'),
+    makeSummary(2, t0 + 2 * min, t0 + 2 * min + 10_000, 'completed'),
+    makeSummary(3, t0 + 15 * min, t0 + 15 * min + 10_000, 'completed'),
+    makeSummary(4, t0 + 18 * min, t0 + 18 * min + 10_000, 'aborted'),
+  ]
+  assert.deepEqual(selectInterruptedContext(withGap).map((s) => s.turn), [3, 4],
+    'stops looking back when adjacent turn gap exceeds 10 minutes')
+
+  // 紧邻中断轮距上一轮超过 10 分钟 -> 仍必带紧邻中断轮本身
+  const onlyLatest = [
+    makeSummary(1, t0, t0 + 10_000, 'completed'),
+    makeSummary(2, t0 + 20 * min, t0 + 20 * min + 10_000, 'aborted'),
+  ]
+  assert.deepEqual(selectInterruptedContext(onlyLatest).map((s) => s.turn), [2],
+    'always includes the immediately preceding interrupted turn')
+
+  // 恰好 10 分钟边界纳入，超过 1ms 即断开
+  const exactBoundary = [
+    makeSummary(1, t0, t0 + 10_000, 'completed'),
+    makeSummary(2, t0 + 10_000 + INTERRUPTED_CONTEXT_MAX_GAP_MS, t0 + 20_000 + INTERRUPTED_CONTEXT_MAX_GAP_MS, 'aborted'),
+  ]
+  assert.deepEqual(selectInterruptedContext(exactBoundary).map((s) => s.turn), [1, 2],
+    'includes preceding turn when gap equals exactly 10 minutes')
+  const overBoundary = [
+    makeSummary(1, t0, t0 + 10_000, 'completed'),
+    makeSummary(2, t0 + 10_000 + INTERRUPTED_CONTEXT_MAX_GAP_MS + 1, t0 + 20_000 + INTERRUPTED_CONTEXT_MAX_GAP_MS + 1, 'aborted'),
+  ]
+  assert.deepEqual(selectInterruptedContext(overBoundary).map((s) => s.turn), [2],
+    'excludes preceding turn when gap exceeds 10 minutes by 1ms')
+
+  // 时间戳缺失、时钟回拨、maxExtraTurns = 0
+  assert.deepEqual(selectInterruptedContext([makeSummary(1, 0, 0, 'completed'), makeSummary(2, t0, t0 + 5_000, 'aborted')]).map((s) => s.turn), [2],
+    'stops looking back when timestamps are missing')
+  assert.deepEqual(selectInterruptedContext([makeSummary(1, t0 + 60_000, t0 + 70_000, 'completed'), makeSummary(2, t0, t0 + 5_000, 'aborted')]).map((s) => s.turn), [2],
+    'stops looking back on clock rollback (nextStart < prevEnd)')
+  assert.deepEqual(selectInterruptedContext(dense, { maxExtraTurns: 0 }).map((s) => s.turn), [4],
+    'maxExtraTurns=0 returns only the interrupted turn itself')
+
+  // extractRecentTurnSummaries 历史冷恢复：turn/end 缺 time 不应回退 Date.now() 破坏后续间隔计算
+  const coldEvents = [
+    { type: 'turn/start', seq: 1, time: t0, data: { turn: 1 } },
+    { type: 'user/message', seq: 2, time: t0 + 100, data: { source: { kind: 'user' }, content: [{ type: 'text', text: '旧轮1' }] } },
+    { type: 'turn/end', seq: 3, data: { turn: 1, reason: { kind: 'completed' } } },
+    { type: 'turn/start', seq: 4, time: t0 + 2 * min, data: { turn: 2 } },
+    { type: 'user/message', seq: 5, time: t0 + 2 * min + 100, data: { source: { kind: 'user' }, content: [{ type: 'text', text: '旧轮2中断' }] } },
+    { type: 'turn/end', seq: 6, time: t0 + 2 * min + 5_000, data: { turn: 2, reason: { kind: 'aborted' } } },
+  ]
+  const coldExtracted = extractRecentTurnSummaries(coldEvents, 3)
+  assert.equal(coldExtracted[0].endedAt, 0, 'extractRecentTurnSummaries keeps endedAt=0 when turn/end lacks time')
+  assert.deepEqual(selectInterruptedContext(coldExtracted).map((s) => s.turn), [1, 2],
+    'falls back to startedAt when historical turn/end lacks time without Date.now() skew')
 }
 
 console.log('quip-lib unit: ALL OK')

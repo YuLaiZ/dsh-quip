@@ -269,8 +269,17 @@ function stepLabel(step, text, lang = 'zh') {
 
 /** 轻量前情默认最多携带的前序轮数。 */
 export const RECENT_CONTEXT_TURNS = 3
+/** 中断轮次承接时，除紧邻中断轮外最多额外向前追溯的轮数。 */
+export const INTERRUPTED_CONTEXT_MAX_EXTRA_TURNS = 2
+/** 中断轮次承接向前追溯时，相邻两轮允许的最大时间间隔（10 分钟）。 */
+export const INTERRUPTED_CONTEXT_MAX_GAP_MS = 10 * 60_000
 /** 轻量前情每轮用户发言 / 助手回复单行摘要的最大字符数。 */
 const RECENT_SUMMARY_MAX_CHARS = 100
+
+/** 判定轮次结束原因是否属于用户中断/停止。 */
+export function isInterruptedReason(reason) {
+  return reason === 'aborted' || reason === 'interrupted'
+}
 
 /**
  * 压成单行并按 Unicode 码点截断，避免把代理对（emoji）截成半个字符。
@@ -294,7 +303,7 @@ function truncateOneLine(text, maxChars = RECENT_SUMMARY_MAX_CHARS) {
  * 耗时仅在 startedAt 与 endedAt 均有效且 endedAt >= startedAt 时计算，绝不退回 Date.now()。
  * @param {ReturnType<freshTurnMaterial>} material - 已折叠的轮次素材。
  * @param {{ redact?: boolean }} [options] - 脱敏开关（默认开）。
- * @returns {{ turn: number, userSummary: string, assistantSummary: string, toolCalls: number, durationSec: number, endedReason: string }}
+ * @returns {{ turn: number, startedAt: number, endedAt: number, userSummary: string, assistantSummary: string, toolCalls: number, durationSec: number, endedReason: string }}
  */
 export function summarizeTurnMaterial(material, options = {}) {
   const clean = options.redact === false
@@ -315,12 +324,49 @@ export function summarizeTurnMaterial(material, options = {}) {
   }
   return {
     turn: material.turn,
+    startedAt: Number.isFinite(material.startedAt) && material.startedAt > 0 ? material.startedAt : 0,
+    endedAt: Number.isFinite(material.endedAt) && material.endedAt > 0 ? material.endedAt : 0,
     userSummary: truncateOneLine(clean(material.userText)),
     assistantSummary: truncateOneLine(clean(lastStep)),
     toolCalls: Number.isFinite(material.toolCalls) ? material.toolCalls : 0,
     durationSec,
     endedReason: material.endedReason || 'completed',
   }
+}
+
+/**
+ * 在未开启全局轻量前情时，筛选中断承接所需的历史摘要：
+ * 仅当紧邻上一轮是中断轮（aborted / interrupted）时触发，必带该中断轮；
+ * 再向前最多追溯 `maxExtraTurns` 轮（默认 2 轮），相邻两轮间隔 `<= maxGapMs`（默认 10 分钟）则一并纳入，否则停止。
+ * @param {ReadonlyArray<ReturnType<summarizeTurnMaterial>>} summaries - 按 turn 升序排列的前序轮次摘要。
+ * @param {{ maxExtraTurns?: number, maxGapMs?: number }} [options]
+ * @returns {Array<ReturnType<summarizeTurnMaterial>>}
+ */
+export function selectInterruptedContext(summaries, options = {}) {
+  if (!Array.isArray(summaries) || summaries.length === 0) return []
+  const last = summaries[summaries.length - 1]
+  if (!last || !isInterruptedReason(last.endedReason)) return []
+  const maxExtraTurns = Number.isInteger(options.maxExtraTurns) && options.maxExtraTurns >= 0
+    ? options.maxExtraTurns
+    : INTERRUPTED_CONTEXT_MAX_EXTRA_TURNS
+  const maxGapMs = Number.isFinite(options.maxGapMs) && options.maxGapMs >= 0
+    ? options.maxGapMs
+    : INTERRUPTED_CONTEXT_MAX_GAP_MS
+  const selected = [last]
+  for (let i = summaries.length - 2; i >= 0 && selected.length <= maxExtraTurns; i--) {
+    const prev = summaries[i]
+    const next = selected[0]
+    if (!prev || !next) break
+    const prevEnd = Number.isFinite(prev.endedAt) && prev.endedAt > 0
+      ? prev.endedAt
+      : (Number.isFinite(prev.startedAt) && prev.startedAt > 0 ? prev.startedAt : 0)
+    const nextStart = Number.isFinite(next.startedAt) && next.startedAt > 0
+      ? next.startedAt
+      : (Number.isFinite(next.endedAt) && next.endedAt > 0 ? next.endedAt : 0)
+    if (prevEnd <= 0 || nextStart <= 0 || nextStart < prevEnd || (nextStart - prevEnd) > maxGapMs) break
+    selected.unshift(prev)
+  }
+  return selected
 }
 
 /**
@@ -362,7 +408,12 @@ export function extractRecentTurnSummaries(events, beforeTurn, limit = RECENT_CO
     }
     if (current === null) continue
     foldEvent(current, event, { redact })
-    if (event.type === 'turn/end') flush()
+    if (event.type === 'turn/end') {
+      // 历史冷恢复时 turn/end 若缺少时间戳，不沿用 foldEvent 对实时轮次的 Date.now() 兜底，
+      // 避免把历史轮次标成当前时刻、破坏相邻轮间隔与耗时计算。
+      if (typeof event.time !== 'number') current.endedAt = 0
+      flush()
+    }
   }
   flush()
   return summaries.length > limit ? summaries.slice(-limit) : summaries
