@@ -249,7 +249,7 @@ export function materialWorthQuip(material) {
 
 const MATERIAL_INSTRUCTIONS = Object.values(COMMON_PROMPTS).flatMap((prompts) =>
   [prompts['material-closing'], prompts['recent-quips-preamble']])
-const MATERIAL_HEADING = /^(?:【(?:本轮(?:用户发言|助手回复|工具使用|耗时|助手思考过程)|最近几轮前情|中途补充)[】（]|\[(?:User message|Mid-turn follow-up|Assistant repl(?:y|ies)|Tools used|Turn duration|Assistant reasoning|Recent turn context)(?:\]| \()|-\s+(?:第\s+\d+\s*轮|Turn\s+\d+\b))/
+const MATERIAL_HEADING = /^(?:【(?:本轮(?:用户发言|助手回复|工具使用|耗时|体量|助手思考过程)|最近几轮前情|中途补充)[】（]|\[(?:User message|Mid-turn follow-up|Assistant repl(?:y|ies)|Tools used|Turn duration|Turn scale|Assistant reasoning|Recent turn context)(?:\]| \()|-\s+(?:第\s+\d+\s*轮|Turn\s+\d+\b))/
 
 /** 引用正文中与素材标题、前情条目或固定指令同形的行。 */
 function quoteMaterialHeadings(text) {
@@ -476,8 +476,40 @@ function renderUserMessages(material, lang = 'zh') {
   return quoteMaterialHeadings(material.userText)
 }
 
+/** 触发长任务定性提示的时长（秒）与步骤数阈值；普通短轮次不输出。 */
+export const LONG_TURN_DURATION_SEC = 600
+export const VERY_LONG_TURN_DURATION_SEC = 3600
+export const LONG_TURN_STEPS = 15
+
 /**
- * 把素材渲染成给生成模型的用户消息正文。正文不截断，引用可能与素材标题撞车的行。
+ * 为耗时较久或多步骤的长任务生成定性体量提示（不暴露原始秒数与工具计次），
+ * 让包括隐藏了遥测数据的风格也能感知全局规模、避免只抠收尾细节。
+ * 仅使用已落盘的 startedAt/endedAt，绝不退回 Date.now()。
+ */
+export function renderTurnScaleHint(material, lang = 'zh') {
+  if (!material || typeof material !== 'object') return ''
+  const startedAt = Number.isFinite(material.startedAt) && material.startedAt > 0 ? material.startedAt : 0
+  const endedAt = Number.isFinite(material.endedAt) && material.endedAt > 0 ? material.endedAt : 0
+  const durationSec = startedAt > 0 && endedAt >= startedAt
+    ? Math.round((endedAt - startedAt) / 1000)
+    : 0
+  const steps = Number.isFinite(material.steps) ? material.steps : 0
+  if (durationSec >= VERY_LONG_TURN_DURATION_SEC) {
+    return lang === 'en'
+      ? '[Turn scale] This was a long-running task spanning over an hour—focus on the overall wrap-up, main outcome, or biggest hurdle rather than minor last-step cleanup details.'
+      : '【本轮体量】这是一轮跨度超过一小时的长任务，请侧重全局收工感、核心成果或最大难点，不要只抠最后收尾时的局部小细节。'
+  }
+  if (durationSec >= LONG_TURN_DURATION_SEC || steps >= LONG_TURN_STEPS) {
+    return lang === 'en'
+      ? '[Turn scale] This was a substantial task—focus on the overall wrap-up, main outcome, or key hurdle rather than minor last-step cleanup details.'
+      : '【本轮体量】这是一轮体量较大的任务，请侧重全局收工感、核心成果或主要难点，不要只抠最后收尾时的局部小细节。'
+  }
+  return ''
+}
+
+/**
+ * 把素材渲染成给生成模型的用户消息正文。正文不截断，引用可能与素材标题撞车的行；
+ * 达到长任务阈值时的定性体量提示（【本轮体量】）不受 includeDurationAndTools 开关影响。
  * @param {ReturnType<freshTurnMaterial>} material - 折叠后的素材。
  * @param {{ includeReasoning?: boolean, includeDurationAndTools?: boolean, recentContext?: string, appendix?: string, lang?: 'zh' | 'en' }} [options] - includeReasoning：是否带上
  *   思考过程（首尾两条全文）；includeDurationAndTools：是否带本轮工具与耗时（默认带）；recentContext：可选的轻量前情段落（放在本轮素材之前）；appendix：附加在思考过程之后、
@@ -505,13 +537,15 @@ export function renderMaterial(material, options = {}) {
       const seconds = material.startedAt > 0 ? Math.max(1, Math.round((endedAt - material.startedAt) / 1000)) : 0
       lines.push(`[Turn duration] ~${seconds}s, ${material.steps} model step(s), end reason: ${material.endedReason || 'completed'}`)
     }
+    const scaleHintEn = renderTurnScaleHint(material, 'en')
+    if (scaleHintEn !== '') lines.push(scaleHintEn)
     if (options.includeReasoning !== false) {
       const first = material.firstReasoning
       const last = material.lastReasoning
       const body = first === null
         ? '(no reasoning in this turn)'
         : (first === last ? stepLabel(first.step, first.text, 'en') : `${stepLabel(first.step, first.text, 'en')}\n${stepLabel(last.step, last.text, 'en')}`)
-      lines.push(`[Assistant reasoning (internal hesitations, detours, and self-corrections; available as reference)]\n${body}`)
+      lines.push(`[Assistant reasoning (the user may not have expanded this; if referencing a detour or hesitation, make it self-explanatory)]\n${body}`)
     }
     if (typeof options.appendix === 'string' && options.appendix !== '') {
       lines.push(options.appendix)
@@ -534,13 +568,15 @@ export function renderMaterial(material, options = {}) {
     const seconds = material.startedAt > 0 ? Math.max(1, Math.round((endedAt - material.startedAt) / 1000)) : 0
     lines.push(`【本轮耗时】约 ${seconds} 秒，${material.steps} 次模型步骤，结束原因 ${material.endedReason || 'completed'}`)
   }
+  const scaleHintZh = renderTurnScaleHint(material, 'zh')
+  if (scaleHintZh !== '') lines.push(scaleHintZh)
   if (options.includeReasoning !== false) {
     const first = material.firstReasoning
     const last = material.lastReasoning
     const body = first === null
       ? '（本轮无思考过程）'
       : (first === last ? stepLabel(first.step, first.text, 'zh') : `${stepLabel(first.step, first.text, 'zh')}\n${stepLabel(last.step, last.text, 'zh')}`)
-    lines.push(`【本轮助手思考过程（模型内心的犹豫、绕路与自我纠正；可作为素材引用）】\n${body}`)
+    lines.push(`【本轮助手思考过程（用户可能未展开查看；若引用其中绕路或纠结，须说清楚让没看过程也能听懂）】\n${body}`)
   }
   if (typeof options.appendix === 'string' && options.appendix !== '') {
     lines.push(options.appendix)

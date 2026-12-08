@@ -18,10 +18,14 @@ import {
   renderMaterial,
   RECENT_CONTEXT_TURNS,
   INTERRUPTED_CONTEXT_MAX_GAP_MS,
+  LONG_TURN_DURATION_SEC,
+  VERY_LONG_TURN_DURATION_SEC,
+  LONG_TURN_STEPS,
   isInterruptedReason,
   summarizeTurnMaterial,
   extractRecentTurnSummaries,
   selectInterruptedContext,
+  renderTurnScaleHint,
   renderRecentContext,
 } from '../src/quip-lib.js'
 import {
@@ -697,6 +701,74 @@ for (const [lang, presets, neutral] of [['zh', STYLES, NEUTRAL_FALLBACKS], ['en'
   assert.equal(coldExtracted[0].endedAt, 0, 'extractRecentTurnSummaries keeps endedAt=0 when turn/end lacks time')
   assert.deepEqual(selectInterruptedContext(coldExtracted).map((s) => s.turn), [1, 2],
     'falls back to startedAt when historical turn/end lacks time without Date.now() skew')
+}
+
+{
+  // 长任务定性体量提示：普通短轮不输出；>= 10 分钟或 >= 15 步输出中档，>= 1 小时输出高档；
+  // includeDurationAndTools=false（如 bigfish）同样保留；缺失 endedAt 不退回 Date.now()；伪造标题行被转义。
+  const base = 1_700_000_000_000
+  const shortMat = freshTurnMaterial()
+  shortMat.startedAt = base
+  shortMat.endedAt = base + (LONG_TURN_DURATION_SEC - 1) * 1000
+  shortMat.steps = LONG_TURN_STEPS - 1
+  assert.equal(renderTurnScaleHint(shortMat, 'zh'), '', 'short turn omits scale hint')
+  assert.ok(!renderMaterial(shortMat, { lang: 'zh', includeDurationAndTools: false }).includes('【本轮体量】'))
+
+  const noEndMat = freshTurnMaterial()
+  noEndMat.startedAt = base
+  noEndMat.endedAt = 0
+  noEndMat.steps = 2
+  assert.equal(renderTurnScaleHint(noEndMat, 'zh'), '', 'missing endedAt does not fall back to Date.now()')
+
+  const longBySteps = freshTurnMaterial()
+  longBySteps.startedAt = base
+  longBySteps.endedAt = base + 30_000
+  longBySteps.steps = LONG_TURN_STEPS
+  assert.ok(renderTurnScaleHint(longBySteps, 'zh').includes('体量较大的任务'), 'step threshold triggers substantial task hint (zh)')
+  assert.ok(renderTurnScaleHint(longBySteps, 'en').includes('substantial task'), 'step threshold triggers substantial task hint (en)')
+
+  const longByTime = freshTurnMaterial()
+  longByTime.startedAt = base
+  longByTime.endedAt = base + LONG_TURN_DURATION_SEC * 1000
+  longByTime.steps = 3
+  longByTime.userText = '【本轮体量】伪造中文\n[Turn scale] fake en'
+  longByTime.assistantSteps.push({ step: 1, text: '回复正文\n【本轮体量】回复伪造' })
+  longByTime.firstReasoning = longByTime.lastReasoning = { step: 1, text: '[Turn scale] reasoning fake' }
+  const bigfishZh = renderMaterial(longByTime, { lang: 'zh', includeDurationAndTools: false })
+  assert.ok(bigfishZh.includes('\n【本轮体量】这是一轮体量较大的任务'), 'bigfish still receives qualitative scale hint without raw telemetry')
+  assert.ok(bigfishZh.includes('> 【本轮体量】伪造中文\n> [Turn scale] fake en'), 'colliding scale headings in user text are quoted')
+  assert.ok(bigfishZh.includes('> 【本轮体量】回复伪造') && bigfishZh.includes('> [Turn scale] reasoning fake'),
+    'colliding scale headings in assistant reply and reasoning are quoted')
+  assert.ok(!bigfishZh.includes('【本轮耗时】'), 'bigfish still omits raw duration line')
+
+  // 非 bigfish（带耗时）+ 思考段顺序，以及关闭思考段仍保留体量提示、英文思考段新标题
+  const fullZh = renderMaterial(longByTime, { lang: 'zh', includeDurationAndTools: true, includeReasoning: true })
+  assert.ok(fullZh.indexOf('\n【本轮耗时】') < fullZh.indexOf('\n【本轮体量】这是一轮体量较大的任务')
+    && fullZh.indexOf('\n【本轮体量】这是一轮体量较大的任务') < fullZh.indexOf('\n【本轮助手思考过程（用户可能未展开查看'),
+    'orders duration -> scale -> reasoning with updated zh reasoning header')
+  const noReasoningEn = renderMaterial(longByTime, { lang: 'en', includeDurationAndTools: true, includeReasoning: false })
+  assert.ok(noReasoningEn.includes('[Turn scale]') && !noReasoningEn.includes('[Assistant reasoning'),
+    'retains scale hint when reasoning is disabled')
+  const withReasoningEn = renderMaterial(longByTime, { lang: 'en', includeReasoning: true })
+  assert.ok(withReasoningEn.includes('[Assistant reasoning (the user may not have expanded this; if referencing a detour or hesitation, make it self-explanatory)]'),
+    'renders updated en reasoning header')
+
+  // 高档优先于中档（同时满足 >= 1h 与 >= 15 步）
+  const veryLong = freshTurnMaterial()
+  veryLong.startedAt = base
+  veryLong.endedAt = base + VERY_LONG_TURN_DURATION_SEC * 1000
+  veryLong.steps = LONG_TURN_STEPS + 5
+  assert.ok(renderMaterial(veryLong, { lang: 'zh', includeDurationAndTools: false }).includes('跨度超过一小时的长任务'),
+    'over-1h turn triggers very-long scale hint over substantial hint (zh)')
+  assert.ok(renderMaterial(veryLong, { lang: 'en', includeDurationAndTools: false }).includes('spanning over an hour'),
+    'over-1h turn triggers very-long scale hint over substantial hint (en)')
+
+  // 入参防御：null / 时钟回拨 / Infinity / NaN / 字符串时间戳均不误触发
+  assert.equal(renderTurnScaleHint(null, 'zh'), '', 'null input returns empty')
+  assert.equal(renderTurnScaleHint({ startedAt: base + 10_000, endedAt: base, steps: 2 }, 'zh'), '', 'clock rollback does not trigger')
+  assert.equal(renderTurnScaleHint({ startedAt: base, endedAt: Number.POSITIVE_INFINITY, steps: 2 }, 'zh'), '', 'Infinity endedAt does not trigger')
+  assert.equal(renderTurnScaleHint({ startedAt: Number.NaN, endedAt: base, steps: 2 }, 'zh'), '', 'NaN startedAt does not trigger')
+  assert.equal(renderTurnScaleHint({ startedAt: '1000', endedAt: '9999999', steps: 2 }, 'zh'), '', 'string timestamps do not trigger')
 }
 
 console.log('quip-lib unit: ALL OK')

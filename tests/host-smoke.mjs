@@ -1592,7 +1592,7 @@ await wait(500) // > QUIP_TIMEOUT_MS(150) + 余量
   const R2 = '第二步的思考：也可能是容器高度。'
   const R3 = '第三步的思考：回归应该没问题。'
   const R4 = '第四步的思考：这里写一段超过八百字的思考，' + '继续想。'.repeat(210) + '第四步思考结尾标记'
-  const REASONING_SECTION = '【本轮助手思考过程（模型内心的犹豫、绕路与自我纠正；可作为素材引用）】'
+  const REASONING_SECTION = '【本轮助手思考过程（用户可能未展开查看；若引用其中绕路或纠结，须说清楚让没看过程也能听懂）】'
   const TOOLS_LINE = '【本轮工具使用】共 5 次：read×2、edit×1、bash×2'
   const REPLY_4STEPS = '【本轮助手回复】\n第 1 步：' + S1 + '\n第 2 步：' + S2 + '\n第 3 步：' + S3 + '\n第 4 步：' + S4
   let seq = 200
@@ -1687,6 +1687,7 @@ await wait(500) // > QUIP_TIMEOUT_MS(150) + 余量
   const expectedReply = Array.from({ length: 120 }, (_, i) => `第 ${i + 1} 步：第${i + 1}步正文内容，这一步做了事情。`).join('\n')
   assert.ok(material64.includes('【本轮助手回复】\n' + expectedReply), '64: all 120 steps verbatim and in order')
   assert.ok(material64.includes('共 120 次：read×120'), '64: 120 same-name calls counted, no cap')
+  assert.ok(material64.includes('【本轮体量】这是一轮体量较大的任务'), '64: 120-step turn emits qualitative scale hint')
   assert.ok(material64.length > 120 * 20, '64: a 120-step material is far larger than the old caps allowed')
   const t64 = await fullTraceOf(64)
   assert.ok(t64, '64: traced')
