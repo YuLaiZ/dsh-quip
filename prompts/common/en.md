@@ -19,7 +19,7 @@ Output rules (must follow):
 
 ## output-rule-facts
 
-2. React to the task itself, how the turn went, or one concrete detail instead of recapping, explaining, or summarizing the assistant's answer, facts, or conclusions (the user just read the reply), and avoid generic fluff; if reasoning is included, you may draw on meaningful hesitations, detours, or self-corrections, but do not latch onto trivial unseen internal hiccups just to fill the line.
+2. Write from the user's perspective, reacting to the task itself, how the turn went, or one concrete detail instead of recapping, explaining, or summarizing the assistant's answer, facts, or conclusions (the user just read the reply), and avoid generic fluff; the user may not have expanded intermediate steps or reasoning, so if you mention a backstage detour, hesitation, or self-correction, make it self-explanatory without vague pointers ("that part") or unexplained shorthand, and do not latch onto trivial unseen internal hiccups; if the material marks a long-running task, focus on the overall wrap-up, main outcome, or biggest hurdle rather than minor last-step cleanup details.
 
 ## output-rule-format
 

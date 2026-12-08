@@ -649,7 +649,7 @@ assert.ok(generatedCalls[0].messages[0].content[0].text.includes('帮我修一�
 // 思考过程进素材：模型内心的犹豫与绕路是自评最贴切的依据
 assert.ok(generatedCalls[0].messages[0].content[0].text.includes('也可能是容器高度'), 'material carries reasoning')
 assert.ok(generatedCalls[0].messages[0].content[0].text.includes('思考过程'), 'reasoning section is labelled')
-assert.ok(generatedCalls[0].system.includes('思考过程'), 'system prompt points at the reasoning')
+assert.ok(generatedCalls[0].system.includes('中间过程或思考'), 'system prompt points at the reasoning')
 assert.equal(generatedCalls[0].provider, 'deepseek', 'auto resolves first provider')
 assert.equal(generatedCalls[0].sessionId, 'session-test-1')
 // 辅助调用的分类必须显式传出；请求层**不设 maxTokens**（长度只靠系统提示约束，
