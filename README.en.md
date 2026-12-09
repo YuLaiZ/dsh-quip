@@ -2,7 +2,7 @@
 
 # <img src="icon.png" alt="" width="48" height="48" align="absmiddle"> Whale-chan Quips · dsh-quip
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](./LICENSE)
+[![Awesome DSH Plugin](https://awesome-dsh-plugin.com/badge.svg)](https://awesome-dsh-plugin.com/p/YuLaiZ/dsh-quip/) [![dshfind](https://dshfind.com/api/badge/YuLaiZ/dsh-quip?lang=en)](https://dshfind.com/en/plugins/YuLaiZ/dsh-quip?ref=badge) [![npm version](https://img.shields.io/npm/v/@yulaiz/dsh-quip)](https://www.npmjs.com/package/@yulaiz/dsh-quip) [![npm downloads](https://img.shields.io/npm/dm/@yulaiz/dsh-quip)](https://www.npmjs.com/package/@yulaiz/dsh-quip) [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](./LICENSE)
 
 GitHub: <https://github.com/YuLaiZ/dsh-quip>
 

@@ -1,7 +1,7 @@
 {
   "name": "@yulaiz/dsh-quip",
   "version": "0.1.0",
-  "description": "Whale-chan Quips for DeepSeek Harness: invites Whale-chan to drop a one-line backstage aside after every AI reply without nibbling on your main context. / 大肥鱼碎碎念（DeepSeek Harness 插件）：每轮 AI 交完作业后，让爱干饭又爱摸鱼的大肥鱼在末尾补一句心里话，绝不偷吃主对话上下文。",
+  "description": "大肥鱼碎碎念（DeepSeek Harness 插件）：每轮 AI 交完作业后，让爱干饭又爱摸鱼的大肥鱼在末尾补一句心里话，绝不偷吃主对话上下文。 / Whale-chan Quips for DeepSeek Harness: invites Whale-chan to drop a one-line backstage aside after every AI reply without nibbling on your main context.",
   "keywords": [
     "deepseek-harness",
     "dsh",
