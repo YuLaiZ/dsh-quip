@@ -948,7 +948,6 @@ export function apply(ctx, config) {
         recordCancellation()
       } else if (route !== null) {
         try {
-          const streamStartedAt = Date.now()
           const result = await collectStreamResult(ctx.llm.stream({
             provider: route.provider,
             model: route.model,
@@ -964,17 +963,15 @@ export function apply(ctx, config) {
             temperature: conf.temperature,
             signal: controller.signal,
             sessionId,
-          }), controller.signal)
-          // 流内的耗时相对流发起时刻；换算成相对 trace.ts（发起时刻），各项才能直接对照
-          const streamOffsetMs = streamStartedAt - startedAt
-          const relative = (ms) => (ms === null ? null : streamOffsetMs + ms)
+          }), controller.signal, startedAt)
+          // 直接以 trace.ts（startedAt）为单点基准统计流内耗时，避免两次 Date.now() 采样漂移
           trace.usage = snapshotJsonValue(result.usage)
           trace.rawText = result.rawText
           trace.reasoningText = result.reasoningText
           trace.chunks = result.chunks
-          trace.timing.firstChunkMs = relative(result.timing.firstChunkMs)
-          trace.timing.firstTextMs = relative(result.timing.firstTextMs)
-          trace.timing.streamMs = relative(result.timing.streamMs)
+          trace.timing.firstChunkMs = result.timing.firstChunkMs
+          trace.timing.firstTextMs = result.timing.firstTextMs
+          trace.timing.streamMs = result.timing.streamMs
           trace.finishKind = result.finishKind
           trace.failure = snapshotJsonValue(result.failure)
           trace.replayState = snapshotJsonValue(result.replayState)

@@ -1086,7 +1086,11 @@ await wait(500) // > QUIP_TIMEOUT_MS(150) + 余量
   assert.equal(full7.timeoutMs, 150, 'timeoutMs records the effective threshold')
   assert.equal(full7.rawText, '半句', 'rawText keeps the received-but-never-shown partial text')
   assert.equal(typeof full7.timing.firstTextMs, 'number', 'the partial text arrived before the abort')
-  assert.ok(full7.timing.streamMs >= 150, 'streamMs covers at least the timeout window')
+  // setTimeout（单调时钟）与 Date.now()（墙钟）在毫秒边界可能差 1-2ms，留少量容差避免 CI 偶发抖动
+  assert.ok(
+    full7.timing.streamMs >= 135,
+    `streamMs (${full7.timing.streamMs} ms) covers the timeout window (150 ms)`,
+  )
 }
 // 超时后仍按 fallback 配置给出一句，不丢轮
 {

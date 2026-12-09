@@ -107,6 +107,7 @@ export function failureSummaryOf(failure) {
  * 本函数不抛出：迭代本身抛出时，已收到的文本、用量与耗时照常返回，异常放在 `thrown`。
  * @param {AsyncIterable<Record<string, unknown>>} stream - `ctx.llm.stream` 返回的 chunk 流。
  * @param {AbortSignal | undefined} signal - 插件自己的超时信号。
+ * @param {number} [startedAt] - 耗时统计基准时间戳（毫秒），默认取调用当下 `Date.now()`。
  * @returns {Promise<{
  *   rawText: string, reasoningText: string, usage: Record<string, number> | null,
  *   finishKind: string | null, failure: Record<string, unknown> | null, replayState: unknown,
@@ -114,8 +115,7 @@ export function failureSummaryOf(failure) {
  *   timing: { firstChunkMs: number | null, firstTextMs: number | null, streamMs: number },
  * }>}
  */
-export async function collectStreamResult(stream, signal) {
-  const startedAt = Date.now()
+export async function collectStreamResult(stream, signal, startedAt = Date.now()) {
   let rawText = ''
   let reasoningText = ''
   let usage = null
