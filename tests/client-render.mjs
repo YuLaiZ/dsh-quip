@@ -519,6 +519,10 @@ assert.notEqual(tailEntry.options.id, settingsEntry.options.id, 'tail and settin
     'narrow panels narrow the time column to HH:mm by hiding only the date part')
   assert.match(sectionCss, /@container \(max-width: 640px\)\{[^{}]*\.qp-gen-file\{display:none/)
   assert.match(sectionCss, /\.qp-gen-row\[aria-expanded="true"\] \.qp-gen-row-chevron\{transform:rotate\(180deg\)/)
+  // 警告色与插件管理页：0.3 宿主换了 warn token 名（旧名作回退），插件管理页自带标题时隐藏自绘头部
+  assert.ok(sectionCss.includes('--dsw-alias-state-warn-primary'), 'outcome badge color prefers the renamed host warn token')
+  assert.ok(sectionCss.includes('--dsw-alias-state-warn-tertiary'), 'outcome badge background prefers the renamed host warn fill token')
+  assert.ok(sectionCss.includes('[data-plugin-config] .qp-settings-heading{display:none}'), 'embedded plugin pages hide the duplicate self-drawn heading')
 
   // 控件态：风格下拉 + 风格标签
   assert.ok(html.includes('qp-select'), 'selects rendered')
@@ -703,6 +707,270 @@ assert.notEqual(tailEntry.options.id, settingsEntry.options.id, 'tail and settin
     else Object.defineProperty(globalThis.navigator, 'clipboard', previousClipboard)
   }
   await actFn(async () => root.unmount())
+}
+
+// ---- 「打开记录文件夹」的宿主入口：0.3+ 的 remote.desktopFiles 与 0.2.x 的 remote.session ----
+/** 以自定义 remote 应用插件，返回局部注册表里的设置卡组件（不污染全局 mockCtx 的注册表）。 */
+const applySettingsWith = (remote, injectCalls = null, ctxExtras = null) => {
+  const registeredLocal = new Map()
+  let slotName = ''
+  const ctx = {
+    effect(setup) { const dispose = setup?.(); return () => dispose?.() },
+    on() {},
+    remote,
+    ...(injectCalls === null ? {} : { inject(deps, callback) { injectCalls.push({ deps, callback }) } }),
+    slots: {
+      inject(name, callback) { slotName = name; callback() },
+      register(options, component) { registeredLocal.set(`${slotName}:${options.id}`, { options, component }) },
+    },
+    ...(ctxExtras === null ? {} : ctxExtras),
+  }
+  moduleExports.apply(ctx)
+  const settings = registeredLocal.get('settings.section:dsh-quip-settings')?.component
+  assert.ok(settings !== undefined, 'settings component registered on the custom remote')
+  return settings
+}
+/** 渲染设置卡并展开生成记录面板，返回容器、root 与「打开记录文件夹」按钮的查找器。 */
+const openGenLog = async (settings) => {
+  const container = document.createElement('div')
+  document.body.appendChild(container)
+  const root = createRoot(container)
+  await actFn(async () => { root.render(React.createElement(settings, {})) })
+  await settle()
+  const toggle = container.querySelector('.qp-gen-head[role="button"]')
+  assert.ok(toggle !== null, 'generation toggle row exists on the custom remote')
+  await actFn(async () => { toggle.dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true })) })
+  await settle(2)
+  const findOpenBtn = () => [...container.querySelectorAll('.qp-gen-head-actions .qp-btn')]
+    .find((b) => /打开记录文件夹|已打开|无法打开文件夹/.test(b.textContent))
+  return { container, root, findOpenBtn }
+}
+
+// ---- 0.3+ 的 remote.desktopFiles：没有 session 回退能力时也照常打开记录目录 ----
+{
+  const desktopOpenCalls = []
+  const settings = applySettingsWith({
+    desktopFiles: {
+      canOpen: async () => ({ ok: true, value: true }),
+      open: async (request) => { desktopOpenCalls.push(request); return { ok: true, value: { opened: true } } },
+    },
+    session: {},
+  })
+  const { container, root, findOpenBtn } = await openGenLog(settings)
+  try {
+    const openBtn = findOpenBtn()
+    assert.ok(openBtn !== undefined, 'open-folder button rendered on the desktopFiles path')
+    assert.equal(openBtn.disabled, false, 'desktopFiles.canOpen ok enables the button without any session fallback')
+    await actFn(async () => { openBtn.dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true })) })
+    await settle(2)
+    assert.deepEqual(desktopOpenCalls, [{ path: '/mock/quip/generations' }], 'desktopFiles.open receives the records dir')
+    assert.match(findOpenBtn().textContent, /已打开/, 'the button settles into the opened state')
+  } finally {
+    await actFn(async () => root.unmount())
+    container.remove()
+  }
+}
+
+// ---- 两种入口并存时优先 remote.desktopFiles，不碰旧 remote.session ----
+{
+  const desktopOpenCalls = []
+  const sessionCalls = { canOpen: 0, open: 0 }
+  const settings = applySettingsWith({
+    desktopFiles: {
+      canOpen: async () => ({ ok: true, value: true }),
+      open: async (request) => { desktopOpenCalls.push(request); return { ok: true, value: { opened: true } } },
+    },
+    session: {
+      canOpenWorkspacePath: async () => { sessionCalls.canOpen += 1; return { ok: true, value: true } },
+      openWorkspacePath: async () => { sessionCalls.open += 1; return { ok: true, value: { opened: true } } },
+    },
+  })
+  const { container, root, findOpenBtn } = await openGenLog(settings)
+  try {
+    const openBtn = findOpenBtn()
+    assert.equal(openBtn.disabled, false, 'the button is enabled while both entry points exist')
+    await actFn(async () => { openBtn.dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true })) })
+    await settle(2)
+    assert.deepEqual(desktopOpenCalls, [{ path: '/mock/quip/generations' }], 'desktopFiles wins over the session fallback')
+    assert.equal(sessionCalls.canOpen, 0, 'the legacy session probe stays untouched')
+    assert.equal(sessionCalls.open, 0, 'legacy session.openWorkspacePath stays untouched')
+  } finally {
+    await actFn(async () => root.unmount())
+    container.remove()
+  }
+}
+
+// ---- desktopFiles 异步迟到就绪与撤下：inject 订阅驱动按钮自动启用/禁用 ----
+{
+  const desktopOpenCalls = []
+  const injectCalls = []
+  const childDisposes = []
+  const remote = {}
+  const settings = applySettingsWith(remote, injectCalls)
+  const { container, root, findOpenBtn } = await openGenLog(settings)
+  try {
+    const initial = findOpenBtn()
+    assert.ok(initial !== undefined, 'open-folder button rendered before desktopFiles arrives')
+    assert.equal(initial.disabled, true, 'the button starts disabled while desktopFiles is absent')
+    assert.equal(injectCalls.length, 1, 'the desktopFiles watch subscription is registered once')
+    assert.deepEqual(injectCalls[0].deps, ['remote.desktopFiles'], 'the optional inject targets remote.desktopFiles only')
+
+    // desktopFiles 异步迟到就绪：宿主以子作用域重新触发 inject 回调
+    remote.desktopFiles = {
+      canOpen: async () => ({ ok: true, value: true }),
+      open: async (request) => { desktopOpenCalls.push(request); return { ok: true, value: { opened: true } } },
+    }
+    await actFn(async () => {
+      injectCalls[0].callback({
+        effect(setup) {
+          const dispose = setup?.()
+          childDisposes.push(dispose)
+        },
+      })
+    })
+    await settle(2)
+    const late = findOpenBtn()
+    assert.equal(late.disabled, false, 'a late desktopFiles readiness enables the button')
+    await actFn(async () => { late.dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true })) })
+    await settle(2)
+    assert.deepEqual(desktopOpenCalls, [{ path: '/mock/quip/generations' }], 'the late opener opens the records dir')
+
+    // 宿主撤下 desktopFiles：子作用域 dispose 触发监听，探测重跑后按钮回到禁用
+    await actFn(async () => {
+      delete remote.desktopFiles
+      for (const dispose of childDisposes) dispose?.()
+    })
+    await settle(2)
+    assert.equal(findOpenBtn().disabled, true, 'a withdrawn desktopFiles disables the button again')
+  } finally {
+    await actFn(async () => root.unmount())
+    container.remove()
+  }
+}
+
+// ---- Cordis 访问拦截约束：父作用域 proxy 直读 remote.desktopFiles 必须抛 without inject ----
+// 0.3+ 宿主的 remote 是 Cordis proxy：插件侧只能经 ctx.get('remote.desktopFiles')
+// 或子作用域注入拿到可选服务，任何直读都会抛出真实异常文案。每个场景都用计数代理
+// 模拟该拦截，结束后断言全程零违规（forbiddenAccess === 0）。
+{
+  const makeForbiddenRemote = (countForbidden, target = {}) => new Proxy(target, {
+    get(t, prop) {
+      if (prop === 'desktopFiles') {
+        countForbidden()
+        throw new Error('cannot get property "remote.desktopFiles" without inject')
+      }
+      return t[prop]
+    },
+  })
+  const desktopServiceOf = (openCalls) => ({
+    canOpen: async () => ({ ok: true, value: true }),
+    open: async (request) => { openCalls.push(request); return { ok: true, value: { opened: true } } },
+  })
+
+  // ---- 0.3.x 初始已注册：挂载即可用，ctx.get 正向供服务，全程不碰父作用域 proxy ----
+  {
+    let forbiddenAccess = 0
+    const desktopOpenCalls = []
+    const desktopFilesService = desktopServiceOf(desktopOpenCalls)
+    const remote = makeForbiddenRemote(() => { forbiddenAccess += 1 })
+    const injectCalls = []
+    const settings = applySettingsWith(remote, injectCalls, {
+      get(name) { return name === 'remote.desktopFiles' ? desktopFilesService : undefined },
+    })
+    const { container, root, findOpenBtn } = await openGenLog(settings)
+    try {
+      assert.equal(injectCalls.length, 1, 'the optional inject subscription is registered once on 0.3+ hosts')
+      assert.deepEqual(injectCalls[0].deps, ['remote.desktopFiles'], 'the optional inject targets remote.desktopFiles only')
+      const openBtn = findOpenBtn()
+      assert.ok(openBtn !== undefined, 'the open-folder button renders without any access error')
+      assert.equal(openBtn.disabled, false, 'ctx.get-backed desktopFiles enables the button at mount time')
+      await actFn(async () => { openBtn.dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true })) })
+      await settle(2)
+      assert.deepEqual(desktopOpenCalls, [{ path: '/mock/quip/generations' }], 'desktopFiles.open receives the records dir')
+      assert.match(findOpenBtn().textContent, /已打开/, 'the button settles into the opened state')
+    } finally {
+      await actFn(async () => root.unmount())
+      container.remove()
+    }
+    assert.equal(forbiddenAccess, 0, 'mounting and opening never reads remote.desktopFiles off the parent proxy')
+  }
+
+  // ---- 0.3.x 初始未注册 → 异步迟到注册 → 撤下：注入快照驱动启用/禁用 ----
+  {
+    let forbiddenAccess = 0
+    const desktopOpenCalls = []
+    let registeredService = undefined
+    const remote = makeForbiddenRemote(() => { forbiddenAccess += 1 })
+    const injectCalls = []
+    const childDisposes = []
+    const settings = applySettingsWith(remote, injectCalls, {
+      get(name) { return name === 'remote.desktopFiles' ? registeredService : undefined },
+    })
+    const { container, root, findOpenBtn } = await openGenLog(settings)
+    try {
+      const initial = findOpenBtn()
+      assert.ok(initial !== undefined, 'the open-folder button renders before the service registers')
+      assert.equal(initial.disabled, true, 'the button starts disabled while ctx.get returns nothing')
+      assert.equal(injectCalls.length, 1, 'the desktopFiles watch subscription is registered once')
+      assert.deepEqual(injectCalls[0].deps, ['remote.desktopFiles'], 'the optional inject targets remote.desktopFiles only')
+
+      // 服务迟到注册：宿主把服务挂进服务表，并以子作用域重新执行 inject 回调
+      registeredService = desktopServiceOf(desktopOpenCalls)
+      await actFn(async () => {
+        injectCalls[0].callback({
+          get(name) { return name === 'remote.desktopFiles' ? registeredService : undefined },
+          effect(setup) { const dispose = setup?.(); childDisposes.push(dispose) },
+        })
+      })
+      await settle(2)
+      const late = findOpenBtn()
+      assert.equal(late.disabled, false, 'a late registration enables the button via the injected child scope')
+      await actFn(async () => { late.dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true })) })
+      await settle(2)
+      assert.deepEqual(desktopOpenCalls, [{ path: '/mock/quip/generations' }], 'the late opener opens the records dir')
+
+      // 服务撤下：宿主移除服务并 dispose 子作用域，按钮回到禁用
+      await actFn(async () => {
+        registeredService = undefined
+        for (const dispose of childDisposes) dispose?.()
+      })
+      await settle(2)
+      assert.equal(findOpenBtn().disabled, true, 'withdrawing the service disables the button again')
+    } finally {
+      await actFn(async () => root.unmount())
+      container.remove()
+    }
+    assert.equal(forbiddenAccess, 0, 'registration and withdrawal never read remote.desktopFiles off the parent proxy')
+  }
+
+  // ---- 0.2.x 回退：ctx.get 恒空、无 ctx.inject，remote.session 承担打开能力 ----
+  {
+    let forbiddenAccess = 0
+    const sessionOpenCalls = []
+    const remote = makeForbiddenRemote(() => { forbiddenAccess += 1 }, {
+      session: {
+        canOpenWorkspacePath: async () => ({ ok: true, value: true }),
+        openWorkspacePath: async (request) => { sessionOpenCalls.push(request); return { ok: true, value: { opened: true } } },
+      },
+    })
+    const settings = applySettingsWith(remote, null, {
+      get() { return undefined },
+    })
+    const { container, root, findOpenBtn } = await openGenLog(settings)
+    try {
+      const openBtn = findOpenBtn()
+      assert.ok(openBtn !== undefined, 'the open-folder button renders on the 0.2.x fallback path')
+      assert.equal(openBtn.disabled, false, 'remote.session fallback enables the button')
+      await actFn(async () => { openBtn.dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true })) })
+      await settle(2)
+      assert.deepEqual(sessionOpenCalls, [{ path: '/mock/quip/generations' }], 'the session fallback opens the records dir')
+      assert.match(findOpenBtn().textContent, /已打开/, 'the button settles into the opened state')
+    } finally {
+      await actFn(async () => root.unmount())
+      container.remove()
+    }
+    assert.equal(forbiddenAccess, 0, 'the session fallback never reads remote.desktopFiles off the parent proxy')
+  }
 }
 
 // ---- 新契约：展开即请求、单条全文按需缓存、刷新记录、详情新字段、设置卡新控件 ----
@@ -2139,6 +2407,65 @@ assert.notEqual(tailEntry.options.id, settingsEntry.options.id, 'tail and settin
   } finally {
     styleFallbacksByLangMock = undefined
     generationListMock = null
+    dom.window.__ModuleLoader__ = prevLoader
+  }
+}
+
+// ---- 0.3+ 把 ui-primitives 挪到 /client 子路径：仅提供它时同样解析到宿主组件 ----
+{
+  const h = React.createElement
+  const clientOnlyStub = {
+    DisclosureRow({ title, open, onToggle, headerAccessory, children }) {
+      return h('div', { 'data-host-disclosure': title },
+        h('button', { type: 'button', 'aria-expanded': open, onClick: onToggle }, title),
+        headerAccessory, open ? children : null)
+    },
+    Button({ children, ...props }) {
+      return h('button', { type: 'button', 'data-host-button': true, ...props }, children)
+    },
+  }
+  // 只暴露 /client 子路径：包根 require 抛错（0.3+ 布局），原生 require 兜住 react 等其余模块
+  const clientOnlyRequire = (id) => {
+    if (id === '@deepseek-ai/dsh-client-ui-primitives/client') return clientOnlyStub
+    if (id === '@deepseek-ai/dsh-client-ui-primitives') throw new Error('package root unavailable under the 0.3+ layout')
+    return require(id)
+  }
+  const instantiateClient = new Function('window', source)
+  const prevLoader = dom.window.__ModuleLoader__
+  let clientLoaded = null
+  dom.window.__ModuleLoader__ = { load(def) { clientLoaded = def } }
+  try {
+    instantiateClient(dom.window)
+    const clientExports = clientLoaded.factory(clientOnlyRequire)
+    const registeredLocal = new Map()
+    let slotName = ''
+    clientExports.apply({
+      effect(setup) { const dispose = setup?.(); return () => dispose?.() },
+      on() {},
+      remote: mockCtx.remote,
+      slots: {
+        inject(name, callback) { slotName = name; callback() },
+        register(options, component) { registeredLocal.set(`${slotName}:${options.id}`, { options, component }) },
+      },
+    })
+    assert.ok(registeredLocal.get('conversation.chat.turnTail:dsh-quip'), 'the /client instance registers the tail')
+    const settings = registeredLocal.get('settings.section:dsh-quip-settings')?.component
+    assert.ok(settings !== undefined, 'the /client instance registers settings')
+    const container = document.createElement('div')
+    document.body.appendChild(container)
+    const root = createRoot(container)
+    try {
+      await actFn(async () => { root.render(React.createElement(settings, {})) })
+      await settle()
+      assert.ok(
+        container.querySelector('[data-host-disclosure="查看生成记录"]') !== null,
+        'the generation log uses the host DisclosureRow resolved from /client')
+      assert.ok(container.querySelector('[data-host-button]') !== null, 'buttons resolve to the host Button resolved from /client')
+    } finally {
+      await actFn(async () => root.unmount())
+      container.remove()
+    }
+  } finally {
     dom.window.__ModuleLoader__ = prevLoader
   }
 }

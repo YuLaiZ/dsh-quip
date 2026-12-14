@@ -22,7 +22,9 @@ window.__ModuleLoader__.load({
      * require 不到（例如 jsdom 测试）退回本包自绘的等价结构。
      */
     let primitives = null
-    try { primitives = require('@deepseek-ai/dsh-client-ui-primitives') } catch { primitives = null }
+    try { primitives = require('@deepseek-ai/dsh-client-ui-primitives/client') } catch {
+      try { primitives = require('@deepseek-ai/dsh-client-ui-primitives') } catch { primitives = null }
+    }
     const DisclosureRow = primitives?.DisclosureRow ?? null
     const HostButton = primitives?.Button ?? null
     const HostMenu = primitives?.Menu ?? null
@@ -499,6 +501,10 @@ window.__ModuleLoader__.load({
       '.qp-hint{font-size:12px;line-height:18px;color:var(--dsw-alias-label-tertiary)}',
       '.qp-settings-heading h2{margin:0;font-size:18px;line-height:26px;font-weight:650}',
       '.qp-settings-heading p{margin:4px 0 0}',
+      // 宿主 0.3 的插件管理页（外层带 data-plugin-config）已自带插件标题与简介，
+      // 嵌入时隐藏自绘头部避免重复；旧版插件管理页虽有该属性，但不把 settings.section
+      // 嵌入该区域，设置弹窗也无该属性，均不受影响
+      '[data-plugin-config] .qp-settings-heading{display:none}',
       '.qp-settings-groups,.qp-group{display:flex;flex-direction:column}',
       '.qp-settings-groups{gap:20px}',
       '.qp-group{gap:8px}',
@@ -637,8 +643,8 @@ window.__ModuleLoader__.load({
       'background:var(--dsw-alias-interactive-bg-hover);color:var(--dsw-alias-label-tertiary);',
       'font-size:11px;line-height:16px}',
       '.qp-gen-badge[data-src="model"]{color:var(--dsw-alias-label-secondary)}',
-      '.qp-gen-badge[data-outcome]{color:var(--dsw-alias-state-warning-primary, var(--dsw-alias-label-secondary));',
-      'background:var(--dsw-alias-state-warning-fill, var(--dsw-alias-interactive-bg-hover))}',
+      '.qp-gen-badge[data-outcome]{color:var(--dsw-alias-state-warn-primary, var(--dsw-alias-state-warning-primary, var(--dsw-alias-label-secondary)));',
+      'background:var(--dsw-alias-state-warn-tertiary, var(--dsw-alias-state-warning-fill, var(--dsw-alias-interactive-bg-hover)))}',
       '.qp-gen-text{flex:1 1 80px;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}',
       // 窄面板给正文让位，路由与文件路径仍可在详情中查看。
       '@container (max-width: 640px){.qp-gen-model,.qp-gen-session,.qp-gen-turn,.qp-gen-file{display:none}}',
@@ -1392,14 +1398,38 @@ window.__ModuleLoader__.load({
               : null)))
     }
 
+    /** useSyncExternalStore 的安全空订阅：无 desktopFilesWatch 时版本号恒为 0（直渲染 QuipSettings 也成立）。 */
+    const emptyOpenerSubscribe = () => () => {}
+    const emptyOpenerSnapshot = () => 0
+    /**
+     * 会话 Remote 上「打开本地目录」的统一入口：0.3+ 优先 remote.desktopFiles
+     * （经 readDesktopFiles 的合法通道获取，不直读父作用域 proxy——Cordis 会拦截
+     * 未注入的属性访问并抛 without inject），0.2.x 回退 remote.session 的 workspace
+     * 路径能力；两者都不可用时返回 null，面板据此禁用「打开记录文件夹」。
+     */
+    function desktopOpenerOf(remote, readDesktopFiles) {
+      const desktop = typeof readDesktopFiles === 'function' ? readDesktopFiles() : null
+      if (typeof desktop?.canOpen === 'function' && typeof desktop?.open === 'function') {
+        return { canOpen: () => desktop.canOpen(), open: (request) => desktop.open(request) }
+      }
+      const session = remote?.session
+      if (typeof session?.canOpenWorkspacePath === 'function' && typeof session?.openWorkspacePath === 'function') {
+        return { canOpen: () => session.canOpenWorkspacePath(), open: (request) => session.openWorkspacePath(request) }
+      }
+      return null
+    }
+
     /**
      * 生成记录面板：紧凑列表（时间 / 所属文件 / 模型 / 来源 / 文本 / 用量），展开看定位坐标与素材。
-     * 折叠时零请求；展开后按需分页。「打开记录文件夹」走宿主的 session Remote——
-     * 省略 action 是直接进入目录（不是在父目录里选中它）。
-     * @param {{ status?: object, remote?: object | null }} props - 设置卡已拉取的 status（含 dataDir）与会话 Remote。
+     * 折叠时零请求；展开后按需分页。「打开记录文件夹」走宿主 Remote——0.3+ 优先
+     * remote.desktopFiles，0.2.x 回退 remote.session；两者都省略 action 直接进入
+     * 目录（不是在父目录里选中它）。
+     * @param {{ status?: object, remote?: object | null, desktopFilesWatch?: { subscribe: Function, getSnapshot: Function, getDesktopFiles?: Function } | null }} props -
+     *   设置卡已拉取的 status（含 dataDir）、会话 Remote 与 desktopFiles 就绪/撤下的订阅源（含可选服务的合法读取，可选）。
      */
     function GenLogPanel(props) {
       const remote = props.remote ?? null
+      const desktopFilesWatch = props.desktopFilesWatch ?? null
       const dataDir = typeof props.status?.dataDir === 'string' && props.status.dataDir !== '' ? props.status.dataDir : null
       const [open, setOpen] = React.useState(false)
       const panelId = React.useId()
@@ -1434,16 +1464,29 @@ window.__ModuleLoader__.load({
       /** 缓存写入计数：作为重渲染信号（缓存本体在 ref 里，state 只记「变过了」）。 */
       const [, setDetailNonce] = React.useState(0)
 
+      // openerRev：desktopFiles 异步晚到就绪或被宿主撤下时版本号递增，触发下面的探测重跑
+      const openerRev = React.useSyncExternalStore(
+        desktopFilesWatch?.subscribe ?? emptyOpenerSubscribe,
+        desktopFilesWatch?.getSnapshot ?? emptyOpenerSnapshot,
+        emptyOpenerSnapshot,
+      )
       React.useEffect(() => {
         let alive = true
-        const probe = remote?.session?.canOpenWorkspacePath
-        if (typeof probe !== 'function') { setCanOpen(false); return () => { alive = false } }
+        // 探测经 desktopFilesWatch.getDesktopFiles 的合法通道拿可选服务；
+        // 万一宿主环境仍抛异常，兜底置空不让错误逃逸到渲染树
+        let opener = null
+        try {
+          opener = desktopOpenerOf(remote, desktopFilesWatch?.getDesktopFiles)
+        } catch {
+          opener = null
+        }
+        if (opener === null) { setCanOpen(false); return () => { alive = false } }
         Promise.resolve()
-          .then(() => probe.call(remote.session))
+          .then(() => opener.canOpen())
           .then((result) => { if (alive) setCanOpen(result?.ok === true && result?.value === true) })
           .catch(() => { if (alive) setCanOpen(false) })
         return () => { alive = false }
-      }, [remote])
+      }, [remote, desktopFilesWatch, openerRev])
 
       const reload = React.useCallback((nextLimit) => {
         setFailed(false)
@@ -1508,9 +1551,16 @@ window.__ModuleLoader__.load({
       const openable = canOpen && dataDir !== null && folderState !== 'opening'
       const onOpenFolder = async () => {
         if (!openable) return
+        let opener = null
+        try {
+          opener = desktopOpenerOf(remote, desktopFilesWatch?.getDesktopFiles)
+        } catch {
+          opener = null
+        }
+        if (opener === null) { setCanOpen(false); return }
         setFolderState('opening')
         try {
-          const opened = await remote.session.openWorkspacePath({ path: dataDir })
+          const opened = await opener.open({ path: dataDir })
           if (opened?.ok !== true) throw new Error('open failed')
           setFolderState('ok')
           setTimeout(() => setFolderState(''), 1500)
@@ -2029,11 +2079,13 @@ window.__ModuleLoader__.load({
           h('span', { className: 'qp-status', role: 'status' }, statusNote),
           restoreButton,
           makeButton({ variant: 'primary', disabled: saving, onClick: onSave }, saving ? '…' : tr('save'))),
-        h(GenLogPanel, { status, remote: props.remote ?? null }))
+        h(GenLogPanel, { status, remote: props.remote ?? null, desktopFilesWatch: props.desktopFilesWatch ?? null }))
     }
 
     return {
-      // remote / remote.session：面板「打开记录文件夹」经宿主的 session Remote 打开本地目录
+      // remote：面板「打开记录文件夹」的宿主入口。0.3+ 的 remote.desktopFiles 是可选能力，
+      // 不进硬依赖 inject（避免阻塞旧宿主激活），由 apply 里的 inject 订阅感知就绪/撤下；
+      // 0.2.x 回退 remote.session 的 workspace 路径入口
       inject: ['slots', 'remote', 'remote.session'],
       apply(ctx) {
         // 样式常驻（挂 document.head，随插件卸载移除），不随组件挂载/卸载
@@ -2045,6 +2097,51 @@ window.__ModuleLoader__.load({
           document.head.appendChild(tag)
           return () => { tag.remove() }
         }, 'dsh-quip: tail stylesheet')
+
+        // remote.desktopFiles 可能在面板挂载后才异步就绪，或被宿主撤下：
+        // 只维护「变过了」的版本号订阅源，面板订阅它重跑 canOpen 探测。
+        // Cordis 拦截约束：父作用域 proxy 上直读 remote.desktopFiles 会抛
+        // without inject，所以缓存注入回调给到的服务快照，面板探测一律走
+        // getDesktopFiles 的合法通道（注入快照或 ctx.get），绝不直读父作用域
+        const desktopFilesListeners = new Set()
+        let desktopFilesRev = 0
+        let injectedDesktopFiles = null
+        const notifyDesktopFiles = () => {
+          desktopFilesRev += 1
+          for (const listener of [...desktopFilesListeners]) listener()
+        }
+        const getDesktopFiles = () => {
+          if (injectedDesktopFiles !== null) return injectedDesktopFiles
+          // Cordis 合法的可选服务读取：服务未注册时返回空值，不触发 without inject
+          if (typeof ctx.get === 'function') return ctx.get('remote.desktopFiles') ?? null
+          // 非 Cordis 的普通对象环境（旧宿主 mock 等）才直读
+          return ctx.remote?.desktopFiles ?? null
+        }
+        const desktopFilesWatch = {
+          subscribe(listener) {
+            desktopFilesListeners.add(listener)
+            return () => { desktopFilesListeners.delete(listener) }
+          },
+          getSnapshot() { return desktopFilesRev },
+          getDesktopFiles,
+        }
+        ctx.effect(() => () => {
+          injectedDesktopFiles = null
+          desktopFilesListeners.clear()
+        }, 'dsh-quip: desktopFiles listeners release')
+        // 旧宿主没有 ctx.inject：跳过订阅，面板走 remote.session 回退
+        if (typeof ctx.inject === 'function') {
+          ctx.inject(['remote.desktopFiles'], (child) => {
+            injectedDesktopFiles = (typeof child?.get === 'function'
+              ? child.get('remote.desktopFiles')
+              : child?.remote?.desktopFiles) ?? null
+            notifyDesktopFiles()
+            child.effect(() => () => {
+              injectedDesktopFiles = null
+              notifyDesktopFiles()
+            }, 'dsh-quip: desktopFiles watch')
+          })
+        }
 
         ctx.slots.inject('conversation.input.dock', () => ctx.slots.register(
           { name: 'conversation.input.dock', id: 'dsh-quip-session' },
@@ -2066,7 +2163,7 @@ window.__ModuleLoader__.load({
         // 设置页卡片（label 用 thunk，跟随活跃语言重读）
         ctx.slots.inject('settings.section', () => ctx.slots.register(
           { name: 'settings.section', id: SECTION_ID, order: SECTION_ORDER, label: () => tr('settingsNav') },
-          (slotProps) => h(QuipSettings, { ...slotProps, remote: ctx.remote }),
+          (slotProps) => h(QuipSettings, { ...slotProps, remote: ctx.remote, desktopFilesWatch }),
         ))
 
         // 设置页侧栏图标（DSH 0.2.2+ 的 settings.section.icon 槽位；与 SECTION_ID 同 id）

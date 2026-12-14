@@ -5,13 +5,14 @@
  * dsh-session 包**，让 `candidateSessionModules → resolveSessionWriter` 真实
  * 走一遍解析与 import；假包的 `appendPluginRecord` 可切换为抛品牌检查错误，
  * 用来验证「写入失败必须可见」这条路径——这正是旧测试全绿而真实写入
- * 三次失败的原因。
+ * 三次失败的原因。文件末尾另有 0.3.x 布局夹具：`dsh-session-store` 承载
+ * `Session` 与 `appendPluginRecord`，`dsh-session` 退为纯定义库。
  *
  * 夹具使用已安装宿主的对象形状 finish（`reason: { kind, failure? }`）——
  * 宿主协议里不存在字符串 reason 与 chunk 顶层 error 字段。
  */
 import assert from 'node:assert/strict'
-import { cpSync, existsSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { cpSync, existsSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join, dirname } from 'node:path'
@@ -3423,6 +3424,88 @@ const regressionSession = (name) => ({
   } finally {
     process.env.DSH_INSTALL_DIR = installDir
     for (const dispose of disposers.splice(0)) dispose()
+  }
+}
+
+// ---- 0.3.x 布局夹具：Session 与 appendPluginRecord 迁入 dsh-session-store，dsh-session 退为纯定义库 ----
+{
+  // 复刻 0.3.x 布局：<root>/store-root/node_modules/@deepseek-ai/{dsh, dsh-session, dsh-session-store}，
+  // DSH_INSTALL_DIR 指向 dsh。store 经符号链接挂进作用域目录（链接式打包布局）：
+  // require.resolve 按 realpath 返回真实目录，直拼候选保留链接路径——两类候选 URL
+  // 不同、各自可用，正好验证「resolve 优先、直拼兜底」的互补设计在去重下不被吞掉。
+  const storeRoot = join(root, 'store-root')
+  const storeScope = join(storeRoot, 'node_modules', '@deepseek-ai')
+  const storeReal = join(storeScope, 'dsh-session-store-real')
+  const storeLinked = join(storeScope, 'dsh-session-store')
+  const shellDir = join(storeScope, 'dsh-session')
+  const installDir = join(storeScope, 'dsh')
+  const storeEntry = join(storeReal, 'lib', 'index.js')
+  const shellEntry = join(shellDir, 'lib', 'index.js')
+  mkdirSync(join(storeReal, 'lib'), { recursive: true })
+  mkdirSync(join(shellDir, 'lib'), { recursive: true })
+  mkdirSync(installDir, { recursive: true })
+  writeFileSync(join(storeReal, 'package.json'), JSON.stringify({
+    name: '@deepseek-ai/dsh-session-store', type: 'module', main: 'lib/index.js',
+    exports: { '.': './lib/index.js' },
+  }))
+  writeFileSync(storeEntry, [
+    'export const storeCalls = []',
+    'export class Session { append(events) { return events.length } }',
+    'export function appendPluginRecord(session, type, data) {',
+    '  storeCalls.push({ session, type, data })',
+    '  return storeCalls.length',
+    '}',
+  ].join('\n'))
+  symlinkSync(storeReal, storeLinked, 'dir')
+  // 0.3.x 的纯定义库：只剩常量与类型定义，不再导出 appendPluginRecord
+  writeFileSync(join(shellDir, 'package.json'), JSON.stringify({
+    name: '@deepseek-ai/dsh-session', type: 'module', main: 'lib/index.js',
+    exports: { '.': './lib/index.js' },
+  }))
+  writeFileSync(shellEntry, 'export const PLUGIN_RECORD_TYPE = "plugin"')
+  writeFileSync(join(installDir, 'package.json'), JSON.stringify({ name: '@deepseek-ai/dsh', type: 'module' }))
+
+  const previousInstallDir = process.env.DSH_INSTALL_DIR
+  process.env.DSH_INSTALL_DIR = installDir
+  try {
+    const storeModule = await import(pathToFileURL(storeEntry).href)
+    const storeEntryUrl = pathToFileURL(storeEntry).href
+
+    // 候选顺序：store 的两类在前，0.2.x 旧包候选殿后；直拼候选在链接式布局下
+    // URL 与 resolve 版本不同，按 URL 去重后两者都保留
+    const candidates = candidateSessionModules()
+    const indexOf = (label) => candidates.findIndex((entry) => entry.label === label)
+    const storeResolveIndex = indexOf('host-store-resolve')
+    assert.ok(storeResolveIndex >= 0, 'the 0.3.x layout yields the store resolve candidate')
+    assert.ok(indexOf('host-store-asar') >= 0, 'the direct-path store candidate survives dedupe on a linked layout')
+    const resolveIndex = indexOf('host-resolve')
+    assert.ok(resolveIndex >= 0, 'the legacy dsh-session candidates stay listed for 0.2.x compatibility')
+    assert.ok(storeResolveIndex < resolveIndex, 'store candidates precede the legacy ones')
+
+    // 探测：StoreSession 的方法定义就在 store 包入口（该目录无链接环节，URL 即入口本身）
+    assert.equal(probeHostSessionUrl(new storeModule.Session()), storeEntryUrl)
+
+    // 解析：探测命中时首选 host-probed（store 实例），append 与 match 全对
+    const probed = await resolveSessionWriter(new storeModule.Session())
+    assert.equal(probed.match, 'match')
+    assert.equal(probed.append, storeModule.appendPluginRecord)
+    assert.equal(probed.url, storeEntryUrl)
+
+    // 解析：探测不到（普通对象）时沿候选顺序命中 host-store-resolve；
+    // 空壳 dsh-session 平滑跳过（import 成功但没有 appendPluginRecord），不误选
+    const unprobed = await resolveSessionWriter({})
+    assert.equal(unprobed.label, 'host-store-resolve')
+    assert.equal(unprobed.match, 'unverified', 'without a host URL the match stays unverified')
+    assert.equal(unprobed.append, storeModule.appendPluginRecord)
+    const shellReport = unprobed.candidates.find((entry) => entry.label === 'host-resolve')
+    assert.ok(shellReport, 'the shell dsh-session candidate is part of the report')
+    assert.equal(shellReport.loaded, true, 'the 0.3.x shell module still imports cleanly')
+    assert.equal(shellReport.hasAppend, false, 'the 0.3.x shell module no longer exports appendPluginRecord')
+    const linkedReport = unprobed.candidates.find((entry) => entry.label === 'host-store-asar')
+    assert.equal(linkedReport?.loaded, true, 'the direct-path store candidate resolves on its own on a linked layout')
+  } finally {
+    if (previousInstallDir === undefined) delete process.env.DSH_INSTALL_DIR
+    else process.env.DSH_INSTALL_DIR = previousInstallDir
   }
 }
 

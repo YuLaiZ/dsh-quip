@@ -98,25 +98,44 @@ export function isCurrentQuipRecord(event) {
 }
 
 /**
- * 列出宿主 dsh-session 模块的候选 URL，按可信度排序。
+ * 列出宿主会话模块的候选 URL，按可信度排序、按 URL 去重（同一文件只收一次）。
  *
+ * DSH 0.2.3-alpha.3+ 已把 `Session` 类与 `appendPluginRecord` 迁到
+ * `@deepseek-ai/dsh-session-store`，`@deepseek-ai/dsh-session` 退为纯定义库、
+ * 不再导出 `appendPluginRecord`。因此新包候选排在旧包之前：0.3+ 命中新包；
+ * 0.2.x 环境解析不到新包，自然落到旧包候选，两代布局同时兼容。
  * 实测（2026-11-23）：宿主主进程里**没有** `DSH_INSTALL_DIR`——它只是 DSH 为
  * shell 工具子进程注入的变量。因此这里的候选在宿主内通常为空，只能作为
  * 有该变量时的补充；首选候选由 {@link probeHostSessionUrl} 直接探测得到。
- * 宿主安装目录下 `@deepseek-ai/dsh-session` 是真实目录（扁平打包，无 .pnpm）。
+ * 宿主安装目录下 `@deepseek-ai/dsh-session(-store)` 曾实测为真实目录（扁平打包，
+ * 无 .pnpm）；打包若改为链接式布局，`require.resolve` 仍按 realpath 命中，直拼
+ * 候选保留链接路径，两者 URL 不同、各自可用。
  * @returns {Array<{ label: string, url: string }>}
  */
 export function candidateSessionModules() {
-  const out = []
   const installDir = process.env.DSH_INSTALL_DIR
-  if (typeof installDir === 'string' && installDir !== '') {
-    try {
-      const hostRequire = createRequire(join(installDir, 'package.json'))
-      const resolved = hostRequire.resolve('@deepseek-ai/dsh-session')
-      out.push({ label: 'host-resolve', url: pathToFileURL(resolved).href })
+  if (typeof installDir !== 'string' || installDir === '') return []
+  const out = []
+  const seen = new Set()
+  const push = (label, url) => {
+    if (seen.has(url)) return
+    seen.add(url)
+    out.push({ label, url })
+  }
+  let hostRequire = null
+  try { hostRequire = createRequire(join(installDir, 'package.json')) } catch { /* 退到直接拼路径 */ }
+  const scopeDir = dirname(installDir)
+  // 每个包先经 require.resolve（realpath，最可信），再退到直接拼路径；同一包的
+  // 两个候选解析到同一文件时去重，只保留 resolve 版本。
+  const packages = [
+    { name: '@deepseek-ai/dsh-session-store', dir: 'dsh-session-store', resolveLabel: 'host-store-resolve', asarLabel: 'host-store-asar' },
+    { name: '@deepseek-ai/dsh-session', dir: 'dsh-session', resolveLabel: 'host-resolve', asarLabel: 'host-asar' },
+  ]
+  for (const { name, dir, resolveLabel, asarLabel } of packages) {
+    if (hostRequire !== null) try {
+      push(resolveLabel, pathToFileURL(hostRequire.resolve(name)).href)
     } catch { /* 解析失败：退到直接拼路径 */ }
-    const direct = join(dirname(installDir), 'dsh-session', 'lib', 'index.js')
-    out.push({ label: 'host-asar', url: pathToFileURL(direct).href })
+    push(asarLabel, pathToFileURL(join(scopeDir, dir, 'lib', 'index.js')).href)
   }
   return out
 }
@@ -127,6 +146,9 @@ export function candidateSessionModules() {
  * TypeError——这发生在 `publicationEntry()` 之后、任何日志修改之前，被拒的
  * 追加不改变日志。用 `Error.prepareStackTrace` 读 CallSite 的脚本 URL 即得
  * 宿主模块的真实 URL。这是诊断「两个模块实例」的唯一进程内手段。
+ * 脚本匹配用 `/dsh-session/` 子串：它同时覆盖 0.3+ 的
+ * `@deepseek-ai/dsh-session-store`（`Session` 类与 `appendPluginRecord` 的现居地）
+ * 与 0.2.x 的 `@deepseek-ai/dsh-session`，不必按宿主版本放宽正则。
  * @param {object} session - 宿主 Session 实例。
  * @returns {string | null} 宿主 Session 所在源文件的 URL；探测失败为 null。
  */
@@ -165,8 +187,13 @@ function normalizeModuleUrl(url) {
 
 /**
  * 解析可用于写会话日志的 `appendPluginRecord`。
- * 逐个候选 import，记录每个候选的可用性与「是否就是宿主模块实例」的比对结果。
- * 比对依据是探测到的宿主 Session 源 URL 与候选 URL 规范化后是否同一文件。
+ * 候选顺序：探测到的宿主模块（`host-probed`）优先，其后是 {@link candidateSessionModules}
+ * 的 0.3+ 新包与 0.2.x 旧包候选。逐个候选 import：没有导出 `appendPluginRecord` 的
+ * （如 0.3.x 的空壳 `@deepseek-ai/dsh-session`）或 import 失败的都平滑跳过，
+ * 直到命中真实导出，首个命中的胜出。
+ * 每个候选记录可用性与「是否就是宿主模块实例」的比对结果；比对依据是探测到的
+ * 宿主 Session 源 URL 与候选 URL 规范化后是否同一文件（探测不到时为 `unverified`），
+ * 完整报告保留在 `candidates` 里供 health 端点诊断。
  * @param {object} session - 宿主 Session 实例（用于探测）。
  * @returns {Promise<{ append: ((s: object, t: string, d: unknown) => unknown) | null, label: string, url: string | null, hostUrl: string | null, match: 'match' | 'mismatch' | 'unverified' | 'none', candidates: Array<Record<string, unknown>> }>}
  */
