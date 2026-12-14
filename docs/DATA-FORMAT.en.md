@@ -16,7 +16,7 @@ This document covers the repository file layout, the three persisted data layers
 | `src/index.js` | **Host entry**: `session/event` folding, output language resolution, session model tracking, generation orchestration, merged cold-read recovery, mid-turn reload reconstruction, and HTTP/SSE routes | Yes |
 | `src/config.js` | **Configuration module**: Schemastery `Config` schema (including `customFallbacks`), `currentConfig`, `CONFIG_DEFAULTS`, timeout clamping, and `POST /config` patch validation | Yes |
 | `src/generation-store.js` | **Generation log store**: 500-line rolling JSONL writer under `generations/`, legacy single-file migration, directory signature reload, slimmed list projection, and local cold-read recovery | Yes |
-| `src/session-record.js` | **Session record protocol**: `plugin:dsh-quip/quip` v1 builders/validators and host `dsh-session` writer URL probing & resolution | Yes |
+| `src/session-record.js` | **Session record protocol**: `plugin:dsh-quip/quip` v1 builders/validators and host `dsh-session-store` / `dsh-session` writer URL probing & resolution | Yes |
 | `src/llm-stream.js` | **LLM stream consumer**: `collectStreamResult`, timeout abort racing, failure normalization, and safe JSON snapshotting | Yes |
 | `src/prompt-loader.js` | **Markdown loader**: zero-dependency parser & startup validator for `prompts/` sections, paragraphs, fallback lists, and template placeholders | Yes |
 | `src/styles.js` | **Styles & rule assembly**: loads presets from `prompts/`, builds output rules and placeholder templates, skip-sentinel checks, custom fallback parsing, and fallback pool lookup | Yes |
@@ -33,7 +33,7 @@ This document covers the repository file layout, the three persisted data layers
 | `.gitattributes` | GitHub source-archive rules (`export-ignore` for non-runtime files such as `assets/`, `tests/`, and `scripts/`) | No |
 | `icon.png` / `LICENSE` | Plugin icon and MIT license | Yes |
 | `tests/quip-lib.mjs` | Unit tests for `quip-lib` and bilingual styles/language mapping | No |
-| `tests/host-smoke.mjs` | Host integration smoke tests (mock `dsh-session` in temp dir; never touches `$DSH_HOME`) | No |
+| `tests/host-smoke.mjs` | Host integration smoke tests (mock `dsh-session` and `dsh-session-store` in temp dir; never touches `$DSH_HOME`) | No |
 | `tests/client-render.mjs` | Client `jsdom` rendering and interaction tests | No |
 | `scripts/purge-legacy-records.mjs` | One-off tool to replace legacy pre-v1 records with `plugin:dsh-quip/purged` placeholders while keeping multi-frame zstd layout | No |
 | `scripts/repair-zstd-frames.mjs` | Utility to restore multi-frame zstd layout on single-frame compressed session logs | No |
@@ -170,6 +170,6 @@ With session log writing enabled, `persistence.ok` is true once the writer is re
 ## 4. Writer Probing & Compatibility
 
 - The plugin follows the DSH host’s Node.js requirements. The repository maintenance scripts in `scripts/` use built-in zstd and require Node.js `22.15.0` or later.
-- Minimum DSH version: `0.2.0-rc.1` (see `engines.dsh`).
-- **How persistence works**: DSH's `appendPluginRecord` accesses private `#` fields on `Session`, so V8 brand checks bind to the exact `dsh-session` module instance loaded by the host process. The plugin calls `session.append(null)` to trigger a harmless `TypeError`, extracts the host `dsh-session` module URL via `Error.prepareStackTrace`, and `import()`s that exact URL to hit the host's module cache.
+- Compatible with DeepSeek Harness `0.2.0-rc.1` through `0.3.x` (see `engines.dsh`).
+- **How persistence works**: DSH's `appendPluginRecord` accesses private `#` fields on `Session`, so V8 brand checks bind to the exact `Session` module instance loaded by the host process (`@deepseek-ai/dsh-session-store` on DSH `0.3+`, `@deepseek-ai/dsh-session` on `0.2.x`). The plugin calls `session.append(null)` to trigger a harmless `TypeError`, extracts the host writer module URL via `Error.prepareStackTrace`, and `import()`s that exact URL to hit the host's module cache; static candidates prefer `@deepseek-ai/dsh-session-store` and fall back to `@deepseek-ai/dsh-session`.
 - If a future DSH change alters `Session` internals and breaks probing, quip generation and live UI rendering continue to work, while session log persistence is skipped; check `/api/quip/v1/health` (`persistence`) to diagnose.
