@@ -134,7 +134,7 @@ The full project layout, the three persisted data layers, the `plugin:dsh-quip/q
 
 - **[Project Layout, Data Formats & API Contract](./docs/DATA-FORMAT.en.md)** ([中文](./docs/DATA-FORMAT.md))
 
-`GET /api/quip/v1/health` and `GET /api/quip/v1/status` use the DSH host’s default authentication, as do all other plugin endpoints.
+`GET /api/quip/v1/health` and `GET /api/quip/v1/status`, like all other plugin endpoints, declare `auth: 'required'`: DSH `0.3+` enforces Host/Origin and credential checks via the host `webServer`, while DSH `0.2.x` gates requests through `connection.requestRejection` to block cross-site and unauthenticated calls (`401`/`403` on rejection, `503` if authentication is unavailable).
 
 ---
 

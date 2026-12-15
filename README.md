@@ -134,7 +134,7 @@ GitHub：<https://github.com/YuLaiZ/dsh-quip>
 
 - **[文件清单、数据格式与接口契约](./docs/DATA-FORMAT.md)**（[English](./docs/DATA-FORMAT.en.md)）
 
-`GET /api/quip/v1/health` 与 `GET /api/quip/v1/status` 和其余插件端点一样，统一使用 DSH 宿主的默认认证。
+`GET /api/quip/v1/health` 与 `GET /api/quip/v1/status` 和其余插件端点一样，均声明 `auth: 'required'`：DSH `0.3+` 由宿主 `webServer` 统一校验 Host/Origin 与凭据，DSH `0.2.x` 则由插件入口门卫委托 `connection.requestRejection` 拦截跨站与未认证请求（未授权返回 `401`/`403`，认证服务不可用返回 `503`）。
 
 ---
 

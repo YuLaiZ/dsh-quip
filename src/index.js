@@ -9,7 +9,7 @@
  *    独立的已注册模型小调用（`ctx.llm.stream`）生成一句自评。
  * 3. 生成结果进入内存（供端点与 SSE 读）和生成记录（按 500 条分文件的 JSONL）。
  *    可选写入会话日志 plugin record，供支持插件事件的统计工具读取用量，随会话 fork / 导出携带。
- * 4. 通过 `ctx.webServer.register` 开放同源端点，统一使用宿主默认认证：
+ * 4. 通过 `ctx.webServer.register` 开放同源端点，统一声明 `auth: 'required'` 并兼容 0.2.x `connection.requestRejection` 鉴权门卫：
  *    - GET  /api/quip/v1/health              运行态与持久化诊断
  *    - GET  /api/quip/v1/status              配置 + provider/model 目录
  *    - GET  /api/quip/v1/quips?session=<id>  当前会话最近 historyPerSession 条尾注 + watch 概览
@@ -1628,11 +1628,47 @@ export function apply(ctx, config) {
     /** 从查询串取 session 参数。 */
     const sessionParam = (req) => paramOf(req, 'session')
 
+    /**
+     * 兼容 DSH 0.2.x 与 0.3.x 的路由鉴权门卫：
+     * - 0.3.x（0.2.3-alpha.1+）：宿主 webServer 先执行 auth: 'required' 准入并传入存活 peer，直接放行；
+     * - 0.2.x（0.2.0-rc.1 ~ 0.2.2-rc.5）：无 peer，必须委托 connection.requestRejection 校验；
+     *   connection 缺失或校验抛错时 fail-closed 返回 503。
+     */
+    const rejectUnauthenticated = (req, res, peer) => {
+      if (peer !== undefined) return false
+      const rejectUnavailable = () => {
+        res.writeHead(503, { 'Cache-Control': 'no-store' })
+        res.end('authentication unavailable')
+        return true
+      }
+      const conn = ctx.get('connection')
+      if (conn === undefined) return rejectUnavailable()
+      if (typeof conn.requestRejection !== 'function') return false
+      let rejection
+      try {
+        rejection = conn.requestRejection(req)
+      } catch {
+        return rejectUnavailable()
+      }
+      if (rejection === undefined) return false
+      res.writeHead(rejection, { 'Cache-Control': 'no-store' })
+      res.end(rejection === 401 ? 'unauthorized' : 'forbidden')
+      return true
+    }
+
     // 路由注册必须挂 ctx.effect：entry 重载（dispose 旧 ctx）时先撤销旧路由，
     // 新实例重新注册；否则 webServer 报 duplicate exact route 且新实例激活失败。
     const routeDisposers = []
     const addRoute = (route) => {
-      routeDisposers.push(webServer.register(route))
+      const { handler, ...rest } = route
+      routeDisposers.push(webServer.register({
+        ...rest,
+        auth: 'required',
+        handler: (req, res, peer) => {
+          if (rejectUnauthenticated(req, res, peer)) return
+          return handler(req, res, peer)
+        },
+      }))
     }
 
     addRoute({

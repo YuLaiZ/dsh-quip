@@ -85,6 +85,7 @@ const configEdits = []
 let localePreference = 'zh'
 let settingsDescribeThrows = false
 let applyConfigEdits = false
+let mockConnection = {}
 
 let displayOutput = ''
 const okStream = (text) => (async function* () {
@@ -282,6 +283,7 @@ const ctx = {
         },
       }
     }
+    if (name === 'connection') return mockConnection
     return undefined
   },
   fiber: { entry: { options: { id: 'quip' } } },
@@ -947,11 +949,11 @@ const schemaDefaults = {
   assert.equal(configEdits.length, editsBeforeCustom + 1, 'valid custom config commits via configEditor')
 }
 
-// ---- 所有插件端点都走宿主默认认证 ----
+// ---- 所有插件端点都显式要求宿主认证 ----
 assert.deepEqual([...routes.keys()].sort(), ['config', 'generations', 'health', 'quips', 'status', 'watch']
   .map((endpoint) => '/api/quip/v1/' + endpoint))
 for (const [path, route] of routes) {
-  assert.equal(route.auth, undefined, `${path} inherits host authentication`)
+  assert.equal(route.auth, 'required', `${path} requires host authentication`)
 }
 
 // ---- 流程 2：品牌检查失败必须可见 ----
@@ -4081,6 +4083,94 @@ const regressionSession = (name) => ({
     await new Promise((resolve) => server.close(resolve))
   }
   assert.equal(configEdits.length, before + 1)
+}
+
+// ---- HTTP 路由鉴权门卫（auth: 'required' 与 0.2.x connection.requestRejection） ----
+{
+  const paths = [
+    '/api/quip/v1/health',
+    '/api/quip/v1/status',
+    '/api/quip/v1/quips',
+    '/api/quip/v1/watch',
+    '/api/quip/v1/generations',
+    '/api/quip/v1/config',
+  ]
+  for (const path of paths) {
+    assert.equal(routes.get(path)?.auth, 'required', `${path} must declare auth: required`)
+  }
+  try {
+    for (const [status, expectedBody] of [[401, 'unauthorized'], [403, 'forbidden']]) {
+      let seenReq = null
+      mockConnection = {
+        requestRejection(req) {
+          seenReq = req
+          return status
+        },
+      }
+      const editsBefore = configEdits.length
+      for (const path of paths) {
+        const res = makeRes()
+        const req = {
+          method: path.endsWith('/config') ? 'POST' : 'GET',
+          url: path === '/api/quip/v1/quips' || path === '/api/quip/v1/watch'
+            ? `${path}?session=session-test-1`
+            : path,
+          on: () => {},
+        }
+        await routes.get(path).handler(req, res)
+        assert.equal(seenReq, req)
+        assert.equal(res.statusCode, status, `${path} should return ${status}`)
+        assert.deepEqual(res.headers, { 'Cache-Control': 'no-store' })
+        assert.equal(res.body, expectedBody)
+        assert.equal(res.ended, true)
+        assert.deepEqual(res.events, [])
+      }
+      assert.equal(configEdits.length, editsBefore)
+    }
+
+    mockConnection = { requestRejection: () => undefined }
+    const healthRes = makeRes()
+    await routes.get('/api/quip/v1/health').handler({ method: 'GET', url: '/api/quip/v1/health' }, healthRes)
+    assert.equal(healthRes.statusCode, 200)
+    assert.equal(JSON.parse(healthRes.body).ok, true)
+
+    // 0.3.x 形态：存在 connection 服务但已移除 requestRejection，不传 peer 亦放行
+    mockConnection = {}
+    const v03Res = makeRes()
+    await routes.get('/api/quip/v1/health').handler({ method: 'GET', url: '/api/quip/v1/health' }, v03Res)
+    assert.equal(v03Res.statusCode, 200)
+    assert.equal(JSON.parse(v03Res.body).ok, true)
+
+    // 0.3.x 宿主准入并传入存活 peer 时，即使 connection 服务暂不可用也直接放行
+    mockConnection = undefined
+    const peerRes = makeRes()
+    await routes.get('/api/quip/v1/health').handler({ method: 'GET', url: '/api/quip/v1/health' }, peerRes, { id: 'peer-1' })
+    assert.equal(peerRes.statusCode, 200)
+    assert.equal(JSON.parse(peerRes.body).ok, true)
+
+    // 0.2.x 边界：无 peer 且 connection 缺失时 fail-closed 返回 503
+    const editsBefore503 = configEdits.length
+    for (const [path, method] of [['/api/quip/v1/health', 'GET'], ['/api/quip/v1/config', 'POST']]) {
+      const res = makeRes()
+      await routes.get(path).handler({ method, url: path, on: () => {} }, res)
+      assert.equal(res.statusCode, 503, `${path} should return 503 when connection is missing`)
+      assert.deepEqual(res.headers, { 'Cache-Control': 'no-store' })
+      assert.equal(res.body, 'authentication unavailable')
+      assert.equal(res.ended, true)
+    }
+    assert.equal(configEdits.length, editsBefore503)
+
+    // 0.2.x 边界：requestRejection 抛异常时 fail-closed 返回 503
+    mockConnection = { requestRejection: () => { throw new Error('boom') } }
+    const throwRes = makeRes()
+    await routes.get('/api/quip/v1/health').handler({ method: 'GET', url: '/api/quip/v1/health' }, throwRes)
+    assert.equal(throwRes.statusCode, 503)
+    assert.deepEqual(throwRes.headers, { 'Cache-Control': 'no-store' })
+    assert.equal(throwRes.body, 'authentication unavailable')
+    assert.equal(throwRes.ended, true)
+  } finally {
+    mockConnection = {}
+  }
 }
 
 // ---- 卸载撤销路由、关闭连接、清除刚注册的真实心跳 ----

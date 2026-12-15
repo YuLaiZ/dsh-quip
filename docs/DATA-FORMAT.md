@@ -159,7 +159,7 @@ DSH 要求会话日志 `seq === 行号 - 1` 严格连续，且 `.jsonl.zstd` 为
 | `GET /api/quip/v1/generations` | DSH 认证 | 可选 `session` 过滤、`limit` 限条数（默认 20，正数四舍五入，上限 500）。非空 `session` 与 `ts`（Unix 毫秒）一起传入时按键查询单条全文，不受列表条数限制 | `200` 返回 `{ generations }`，查询范围为缓存的最近 500 条。列表用 `*Chars` 长度替代 `material`、`systemPrompt`、`rawText`、`reasoningText`。全文查询返回包含一条完整记录的数组，未找到时返回空数组 |
 | `POST /api/quip/v1/config` | DSH 认证 | JSON 配置补丁，直接传入或用 `{ config: patch }` 包装 | 保存成功返回 `200 { config }`。非 POST 返回 `405`，缺少 `configEditor` 或插件 entry 返回 `503`，非法 JSON、请求体超过 64 KiB、校验或保存失败返回 `400` |
 
-六条端点统一使用 DSH 宿主的默认认证。JSON 错误响应统一为 `{ error: string }`。`/quips` 或 `/watch` 缺少非空 `session` 时返回 `{ error: "missing session parameter" }`。
+六条端点均声明 `auth: 'required'`：在 DSH `0.3+` 上由宿主 `webServer` 执行 Host/Origin 围栏与凭据准入；在 DSH `0.2.x` 上由插件门卫委托 `connection.requestRejection` 执行同等校验（认证服务不可用时 fail-closed）。鉴权失败返回 `401`（未登录）、`403`（跨站或来源拒绝）或 `503`（认证不可用），均附带 `Cache-Control: no-store`。业务层 JSON 错误响应统一为 `{ error: string }`。`/quips` 或 `/watch` 缺少非空 `session` 时返回 `{ error: "missing session parameter" }`。
 
 启用会话日志写入时，写入器就绪、实例状态未出现 `mismatch`，且尚未尝试写入或最近一次写入成功时，`persistence.ok` 为 `true`。写入失败时记录 `lastError`，下一次成功时清空错误并恢复健康状态，`failed` 保留累计失败次数。
 
