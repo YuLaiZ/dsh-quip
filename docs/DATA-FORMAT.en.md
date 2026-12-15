@@ -129,7 +129,7 @@ Each JSON line contains the following fields:
 
 | Fields | Meaning |
 |---|---|
-| `ts` / `session` / `turn` / `style` | Start time in Unix milliseconds, session ID, turn, and effective style |
+| `ts` / `session` / `turn` / `style` | Start time in Unix milliseconds (cancellation time for queued cancellations; monotonically incremented within the same millisecond to keep `(session, ts)` unique), session ID, turn, and effective style |
 | `outputLanguage` / `effectiveLanguage` | Configured language (`auto` / `zh` / `en`) and the resolved language for this turn (`zh` / `en`). Older records may omit both |
 | `recordSeq` / `step` / `messageId` / `afterSeq` / `afterMessageId` / `turnEndSeq` | Session log coordinates. `recordSeq` is `null` when no session log record was written |
 | `file` | Filename containing the record |
@@ -154,7 +154,7 @@ The generation panel's **Copy location command** requires `find`, `zstd`, and `j
 |---|---|---|---|
 | `GET /api/quip/v1/health` | DSH authentication | No parameters | `200` with `{ ok, name, version, persistence }`. `persistence` contains `enabled`, `ok`, `writerLabel`, `instanceMatch`, `hostSessionUrl`, `writerUrl`, `candidates`, `appended`, `failed`, and `lastError`. With session log writing disabled, `enabled: false, ok: true` |
 | `GET /api/quip/v1/status` | DSH authentication | Optional `uiLanguage=zh\|en` for this response's preview when DSH has no explicit language preference | `200` with `config`, `providers`, `styles`, `outputLanguages`, `autoLanguage`, `stylePrompts`, `stylePromptsByLang`, `stylePromptTemplatesByLang`, `styleFallbacks`, `styleFallbacksByLang`, `neutralFallbacks`, `neutralFallbacksByLang`, `outputRules`, `outputRulesByLang`, `outputRulesAutoByLang`, `outputRuleTemplatesByLang`, `outputRuleTemplatesAutoByLang`, `defaults`, `sessions`, `sessionModels`, `dataDir` |
-| `GET /api/quip/v1/quips` | DSH authentication | Required nonempty `session`. Optional `uiLanguage=zh\|en` for per-session `auto` language selection | `200` with `{ quips, watch }`. The list keeps the newest `historyPerSession` entries after merging log and local records on cold read. `watch` contains `{ enabled, subagent, includeInterrupted, generating }`, with pending turn numbers in ascending order. Missing or empty `session` returns `400` |
+| `GET /api/quip/v1/quips` | DSH authentication | Required nonempty `session`. Optional `uiLanguage=zh\|en` for per-session `auto` language selection | `200` with `{ quips, watch }`. The list keeps the newest `historyPerSession` entries (ordered by ascending turn) after merging log and local records on cold read. `watch` contains `{ enabled, subagent, includeInterrupted, generating }`, where `generating` lists both active and queued turns in the per-session serial queue in ascending order. Missing or empty `session` returns `400` |
 | `GET /api/quip/v1/watch` | DSH authentication | Required nonempty `session` | `200` with `text/event-stream`, initial `retry: 3000` (ms), and a `: ping` heartbeat every 25 seconds. Missing or empty `session` returns `400` |
 | `GET /api/quip/v1/generations` | DSH authentication | Optional `session` filter and `limit` (default 20, positive values rounded and capped at 500). Nonempty `session` plus `ts` (Unix ms) selects one full record and bypasses the list limit | `200` with `{ generations }`, from the 500 most recent cached records. List mode replaces `material`, `systemPrompt`, `rawText`, and `reasoningText` with their `*Chars` lengths. Detail mode returns an array with one full record or an empty array |
 | `POST /api/quip/v1/config` | DSH authentication | JSON configuration patch, either directly or wrapped in `{ config: patch }` | `200` with `{ config }` after saving. A non-POST request returns `405`. Missing `configEditor` or plugin entry returns `503`. Invalid JSON, a body over 64 KiB, or validation or save failure returns `400` |
@@ -163,7 +163,7 @@ All six endpoints use the DSH host’s default authentication. JSON errors use `
 
 With session log writing enabled, `persistence.ok` is true once the writer is ready, its instance status is anything other than `mismatch`, and either no write has been attempted or the latest write succeeded. A write failure sets `lastError`, and the next successful write clears it. `failed` retains the cumulative failure count.
 
-**SSE frames.** Each message carries JSON in a `data:` line. A quip frame contains the runtime entry (record `data` plus `text`, `source`, and `time`). State frames carry `{ state, turn }`. `generating` marks the start, `done` ends an attempt with no quip, and `rewind` invalidates entries from that turn onward. A quip frame itself ends the attempt.
+**SSE frames.** Each message carries JSON in a `data:` line. A quip frame contains the runtime entry (record `data` plus `text`, `source`, and `time`). State frames carry `{ state, turn }`. `generating` is emitted when a turn enters the per-session serial queue (covering both active and queued turns), `done` ends an attempt with no quip, and `rewind` invalidates entries from that turn onward. A quip frame itself ends the attempt.
 
 ---
 

@@ -71,6 +71,10 @@ let streamMode = 'ok'
 let finishGate = null
 let finishGateResolve = null
 let onStreamStart = null
+/** 可选流行为覆盖：(options) => AsyncIterable；测试用完须还原为 null。 */
+let streamOverride = null
+/** 按 sessionId 拦截 readSession：(id) => Promise<snapshot> | Promise；测试用完须删除。 */
+const pendingSessionReads = new Map()
 /** 活会话表（ctx.get('sessions') 的替身）：/quips 的 watch.subagent 优先查这里。 */
 const liveSessions = new Map()
 /** readSession 调用计数：证明「不为判断子代理读日志」。 */
@@ -109,6 +113,7 @@ const ctx = {
     stream: (options) => {
       generatedCalls.push(options)
       onStreamStart?.(options)
+      if (streamOverride !== null) return streamOverride(options)
       if (streamMode === 'hang') {
         return (async function* () {
           yield { type: 'text-delta', index: 0, text: '半句' }
@@ -248,6 +253,11 @@ const ctx = {
       return {
         readSession: async (id) => {
           sessionQueryReads += 1
+          if (pendingSessionReads.has(id)) {
+            const hook = pendingSessionReads.get(id)
+            if (typeof hook === 'function') return await hook(id)
+            await hook
+          }
           return logFixtureOf(id)
         },
       }
@@ -2522,10 +2532,12 @@ const runTurnOn = async (...args) => {
     emitTurnOn(sess, turn, '关闭时仍在生成')
     return promise
   }
-  const [a, b] = [await start(260, 'gatedFinish'), await start(261, 'hang')]
+  const a = await start(260, 'gatedFinish')
   onStreamStart = null
+  const callsBeforeB = generatedCalls.length
+  emitTurnOn(sess, 261, '关闭时仍在排队')
   assert.equal(a.signal.aborted, false)
-  assert.equal(b.signal.aborted, false)
+  assert.equal(generatedCalls.length, callsBeforeB, 'dispose-late: turn B stays queued while turn A is running')
   assert.deepEqual((await watchOf(sess.id)).generating, [260, 261])
   finishA()
   // 让测试在缺帧时明确失败，而非留在永远无法兑现的顶层 await。
@@ -2534,20 +2546,21 @@ const runTurnOn = async (...args) => {
   await disposed
   await drain()
   assert.equal(a.signal.aborted, true, 'dispose saw A in flight even though its quip frame was already sent')
-  assert.equal(b.signal.aborted, true, 'dispose aborted the still-hanging B stream')
+  assert.equal(generatedCalls.length, callsBeforeB, 'dispose-late: queued turn B never invoked llm.stream')
   assert.equal(w.ended, true)
   streamMode = 'ok'
   finishGate = null
   const frames = dataFramesOf(w)
   assert.deepEqual(frames[0], { state: 'generating', turn: 260 }, 'dispose-late: turn A had announced generating')
+  assert.ok(frames.some((f) => f.state === 'generating' && f.turn === 261), 'dispose-late: turn B had announced generating on enqueue')
   const quipFrameA = frames.find((f) => f.turn === 260 && f.text !== undefined)
   assert.ok(quipFrameA, 'dispose-late: turn A pushed its quip frame before the dispose landed')
   assert.equal(frames.some((f) => f.state === 'done' && f.turn === 260), false, 'dispose-late: no extra done after an already pushed quip frame')
-  assert.ok(frames.some((f) => f.state === 'done' && f.turn === 261), 'dispose-late: the in-flight generation without a quip frame still gets done')
+  assert.ok(frames.some((f) => f.state === 'done' && f.turn === 261), 'dispose-late: the queued generation without a quip frame still gets done')
   const tb = await fullTraceOf(261, 'session-dispose-quip')
-  assert.ok(tb, 'dispose-late: the hanging generation is traced')
-  assert.equal(tb.outcome, 'aborted', 'dispose-late: the hanging generation was aborted by the dispose')
-  assert.equal(tb.failure?.code, 'session-disposed', 'dispose-late: the hanging generation keeps the dispose failure code')
+  assert.ok(tb, 'dispose-late: the queued generation is traced')
+  assert.equal(tb.outcome, 'aborted', 'dispose-late: the queued generation was aborted by the dispose')
+  assert.equal(tb.failure?.code, 'session-disposed', 'dispose-late: the queued generation keeps the dispose failure code')
 }
 
 
@@ -3241,6 +3254,756 @@ const regressionSession = (name) => ({
     resolve()
     streamMode = 'ok'
     finishGate = null
+  }
+}
+
+// ---- 会话内顺序生成：队列串行、避重接力、超时隔离、补折协调、乱序自愈与单调时间戳 ----
+{
+  // 1. 同会话严格顺序生成与避重接力
+  {
+    const sess = regressionSession('seq-order-dedupe')
+    await watchOf(sess.id)
+    const watcher = attachWatcher(sess.id)
+    const { promise: gate1, resolve: release1 } = Promise.withResolvers()
+    const { promise: turn1Entered, resolve: signalTurn1 } = Promise.withResolvers()
+    const callsBefore = generatedCalls.length
+    let seqCall = 0
+    streamOverride = (options) => {
+      if (options.sessionId !== sess.id) return okStream('其他会话')
+      seqCall += 1
+      if (seqCall === 1) {
+        signalTurn1()
+        return (async function* () {
+          yield { type: 'text-delta', index: 0, text: '第一轮的独特尾注甲' }
+          await gate1
+          yield { type: 'usage', usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 } }
+          yield { type: 'finish', reason: { kind: 'stop' } }
+        })()
+      }
+      return okStream('第二轮的独特尾注乙')
+    }
+    try {
+      emitTurnOn(sess, 1, '顺序第一轮')
+      await turn1Entered
+      await drain()
+      emitTurnOn(sess, 2, '顺序第二轮')
+      await drain()
+      assert.deepEqual((await watchOf(sess.id)).generating, [1, 2], 'seq-order: both turns report generating while queued')
+      assert.equal(generatedCalls.length, callsBefore + 1, 'seq-order: turn 2 waits in queue while turn 1 is in flight')
+      const earlyFrames = dataFramesOf(watcher)
+      assert.deepEqual(
+        earlyFrames.filter((f) => f.state === 'generating').map((f) => f.turn),
+        [1, 2],
+        'seq-order: SSE emits generating frames on enqueue for both turns',
+      )
+      release1()
+      await wait(60)
+      await drain()
+      assert.equal(generatedCalls.length, callsBefore + 2, 'seq-order: turn 2 invokes llm.stream after turn 1 finishes')
+      const turn2Material = generatedCalls.at(-1).messages[0].content[0].text
+      assert.ok(turn2Material.includes('第一轮的独特尾注甲'), 'seq-order: turn 2 receives turn 1 quip in recent-quips appendix')
+      const quipTurns = dataFramesOf(watcher).filter((f) => f.text !== undefined).map((f) => f.turn)
+      assert.deepEqual(quipTurns, [1, 2], 'seq-order: SSE quip frames arrive strictly in turn order')
+      const t1 = await fullTraceOf(1, sess.id)
+      const t2 = await fullTraceOf(2, sess.id)
+      assert.ok(t1 && t2 && t1.recordSeq < t2.recordSeq, 'seq-order: session log recordSeq increases monotonically by turn')
+      assert.ok(t1.ts < t2.ts, 'seq-order: turn 2 trace is recorded after turn 1')
+    } finally {
+      release1()
+      streamOverride = null
+      disposeSession(sess)
+    }
+  }
+
+  // 2. 排队等待时间不扣减超时额度（QUIP_TIMEOUT_MS = 150）
+  {
+    const sess = regressionSession('queue-timeout-isolation')
+    await watchOf(sess.id)
+    const { promise: turn1Started, resolve: signalTurn1 } = Promise.withResolvers()
+    let callIndex = 0
+    streamOverride = (options) => {
+      if (options.sessionId !== sess.id) return okStream('其他')
+      callIndex += 1
+      if (callIndex === 1) {
+        signalTurn1()
+        return (async function* () {
+          await wait(105)
+          yield { type: 'text-delta', index: 0, text: '第一轮慢响应' }
+          yield { type: 'finish', reason: { kind: 'stop' } }
+        })()
+      }
+      return (async function* () {
+        await wait(65)
+        yield { type: 'text-delta', index: 0, text: '排队后不超时' }
+        yield { type: 'finish', reason: { kind: 'stop' } }
+      })()
+    }
+    try {
+      const wallStart = Date.now()
+      emitTurnOn(sess, 1, '超时测试轮1')
+      await turn1Started
+      emitTurnOn(sess, 2, '超时测试轮2')
+      await wait(240)
+      await drain()
+      const wallMs = Date.now() - wallStart
+      const t1 = await fullTraceOf(1, sess.id)
+      const t2 = await fullTraceOf(2, sess.id)
+      assert.ok(wallMs >= 150, `queue-timeout: combined wall time (${wallMs}ms) exceeds 150ms budget`)
+      assert.equal(t1.outcome, 'ok')
+      assert.equal(t2.outcome, 'ok', 'queue-timeout: queued wait does not eat into turn 2 timeout budget')
+      assert.equal(t2.timedOut, false)
+      assert.equal(t2.text, '排队后不超时')
+      assert.ok(t2.durationMs < 150, `queue-timeout: turn 2 durationMs (${t2.durationMs}ms) measures execution only`)
+    } finally {
+      streamOverride = null
+      disposeSession(sess)
+    }
+  }
+
+  // 3. 跨会话并行不互锁
+  {
+    const sessA = regressionSession('cross-sess-a')
+    const sessB = regressionSession('cross-sess-b')
+    await watchOf(sessA.id)
+    await watchOf(sessB.id)
+    const { promise: gateA, resolve: releaseA } = Promise.withResolvers()
+    const { promise: aEntered, resolve: signalA } = Promise.withResolvers()
+    streamOverride = (options) => {
+      if (options.sessionId === sessA.id) {
+        signalA()
+        return (async function* () {
+          yield { type: 'text-delta', index: 0, text: '会话A等待闸门' }
+          await gateA
+          yield { type: 'finish', reason: { kind: 'stop' } }
+        })()
+      }
+      return okStream('会话B立即完成')
+    }
+    try {
+      emitTurnOn(sessA, 1, '会话A阻塞')
+      await aEntered
+      emitTurnOn(sessB, 1, '会话B并行')
+      await wait(40)
+      await drain()
+      const tb = await fullTraceOf(1, sessB.id)
+      assert.equal(tb?.outcome, 'ok', 'cross-session: session B completes immediately while session A is blocked')
+      assert.equal(tb?.text, '会话B立即完成')
+      assert.deepEqual((await watchOf(sessA.id)).generating, [1], 'cross-session: session A stays in flight')
+      releaseA()
+      await wait(40)
+      await drain()
+      assert.equal((await fullTraceOf(1, sessA.id))?.outcome, 'ok')
+    } finally {
+      releaseA()
+      streamOverride = null
+      disposeSession(sessA)
+      disposeSession(sessB)
+    }
+  }
+
+  // 4. 入队快照会话模型选择
+  {
+    const prevFollow = config.followSessionModel
+    config.followSessionModel = true
+    const sess = regressionSession('snapshot-model')
+    await watchOf(sess.id)
+    const { promise: gate1, resolve: release1 } = Promise.withResolvers()
+    const { promise: t1Entered, resolve: signalT1 } = Promise.withResolvers()
+    streamOverride = (options) => {
+      if (options.sessionId === sess.id && options.messages[0].content[0].text.includes('模型快照轮1')) {
+        signalT1()
+        return (async function* () {
+          yield { type: 'text-delta', index: 0, text: '模型快照1' }
+          await gate1
+          yield { type: 'finish', reason: { kind: 'stop' } }
+        })()
+      }
+      return okStream('模型快照后续')
+    }
+    try {
+      emit({ type: 'model/selection', data: { provider: 'p1', model: 'm1', reasoningEffort: 'low' }, seq: 9401 }, sess)
+      emitTurnOn(sess, 1, '模型快照轮1')
+      await t1Entered
+      emitTurnOn(sess, 2, '在m1下入队')
+      // 轮次 2 入队后立即切模型，不得影响已排队的轮次 2
+      emit({ type: 'model/selection', data: { provider: 'p2', model: 'm2', reasoningEffort: 'high' }, seq: 9402 }, sess)
+      release1()
+      await wait(60)
+      await drain()
+      const t2 = await fullTraceOf(2, sess.id)
+      assert.equal(t2.provider, 'p1', 'model-snapshot: queued turn 2 keeps provider snapshotted at enqueue')
+      assert.equal(t2.model, 'm1', 'model-snapshot: queued turn 2 keeps model snapshotted at enqueue')
+      assert.equal(t2.reasoningEffort, 'low', 'model-snapshot: queued turn 2 keeps effort snapshotted at enqueue')
+      emitTurnOn(sess, 3, '在m2下入队')
+      await wait(60)
+      await drain()
+      const t3 = await fullTraceOf(3, sess.id)
+      assert.equal(t3.provider, 'p2')
+      assert.equal(t3.model, 'm2')
+    } finally {
+      release1()
+      streamOverride = null
+      config.followSessionModel = prevFollow
+      disposeSession(sess)
+    }
+  }
+
+  // 5. 部分 Rewind 只取消排队中的高轮次，不打断低轮次
+  {
+    const sess = regressionSession('partial-rewind')
+    await watchOf(sess.id)
+    const watcher = attachWatcher(sess.id)
+    const { promise: gate1, resolve: release1 } = Promise.withResolvers()
+    const { promise: t1Entered, resolve: signalT1 } = Promise.withResolvers()
+    let call1Options = null
+    streamOverride = (options) => {
+      if (options.sessionId === sess.id && call1Options === null) {
+        call1Options = options
+        signalT1()
+        return (async function* () {
+          yield { type: 'text-delta', index: 0, text: '低轮次不被打断' }
+          await gate1
+          yield { type: 'finish', reason: { kind: 'stop' } }
+        })()
+      }
+      return okStream('回退后新轮2')
+    }
+    try {
+      emitTurnOn(sess, 1, '低轮次运行中')
+      await t1Entered
+      const callsAfterT1 = generatedCalls.length
+      emitTurnOn(sess, 2, '旧轮2排队')
+      emitTurnOn(sess, 3, '旧轮3排队')
+      assert.deepEqual((await watchOf(sess.id)).generating, [1, 2, 3])
+      // 触发 turn 2 rewind 并紧接完成新轮 2
+      emit({ type: 'turn/start', time: Date.now() - 500, data: { turn: 2 }, seq: 9500 }, sess)
+      emit({ type: 'user/message', time: Date.now() - 400, data: { source: { kind: 'user' }, content: [{ type: 'text', text: '新轮2发言' }] }, seq: 9501 }, sess)
+      emit({ type: 'assistant/message', time: Date.now() - 200, data: { turn: 2, step: 1, message: { id: 'pr-new-2', source: { kind: 'model', provider: 'p', model: 'm' }, content: [{ type: 'text', text: '新轮2回复' }] } }, seq: 9502 }, sess)
+      emit({ type: 'turn/end', time: Date.now(), data: { turn: 2, reason: { kind: 'completed' } }, seq: 9503 }, sess)
+      assert.equal(call1Options.signal.aborted, false, 'partial-rewind: running turn 1 is not aborted by rewind(2)')
+      assert.equal(generatedCalls.length, callsAfterT1, 'partial-rewind: old queued turns 2 & 3 never called llm.stream')
+      const genRes = makeRes()
+      await routes.get('/api/quip/v1/generations').handler({ url: `/api/quip/v1/generations?session=${encodeURIComponent(sess.id)}&limit=10` }, genRes)
+      const cancelled = JSON.parse(genRes.body).generations
+      const oldT2 = cancelled.find((r) => r.turn === 2 && r.outcome === 'aborted')
+      const oldT3 = cancelled.find((r) => r.turn === 3 && r.outcome === 'aborted')
+      assert.equal(oldT2?.failure?.code, 'turn-rewound', 'partial-rewind: old queued turn 2 logs turn-rewound')
+      assert.equal(oldT3?.failure?.code, 'turn-rewound', 'partial-rewind: old queued turn 3 logs turn-rewound')
+      const framesBeforeRelease = dataFramesOf(watcher)
+      assert.equal(framesBeforeRelease.some((f) => f.state === 'done' && (f.turn === 2 || f.turn === 3)), false,
+        'partial-rewind: rewind emits rewind frame without redundant done for queued turns')
+      assert.ok(framesBeforeRelease.some((f) => f.state === 'rewind' && f.turn === 2))
+      release1()
+      await wait(60)
+      await drain()
+      const t1 = await fullTraceOf(1, sess.id)
+      const newT2 = await fullTraceOf(2, sess.id)
+      assert.equal(t1.outcome, 'ok')
+      assert.equal(newT2.outcome, 'ok', 'partial-rewind: new turn 2 executes after turn 1 completes')
+      assert.ok(t1.ts < newT2.ts)
+    } finally {
+      release1()
+      streamOverride = null
+      disposeSession(sess)
+    }
+  }
+
+  // 6. 热重载异步补折与实时轮次的顺序协调（含排序插队、空轮与前情不误删）
+  {
+    // 分支一 + 队列按 turn 升序插队
+    const sess = regressionSession('rebuild-coord-ok')
+    await watchOf(sess.id)
+    const { promise: rebuildGate1, resolve: releaseRebuild1 } = Promise.withResolvers()
+    const { promise: rebuildGate11, resolve: releaseRebuild11 } = Promise.withResolvers()
+    const { promise: gate10, resolve: release10 } = Promise.withResolvers()
+    const { promise: t10Entered, resolve: signalT10 } = Promise.withResolvers()
+    const base = Date.now() - 10_000
+    let readCount = 0
+    pendingSessionReads.set(sess.id, async () => {
+      readCount += 1
+      if (readCount === 1) {
+        await rebuildGate1
+        return {
+          events: [
+            { type: 'turn/start', seq: 1, time: base, data: { turn: 1 } },
+            { type: 'user/message', seq: 2, time: base + 100, data: { source: { kind: 'user' }, content: [{ type: 'text', text: '补折轮1发言' }] } },
+            { type: 'assistant/message', seq: 3, time: base + 200, data: { turn: 1, step: 1, message: { id: 'rb1', source: { kind: 'model', provider: 'p', model: 'm' }, content: [{ type: 'text', text: '补折轮1回复' }] } } },
+          ],
+        }
+      }
+      await rebuildGate11
+      return {
+        events: [
+          { type: 'turn/start', seq: 110, time: base + 5000, data: { turn: 11 } },
+          { type: 'user/message', seq: 111, time: base + 5100, data: { source: { kind: 'user' }, content: [{ type: 'text', text: '补折轮11插队' }] } },
+          { type: 'assistant/message', seq: 112, time: base + 5200, data: { turn: 11, step: 1, message: { id: 'rb11', source: { kind: 'model', provider: 'p', model: 'm' }, content: [{ type: 'text', text: '补折轮11回复' }] } } },
+        ],
+      }
+    })
+    try {
+      const callsBefore = generatedCalls.length
+      emit({ type: 'turn/end', time: base + 500, data: { turn: 1, reason: { kind: 'completed' } }, seq: 4 }, sess)
+      emitTurnOn(sess, 2, '实时轮2等补折轮1')
+      await drain()
+      assert.equal(generatedCalls.length, callsBefore, 'rebuild-coord: live turn 2 waits for lower-turn pending rebuild 1')
+      releaseRebuild1()
+      await wait(60)
+      await drain()
+      const t1 = await fullTraceOf(1, sess.id)
+      const t2 = await fullTraceOf(2, sess.id)
+      assert.ok(t1 && t2 && t1.ts < t2.ts, 'rebuild-coord: rebuilt turn 1 executes before live turn 2')
+
+      // 插队验证：turn 10 持闸门期间，turn 12 先入队、晚归补折 turn 11 插入到 turn 12 之前
+      streamOverride = (options) => {
+        if (options.sessionId === sess.id && options.messages[0].content[0].text.includes('闸门轮10')) {
+          signalT10()
+          return (async function* () {
+            yield { type: 'text-delta', index: 0, text: '闸门10' }
+            await gate10
+            yield { type: 'finish', reason: { kind: 'stop' } }
+          })()
+        }
+        return okStream('插队后顺序完成')
+      }
+      emitTurnOn(sess, 10, '闸门轮10')
+      await t10Entered
+      emit({ type: 'turn/end', time: base + 5500, data: { turn: 11, reason: { kind: 'completed' } }, seq: 113 }, sess)
+      emitTurnOn(sess, 12, '先入队的高轮次12')
+      await drain()
+      // 在 turn 10 仍在运行期间放行 turn 11 的补折，使其插入 queue.pending 中 turn 12 之前
+      releaseRebuild11()
+      await drain()
+      release10()
+      await wait(80)
+      await drain()
+      const t11 = await fullTraceOf(11, sess.id)
+      const t12 = await fullTraceOf(12, sess.id)
+      assert.ok(t11 && t12 && t11.ts < t12.ts, 'rebuild-coord: late-arriving turn 11 inserts ahead of queued turn 12')
+    } finally {
+      releaseRebuild1()
+      releaseRebuild11()
+      release10()
+      streamOverride = null
+      pendingSessionReads.delete(sess.id)
+      disposeSession(sess)
+    }
+
+    // 分支二：补折为空轮发 done 不发 generating，随后 turn 2 立即执行
+    const sessEmpty = regressionSession('rebuild-coord-empty')
+    await watchOf(sessEmpty.id)
+    const watcherEmpty = attachWatcher(sessEmpty.id)
+    const { promise: emptyGate, resolve: releaseEmpty } = Promise.withResolvers()
+    const baseEmpty = Date.now() - 5000
+    pendingSessionReads.set(sessEmpty.id, async () => {
+      await emptyGate
+      return { events: [{ type: 'turn/start', seq: 1, time: baseEmpty, data: { turn: 1 } }] }
+    })
+    try {
+      const callsBefore = generatedCalls.length
+      emit({ type: 'turn/end', time: baseEmpty + 200, data: { turn: 1, reason: { kind: 'completed' } }, seq: 2 }, sessEmpty)
+      emitTurnOn(sessEmpty, 2, '空补折之后的轮2')
+      await drain()
+      assert.equal(generatedCalls.length, callsBefore, 'rebuild-empty: turn 2 waits while turn 1 rebuild is pending')
+      const preFrames = dataFramesOf(watcherEmpty)
+      assert.equal(preFrames.some((f) => f.state === 'generating' && f.turn === 1), false,
+        'rebuild-empty: rebuild does not pre-announce generating for empty turn')
+      releaseEmpty()
+      await wait(60)
+      await drain()
+      const postFrames = dataFramesOf(watcherEmpty)
+      assert.ok(postFrames.some((f) => f.state === 'done' && f.turn === 1), 'rebuild-empty: empty rebuild emits done')
+      assert.equal(postFrames.some((f) => f.state === 'generating' && f.turn === 1), false)
+      assert.equal((await fullTraceOf(2, sessEmpty.id))?.outcome, 'ok', 'rebuild-empty: turn 2 runs after empty rebuild settles')
+    } finally {
+      releaseEmpty()
+      pendingSessionReads.delete(sessEmpty.id)
+      disposeSession(sessEmpty)
+    }
+
+    // 分支三：补折晚归不误删已记录的更高轮次前情摘要
+    const prevRecent = config.includeRecentContext
+    const sessCtx = regressionSession('rebuild-summary-keep')
+    await watchOf(sessCtx.id)
+    const { promise: ctxGate, resolve: releaseCtx } = Promise.withResolvers()
+    const baseCtx = Date.now() - 8000
+    pendingSessionReads.set(sessCtx.id, async () => {
+      await ctxGate
+      return {
+        events: [
+          { type: 'turn/start', seq: 1, time: baseCtx, data: { turn: 1 } },
+          { type: 'user/message', seq: 2, time: baseCtx + 100, data: { source: { kind: 'user' }, content: [{ type: 'text', text: '补折一号摘要内容' }] } },
+          { type: 'assistant/message', seq: 3, time: baseCtx + 200, data: { turn: 1, step: 1, message: { id: 'rc1', source: { kind: 'model', provider: 'p', model: 'm' }, content: [{ type: 'text', text: '一号回复' }] } } },
+        ],
+      }
+    })
+    try {
+      emit({ type: 'turn/end', time: baseCtx + 300, data: { turn: 1, reason: { kind: 'completed' } }, seq: 4 }, sessCtx)
+      // turn 2 走实时 folding 先完成 finishTurn（记录 turn 2 摘要），随后放行 turn 1 补折
+      emitTurnOn(sessCtx, 2, '实时二号摘要内容')
+      await drain()
+      releaseCtx()
+      await wait(60)
+      await drain()
+      config.includeRecentContext = true
+      emitTurnOn(sessCtx, 3, '第三轮检查前情')
+      await wait(60)
+      await drain()
+      const call3 = generatedCalls.filter((c) => c.sessionId === sessCtx.id).at(-1)
+      const mat3 = call3.messages[0].content[0].text
+      assert.ok(mat3.includes('补折一号摘要内容'), 'rebuild-summary: turn 3 context keeps rebuilt turn 1 summary')
+      assert.ok(mat3.includes('实时二号摘要内容'), 'rebuild-summary: late turn 1 rebuild did not prune earlier-recorded turn 2 summary')
+    } finally {
+      releaseCtx()
+      pendingSessionReads.delete(sessCtx.id)
+      if (prevRecent === undefined) delete config.includeRecentContext
+      else config.includeRecentContext = prevRecent
+      disposeSession(sessCtx)
+    }
+  }
+
+  // 6a. 热重载补折期间回退，旧分支补折不反杀新分支
+  {
+    const sess = regressionSession('rebuild-rewind-race')
+    await watchOf(sess.id)
+    const watcher = attachWatcher(sess.id)
+    const { promise: gate5, resolve: release5 } = Promise.withResolvers()
+    const sameMs = Date.now()
+    pendingSessionReads.set(sess.id, async () => {
+      await gate5
+      return {
+        events: [
+          { type: 'turn/start', seq: 50, time: sameMs - 1000, data: { turn: 5 } },
+          { type: 'user/message', seq: 51, time: sameMs - 900, data: { source: { kind: 'user' }, content: [{ type: 'text', text: '旧分支五轮' }] } },
+          { type: 'assistant/message', seq: 52, time: sameMs - 500, data: { turn: 5, step: 1, message: { id: 'old5', source: { kind: 'model', provider: 'p', model: 'm' }, content: [{ type: 'text', text: '旧分支回复' }] } } },
+        ],
+      }
+    })
+    try {
+      const callsBefore = generatedCalls.length
+      // 不带 seq、同毫秒触发：使 followsRewinds(sameMs >= sameMs) 放行，专靠 !item.cancelled 与 pendingRebuilds 判定拦截
+      emit({ type: 'turn/end', time: sameMs, data: { turn: 5, reason: { kind: 'completed' } } }, sess)
+      emit({ type: 'turn/start', time: sameMs, data: { turn: 5 } }, sess)
+      assert.ok(dataFramesOf(watcher).some((f) => f.state === 'rewind' && f.turn === 5),
+        'rebuild-rewind: turn/start detects pending rebuild and broadcasts rewind')
+      release5()
+      await wait(40)
+      await drain()
+      assert.equal(generatedCalls.length, callsBefore,
+        'rebuild-rewind: cancelled old rebuild does not enqueue or invoke llm.stream')
+      // 完成新分支第 5 轮
+      emit({ type: 'user/message', time: sameMs + 10, data: { source: { kind: 'user' }, content: [{ type: 'text', text: '新分支五轮发言' }] } }, sess)
+      emit({ type: 'assistant/message', time: sameMs + 20, data: { turn: 5, step: 1, message: { id: 'new5', source: { kind: 'model', provider: 'p', model: 'm' }, content: [{ type: 'text', text: '新分支五轮回复' }] } } }, sess)
+      emit({ type: 'turn/end', time: sameMs + 30, data: { turn: 5, reason: { kind: 'completed' } } }, sess)
+      await wait(60)
+      await drain()
+      assert.equal(generatedCalls.length, callsBefore + 1)
+      assert.ok(generatedCalls.at(-1).messages[0].content[0].text.includes('新分支五轮发言'),
+        'rebuild-rewind: new branch turn 5 completes cleanly')
+    } finally {
+      release5()
+      pendingSessionReads.delete(sess.id)
+      disposeSession(sess)
+    }
+  }
+
+  // 7. 排队期间关闭总开关（enabled = false）
+  {
+    const sess = regressionSession('disable-while-queued')
+    await watchOf(sess.id)
+    const watcher = attachWatcher(sess.id)
+    const { promise: gate1, resolve: release1 } = Promise.withResolvers()
+    const { promise: t1Entered, resolve: signalT1 } = Promise.withResolvers()
+    streamOverride = (options) => {
+      if (options.sessionId === sess.id) {
+        signalT1()
+        return (async function* () {
+          yield { type: 'text-delta', index: 0, text: '关闭前轮1' }
+          await gate1
+          yield { type: 'finish', reason: { kind: 'stop' } }
+        })()
+      }
+      return okStream('不应触发')
+    }
+    try {
+      emitTurnOn(sess, 1, '开着总开关入队1')
+      await t1Entered
+      const callsAfterT1 = generatedCalls.length
+      emitTurnOn(sess, 2, '排队轮2')
+      assert.deepEqual((await watchOf(sess.id)).generating, [1, 2])
+      config.enabled = false
+      release1()
+      await wait(60)
+      await drain()
+      assert.equal(generatedCalls.length, callsAfterT1, 'disable-queued: turn 2 skips llm.stream when disabled while queued')
+      assert.equal(await fullTraceOf(2, sess.id), undefined, 'disable-queued: turn 2 does not write a generation trace')
+      assert.ok(dataFramesOf(watcher).some((f) => f.state === 'done' && f.turn === 2), 'disable-queued: turn 2 broadcasts done')
+      assert.deepEqual((await watchOf(sess.id)).generating, [], 'disable-queued: generating list drains cleanly')
+    } finally {
+      config.enabled = true
+      release1()
+      streamOverride = null
+      disposeSession(sess)
+    }
+  }
+
+  // 8. mergeQuips 与 pushQuip 历史乱序自愈
+  {
+    const prevCap = config.historyPerSession
+    const outOfOrderEvents = [
+      { type: 'plugin:dsh-quip/quip', seq: 1, time: 1000, ignorable: true, data: currentRecord(7, 1, 'model', '乱序句7') },
+      { type: 'plugin:dsh-quip/quip', seq: 2, time: 2000, ignorable: true, data: currentRecord(8, 1, 'model', '乱序句8') },
+      { type: 'plugin:dsh-quip/quip', seq: 3, time: 3000, ignorable: true, data: currentRecord(9, 1, 'model', '乱序句9') },
+      { type: 'plugin:dsh-quip/quip', seq: 4, time: 3500, ignorable: true, data: currentRecord(10, 1, 'model', '乱序句10') },
+      { type: 'plugin:dsh-quip/quip', seq: 5, time: 5000, ignorable: true, data: currentRecord(11, 1, 'model', '乱序句11（晚完成）') },
+      { type: 'plugin:dsh-quip/quip', seq: 6, time: 4000, ignorable: true, data: currentRecord(12, 1, 'model', '乱序句12（先完成）') },
+    ]
+    pendingSessionReads.set('session-regression-ooo-all', async () => ({ events: outOfOrderEvents }))
+    pendingSessionReads.set('session-regression-ooo-cap4', async () => ({ events: outOfOrderEvents }))
+    const sessLive = regressionSession('pushquip-ooo')
+    await watchOf(sessLive.id)
+    const baseLive = Date.now() - 4000
+    pendingSessionReads.set(sessLive.id, async () => ({
+      events: [
+        { type: 'turn/start', seq: 10, time: baseLive, data: { turn: 10 } },
+        { type: 'user/message', seq: 11, time: baseLive + 100, data: { source: { kind: 'user' }, content: [{ type: 'text', text: '后推入的轮10' }] } },
+        { type: 'assistant/message', seq: 12, time: baseLive + 200, data: { turn: 10, step: 1, message: { id: 'pq10', source: { kind: 'model', provider: 'p', model: 'm' }, content: [{ type: 'text', text: '轮10回复' }] } } },
+      ],
+    }))
+    try {
+      config.historyPerSession = 32
+      assert.deepEqual(
+        (await readQuips('session-regression-ooo-all')).quips.map((q) => q.turn),
+        [7, 8, 9, 10, 11, 12],
+        'mergeQuips: restores ascending turn order despite inverted timestamps',
+      )
+      // historyPerSession 有效下限为 4：截断时保留最新 4 轮 [9, 10, 11, 12]
+      config.historyPerSession = 4
+      assert.deepEqual(
+        (await readQuips('session-regression-ooo-cap4')).quips.map((q) => q.turn),
+        [9, 10, 11, 12],
+        'mergeQuips: truncation keeps newest 4 turns in ascending turn order',
+      )
+
+      // pushQuip 有序插入与截断：先推送 11..14，再通过无前置 turn/start 的补折推入更旧的 turn 10
+      config.historyPerSession = 4
+      for (const turn of [11, 12, 13, 14]) emitTurnOn(sessLive, turn, `先推入轮${turn}`)
+      await wait(80)
+      await drain()
+      emit({ type: 'turn/end', time: baseLive + 300, data: { turn: 10, reason: { kind: 'completed' } }, seq: 13 }, sessLive)
+      await wait(60)
+      await drain()
+      assert.deepEqual(
+        (await readQuips(sessLive.id)).quips.map((q) => q.turn),
+        [11, 12, 13, 14],
+        'pushQuip: inserts turn 10 in order and drops oldest turn 10 when exceeding limit 4',
+      )
+    } finally {
+      config.historyPerSession = prevCap
+      pendingSessionReads.delete('session-regression-ooo-all')
+      pendingSessionReads.delete('session-regression-ooo-cap4')
+      pendingSessionReads.delete(sessLive.id)
+      disposeSession(sessLive)
+    }
+  }
+
+  // 9. dispose 后同 sessionId 立即重开隔离（含 releaseInFlight、队列与 pendingRebuilds 双引用核对）
+  {
+    const sameId = 'session-regression-reopen-inflight'
+    const s1 = { id: sameId, header: { origin: null, delegationDepth: 0 } }
+    const s2 = { id: sameId, header: { origin: null, delegationDepth: 0 } }
+    const { promise: gate1, resolve: release1 } = Promise.withResolvers()
+    const { promise: gate2, resolve: release2 } = Promise.withResolvers()
+    const { promise: s1In, resolve: signalS1 } = Promise.withResolvers()
+    const { promise: s2In, resolve: signalS2 } = Promise.withResolvers()
+    let reopenCall = 0
+    streamOverride = (options) => {
+      if (options.sessionId !== sameId) return okStream('其他')
+      reopenCall += 1
+      if (reopenCall === 1) {
+        signalS1()
+        return (async function* () {
+          yield { type: 'text-delta', index: 0, text: '旧会话流' }
+          await gate1
+          yield { type: 'finish', reason: { kind: 'stop' } }
+        })()
+      }
+      if (reopenCall === 2) {
+        signalS2()
+        return (async function* () {
+          yield { type: 'text-delta', index: 0, text: '新会话流' }
+          await gate2
+          yield { type: 'finish', reason: { kind: 'stop' } }
+        })()
+      }
+      return okStream('新会话轮2')
+    }
+    try {
+      emitTurnOn(s1, 1, '旧实例轮1')
+      await s1In
+      disposeSession(s1)
+      emitTurnOn(s2, 1, '同ID新实例轮1')
+      await s2In
+      // 放行旧实例流并等其 finally 执行 releaseInFlight 与 drainSessionQueue finally
+      release1()
+      await wait(30)
+      await drain()
+      assert.deepEqual((await watchOf(sameId)).generating, [1],
+        'reopen-isolation: old releaseInFlight does not clear new session abortsInFlight entry')
+      // 再入队新实例轮 2：旧队列退场不得删除新实例在 sessionQueues 中的队列，轮 2 必须仍排队
+      const callsBeforeS2Turn2 = generatedCalls.length
+      emitTurnOn(s2, 2, '同ID新实例轮2')
+      await drain()
+      assert.equal(generatedCalls.length, callsBeforeS2Turn2,
+        'reopen-isolation: old queue exit does not delete new session queue entry')
+      assert.deepEqual((await watchOf(sameId)).generating, [1, 2])
+      release2()
+      await wait(60)
+      await drain()
+      assert.equal((await fullTraceOf(1, sameId))?.outcome, 'ok')
+      assert.equal((await fullTraceOf(1, sameId))?.text, '新会话流')
+      assert.equal((await fullTraceOf(2, sameId))?.outcome, 'ok')
+    } finally {
+      release1()
+      release2()
+      streamOverride = null
+      disposeSession(s2)
+    }
+
+    // 跨代 pendingRebuilds 清理双引用核对
+    const sameRebuildId = 'session-regression-reopen-rebuild'
+    const r1 = { id: sameRebuildId, header: { origin: null, delegationDepth: 0 } }
+    const r2 = { id: sameRebuildId, header: { origin: null, delegationDepth: 0 } }
+    const { promise: rGate1, resolve: releaseR1 } = Promise.withResolvers()
+    const { promise: rGate2, resolve: releaseR2 } = Promise.withResolvers()
+    const baseR = Date.now() - 4000
+    let rRead = 0
+    pendingSessionReads.set(sameRebuildId, async () => {
+      rRead += 1
+      if (rRead === 1) {
+        await rGate1
+        return {
+          events: [
+            { type: 'turn/start', seq: 1, time: baseR, data: { turn: 1 } },
+            { type: 'user/message', seq: 2, time: baseR + 100, data: { source: { kind: 'user' }, content: [{ type: 'text', text: '旧补折' }] } },
+            { type: 'assistant/message', seq: 3, time: baseR + 200, data: { turn: 1, step: 1, message: { id: 'rr1', source: { kind: 'model', provider: 'p', model: 'm' }, content: [{ type: 'text', text: '旧回复' }] } } },
+          ],
+        }
+      }
+      await rGate2
+      return {
+        events: [
+          { type: 'turn/start', seq: 1, time: baseR, data: { turn: 1 } },
+          { type: 'user/message', seq: 2, time: baseR + 100, data: { source: { kind: 'user' }, content: [{ type: 'text', text: '新补折轮1' }] } },
+          { type: 'assistant/message', seq: 3, time: baseR + 200, data: { turn: 1, step: 1, message: { id: 'rr2', source: { kind: 'model', provider: 'p', model: 'm' }, content: [{ type: 'text', text: '新回复1' }] } } },
+        ],
+      }
+    })
+    try {
+      const callsBefore = generatedCalls.length
+      emit({ type: 'turn/end', time: baseR + 300, data: { turn: 1, reason: { kind: 'completed' } }, seq: 4 }, r1)
+      disposeSession(r1)
+      emit({ type: 'turn/end', time: baseR + 300, data: { turn: 1, reason: { kind: 'completed' } }, seq: 4 }, r2)
+      // 先放行旧实例 r1 的补折并等其 finally 执行完，再发 r2 的轮 2，确保检测 pendingRebuilds 表项仍在
+      releaseR1()
+      await drain()
+      await wait(20)
+      emitTurnOn(r2, 2, '新实例轮2等待新补折轮1')
+      await drain()
+      assert.equal(generatedCalls.length, callsBefore,
+        'reopen-rebuild: old rebuild cleanup does not delete new session pendingRebuilds entry')
+      releaseR2()
+      await wait(60)
+      await drain()
+      const rt1 = await fullTraceOf(1, sameRebuildId)
+      const rt2 = await fullTraceOf(2, sameRebuildId)
+      assert.ok(rt1 && rt2 && rt1.ts < rt2.ts, 'reopen-rebuild: new turn 1 executes ahead of new turn 2')
+    } finally {
+      releaseR1()
+      releaseR2()
+      pendingSessionReads.delete(sameRebuildId)
+      disposeSession(r2)
+    }
+  }
+
+  // 10. 批量取消的记录 ts 唯一、展示方向正确、以及耗时非负守卫
+  {
+    const sessA = regressionSession('batch-cancel-ts')
+    const sessB = regressionSession('non-neg-timing')
+    await watchOf(sessA.id)
+    await watchOf(sessB.id)
+    const { promise: gate11, resolve: release11 } = Promise.withResolvers()
+    const { promise: t11In, resolve: signalT11 } = Promise.withResolvers()
+    streamOverride = (options) => {
+      if (options.sessionId === sessA.id) {
+        signalT11()
+        return (async function* () {
+          yield { type: 'text-delta', index: 0, text: '阻塞轮11' }
+          await gate11
+          yield { type: 'finish', reason: { kind: 'stop' } }
+        })()
+      }
+      return okStream('同毫秒紧接出队成功')
+    }
+    try {
+      emitTurnOn(sessA, 11, '阻塞轮11')
+      await t11In
+      // 排队 8 个轮次，确保单调分配器 lastTraceTs 超前真实时钟数毫秒
+      for (let turn = 12; turn <= 19; turn += 1) {
+        emitTurnOn(sessA, turn, `排队轮${turn}`)
+      }
+      disposeSession(sessA)
+      // 同毫秒内紧接着为会话 B 出队生成（锁定 startedAt 取 Date.now() 而非 nextTraceTs()）
+      emitTurnOn(sessB, 1, '同毫秒紧接生成')
+      release11()
+      await wait(60)
+      await drain()
+
+      const listRes = makeRes()
+      await routes.get('/api/quip/v1/generations').handler({ url: `/api/quip/v1/generations?session=${encodeURIComponent(sessA.id)}&limit=20` }, listRes)
+      const cancelledList = JSON.parse(listRes.body).generations.filter((r) => r.turn >= 12 && r.turn <= 19)
+      assert.equal(cancelledList.length, 8, 'batch-cancel: all 8 queued turns are recorded')
+      assert.deepEqual(
+        cancelledList.map((r) => r.turn),
+        [19, 18, 17, 16, 15, 14, 13, 12],
+        'batch-cancel: GET /generations displays cancelled turns newest-first (descending)',
+      )
+      const ascCancelled = [...cancelledList].reverse()
+      for (let i = 1; i < ascCancelled.length; i += 1) {
+        assert.ok(ascCancelled[i - 1].ts < ascCancelled[i].ts,
+          `batch-cancel: ts is strictly increasing (${ascCancelled[i - 1].ts} < ${ascCancelled[i].ts})`)
+      }
+      // 逐条按 session + ts 精准命中对应 turn（不串行）
+      for (const item of ascCancelled) {
+        const single = makeRes()
+        await routes.get('/api/quip/v1/generations').handler({ url: `/api/quip/v1/generations?session=${encodeURIComponent(sessA.id)}&ts=${item.ts}` }, single)
+        const hits = JSON.parse(single.body).generations
+        assert.equal(hits.length, 1)
+        assert.equal(hits[0].turn, item.turn, `batch-cancel: GET /generations?ts=${item.ts} matches exact turn ${item.turn}`)
+      }
+      // 核对 JSONL 物理追加顺序为 turn 升序 [12..19]
+      const genFiles = readdirSync(join(dataDir, 'generations')).filter((n) => n.endsWith('.jsonl')).sort()
+      const diskLines = genFiles.flatMap((name) =>
+        readFileSync(join(dataDir, 'generations', name), 'utf8')
+          .split('\n')
+          .filter((l) => l.trim() !== '')
+          .map((l) => JSON.parse(l)),
+      ).filter((r) => r.session === sessA.id && r.turn >= 12 && r.turn <= 19)
+      assert.deepEqual(
+        diskLines.map((r) => r.turn),
+        [12, 13, 14, 15, 16, 17, 18, 19],
+        'batch-cancel: JSONL physical append order is ascending by turn',
+      )
+
+      const tb = await fullTraceOf(1, sessB.id)
+      assert.equal(tb.outcome, 'ok')
+      assert.ok(tb.timing.routeMs >= 0, `batch-cancel: routeMs (${tb.timing.routeMs}) must be non-negative`)
+      assert.ok(tb.timing.streamMs >= 0, `batch-cancel: streamMs (${tb.timing.streamMs}) must be non-negative`)
+      assert.ok(tb.durationMs >= 0, `batch-cancel: durationMs (${tb.durationMs}) must be non-negative`)
+    } finally {
+      release11()
+      streamOverride = null
+      disposeSession(sessB)
+    }
   }
 }
 

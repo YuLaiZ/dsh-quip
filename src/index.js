@@ -93,6 +93,14 @@ const HOST_VERSION = typeof process.env.DSH_CLIENT_VERSION === 'string' && proce
   ? process.env.DSH_CLIENT_VERSION
   : null
 
+/** 进程级单调时间戳分配器（仅用于 trace.ts，确保同毫秒批量取消不撞唯一键）。 */
+let lastTraceTs = 0
+function nextTraceTs() {
+  const now = Date.now()
+  lastTraceTs = now > lastTraceTs ? now : lastTraceTs + 1
+  return lastTraceTs
+}
+
 /**
  * header 形态的子代理判定：看 `origin === 'subagent'` 或 `delegationDepth > 0`
  * （header 形态随版本演进，识别不出就不过滤）。
@@ -269,8 +277,12 @@ export function apply(ctx, config) {
   const liveBranches = new Map()
   /** 关闭按实例标记，依赖宿主 prepare() 每次新建 Session 实例的契约。升级宿主时需复核。 */
   const disposedSessions = new WeakSet()
-  /** 在途任务按会话和轮次索引，退场时用任务引用核对归属。 */
+  /** 在途任务按会话和轮次索引（含运行中与排队中），退场时用任务引用核对归属。 */
   const abortsInFlight = new Map()
+  /** 会话级串行生成队列，保证同会话按 turn 升序执行。 */
+  const sessionQueues = new Map()
+  /** 进行中的异步日志补折（轮次中途重载），防止高轮次抢跑并承接回退取消。 */
+  const pendingRebuilds = new Map()
   const generationStore = createGenerationStore(ctx)
   /** 会话日志写入器：首次需要时解析并缓存。 */
   let writerPromise = null
@@ -396,7 +408,24 @@ export function apply(ctx, config) {
       quips.set(sessionId, list)
       incompleteSessions.add(sessionId)
     }
-    list.push(entry)
+    if (list.length === 0 || list.at(-1).turn < record.turn) {
+      list.push(entry)
+    } else {
+      let inserted = false
+      for (let i = list.length - 1; i >= 0; i--) {
+        if (list[i].turn === entry.turn) {
+          list[i] = entry
+          inserted = true
+          break
+        }
+        if (list[i].turn < entry.turn) {
+          list.splice(i + 1, 0, entry)
+          inserted = true
+          break
+        }
+      }
+      if (!inserted) list.unshift(entry)
+    }
     const limit = historyLimit()
     // 截断实际发生才标记：没截过就说明缓存从未缺过条目，补读没有依据也不必要
     if (list.length > limit) {
@@ -490,7 +519,7 @@ export function apply(ctx, config) {
     for (const list of lists) {
       for (const entry of list) byTurn.set(entry.turn, entry)
     }
-    return [...byTurn.values()].sort((left, right) => (left.time - right.time) || (left.turn - right.turn))
+    return [...byTurn.values()].sort((left, right) => (left.turn - right.turn) || (left.time - right.time))
   }
 
   /**
@@ -528,14 +557,10 @@ export function apply(ctx, config) {
       : merged)
   }
 
-  /** 记录一轮完成的轻量摘要：先裁掉 `>= summary.turn` 的失效条目再追加，与 turn/start 清理构成双保险。 */
+  /** 记录一轮完成的轻量摘要：按 turn 去重并升序保留，不再裁掉更高轮次摘要。 */
   function recordTurnSummary(sessionId, summary) {
     if (!summary || !Number.isInteger(summary.turn) || summary.turn < 0) return
-    pruneTurnSummariesFrom(sessionId, summary.turn)
-    const list = recentTurnSummaries.get(sessionId) ?? []
-    list.push(summary)
-    if (list.length > RECENT_SUMMARY_CACHE_LIMIT) list.splice(0, list.length - RECENT_SUMMARY_CACHE_LIMIT)
-    recentTurnSummaries.set(sessionId, list)
+    mergeTurnSummaries(sessionId, [summary], { preferExisting: false })
   }
 
   /**
@@ -633,7 +658,7 @@ export function apply(ctx, config) {
     return [...(abortsInFlight.get(sessionId)?.keys() ?? [])].sort((a, b) => a - b)
   }
 
-  /** 裁掉旧分支，取消在途任务，并通知已订阅的客户端。 */
+  /** 裁掉旧分支，取消受影响的补折与在途/排队任务，并通知已订阅的客户端。 */
   function rewindSessionQuips(sessionId, turn, event) {
     const branch = liveBranches.get(sessionId) ?? { maxTurn: turn, rewinds: [] }
     recordRewind(branch, turn, event)
@@ -641,13 +666,23 @@ export function apply(ctx, config) {
     liveBranches.set(sessionId, branch)
     const list = quips.get(sessionId)
     if (list !== undefined) quips.set(sessionId, list.filter((entry) => entry.turn < turn))
-    const controllers = abortsInFlight.get(sessionId)
-    for (const [pendingTurn, task] of controllers ?? []) {
-      if (pendingTurn < turn) continue
-      controllers.delete(pendingTurn)
-      task.cancel('turn-rewound')
+    const rebuilds = pendingRebuilds.get(sessionId)
+    if (rebuilds !== undefined) {
+      for (const item of rebuilds) {
+        if (item.turn >= turn) item.cancelled = true
+      }
     }
-    if (controllers?.size === 0) abortsInFlight.delete(sessionId)
+    const controllers = abortsInFlight.get(sessionId)
+    if (controllers !== undefined) {
+      const toCancel = [...controllers.entries()]
+        .filter(([pendingTurn]) => pendingTurn >= turn)
+        .sort(([a], [b]) => a - b)
+      for (const [pendingTurn, task] of toCancel) {
+        controllers.delete(pendingTurn)
+        task.cancel('turn-rewound')
+      }
+      if (controllers.size === 0) abortsInFlight.delete(sessionId)
+    }
     broadcast(sessionId, { state: 'rewind', turn })
   }
 
@@ -720,126 +755,40 @@ export function apply(ctx, config) {
     return configured
   }
 
-  /**
-   * 生成一句俏皮话（fire-and-forget；所有异常吞掉并按配置降级）。
-   * 每次尝试（含跳过与失败）都会记入生成过程记录。
-   *
-   * SSE 状态帧契约（与 client 侧约定）：进入时广播 `{ state: 'generating', turn }`；
-   * 结束时若这次尝试**没有**推出 quip 帧（跳过、空输出且无兜底、失败且无兜底、被中止…）
-   * 广播 `{ state: 'done', turn }`，推了 quip 帧则不再发 done。
-   *
-   * 会话关闭中止：session/disposed 会 abort 在途生成。被关闭中止的尝试结局沿用
-   * `aborted`、失败码 `session-disposed`，不走兜底、不写会话日志（会话已关闭），
-   * 生成过程记录照常落盘，并在关闭处理里同步补发 done 帧（已推出 quip 帧的除外，
-   * 见 disposed 监听）。与超时中止（outcome `timeout`、失败码无、照常兜底）可区分。
-   *
-   * @param {object} session - 宿主 Session 实例（用于写 plugin record）。
-   * @param {import('./quip-lib.js').TurnMaterial} material - 本轮素材。
-   */
-  async function generate(session, material) {
-    const sessionId = session.id
-    const turn = material.turn
-    if (disposedSessions.has(session)) return
-    const previous = abortsInFlight.get(sessionId)?.get(turn)
-    if (previous !== undefined) {
-      if (previous.startedAt === material.startedAt && previous.turnEndSeq === material.turnEndSeq) return
-      rewindSessionQuips(sessionId, turn, { time: material.startedAt })
-    }
-    let sessionControllers = abortsInFlight.get(sessionId)
-    if (sessionControllers === undefined) {
-      sessionControllers = new Map()
-      abortsInFlight.set(sessionId, sessionControllers)
-    }
-    const conf = currentConfig(config)
-    const effectiveLang = outputLanguageOf(conf.outputLanguage, sessionUiLanguages.get(sessionId))
-    const startedAt = Date.now()
-    const timeoutMs = generationTimeoutMs(conf)
-    const controller = new AbortController()
-    let timedOut = false
-    let cancellation = null
-    const isCancelled = () => cancellation !== null || disposedSessions.has(session)
-    const timer = setTimeout(() => { timedOut = true; controller.abort() }, timeoutMs)
-    const inFlight = {
-      startedAt: material.startedAt,
-      turnEndSeq: material.turnEndSeq,
-      quipPushed: false,
-      cancel(code) {
-        cancellation = code
-        controller.abort()
-        clearTimeout(timer)
-      },
-    }
-    sessionControllers.set(turn, inFlight)
-    broadcast(sessionId, { state: 'generating', turn })
-    // 跟随会话：会话当前选中的模型就是用户眼前看到的模型，用它生成口径一致；
-    // 会话还没记录过选择时才回落到配置的 provider/model。
-    const sessionSelection = conf.followSessionModel ? sessionModels.get(sessionId) : undefined
-    const route = sessionSelection !== undefined
-      ? { provider: sessionSelection.provider, model: sessionSelection.model }
-      : resolveRoute(ctx, conf.provider, conf.model)
-    // 生成与诊断字段复用同一份模型元数据。
-    const modelMeta = route !== null && typeof route.model === 'string' && route.model !== ''
-      ? await modelMetaOf(route.provider, route.model)
-      : null
-    const reasoningEffort = sessionSelection?.reasoningEffort
-      ?? resolveReasoningEffort(modelMeta, conf.reasoningEffort)
-    const configuredReasoningEffort = sessionSelection !== undefined
-      ? (sessionSelection.reasoningEffort ?? null)
-      : conf.reasoningEffort
-    /** 路由与思考等级解析完成的时刻（相对发起时刻）：之后的耗时都算模型的。 */
-    const routeMs = Date.now() - startedAt
+  function resolveEffectiveStyle(conf, { warn = false } = {}) {
     // custom 风格若未填写有效提示词（例如直接改配置文件留空），显式回退到默认风格并如实记录风格，
     // 避免提示词走了默认风格而日志/去重仍写着 custom。
     const emptyCustomPrompt = conf.style === CUSTOM_STYLE_ID
       && (typeof conf.customPrompt !== 'string' || conf.customPrompt.trim() === '')
-    if (emptyCustomPrompt) {
+    if (emptyCustomPrompt && warn) {
       ctx.logger.warn(`${PLUGIN_TAG}: style is "custom" but customPrompt is empty; falling back to "${DEFAULT_STYLE_ID}"`)
     }
-    const effectiveStyle = emptyCustomPrompt ? DEFAULT_STYLE_ID : conf.style
-    // 轻量前情：开启全局开关时取本会话最近 3 轮摘要；
-    // 关闭时仅在内存已观察到紧邻上一轮（turn - 1）被中断且未出尾注（!includeInterrupted）时，
-    // 自动带上该中断轮及之前相邻间隔 <= 10 分钟的最多 2 轮摘要（纯重启且开关关闭时不额外读盘）。
-    let recentSummaries = []
-    if (conf.includeRecentContext) {
-      recentSummaries = await recentSessionContext(sessionId, material.turn, isCancelled)
-    } else if (!conf.includeInterrupted && Number.isInteger(material.turn) && material.turn > 0) {
-      const prior = (recentTurnSummaries.get(sessionId) ?? []).filter((item) => item.turn < material.turn)
-      const latest = prior.at(-1)
-      if (latest && latest.turn === material.turn - 1 && isInterruptedReason(latest.endedReason)) {
-        const needed = INTERRUPTED_CONTEXT_MAX_EXTRA_TURNS + 1
-        const candidates = prior.length < needed && material.turn > 1 && !recentContextHydrated.has(sessionId)
-          ? await recentSessionContext(sessionId, material.turn, isCancelled, needed)
-          : prior.slice(-needed)
-        recentSummaries = selectInterruptedContext(candidates)
-      }
-    }
-    const recentContextText = recentSummaries.length > 0
-      ? renderRecentContext(recentSummaries, { lang: effectiveLang, redact: true })
-      : ''
-    // 历史去重：本会话最近用过的尾注作为素材的附加段，排在固定指令行之前（素材保持
-    // 「内容 → 指令」的结构）。冷读（内存 miss）发生在路由耗时记完之后，routeMs 口径不变；
-    // 没有历史（首轮 / 无日志）就不追加这一段。
-    const recentQuips = await recentSessionQuips(sessionId, effectiveStyle)
-    const recentPreamble = effectiveLang === 'en' ? RECENT_QUIPS_PREAMBLE_EN : RECENT_QUIPS_PREAMBLE
-    const forceCustomLanguage = effectiveStyle === CUSTOM_STYLE_ID
-      && (conf.outputLanguage === 'zh' || conf.outputLanguage === 'en')
-    const systemPrompt = buildSystemPrompt(effectiveStyle, conf.customPrompt, {
-      maxChars: conf.maxChars,
-      lang: effectiveLang,
-      forceLanguage: forceCustomLanguage,
-    })
-    const materialText = renderMaterial(material, {
-      includeReasoning: conf.includeReasoning,
-      includeDurationAndTools: effectiveStyle !== 'bigfish',
-      recentContext: recentContextText,
-      lang: effectiveLang,
-      appendix: recentQuips.length > 0 ? `${recentPreamble}\n${recentQuips.join('\n')}` : '',
-    })
-    /** 会话日志写入的 promise：拿到 seq 后回填 trace.recordSeq，再落生成记录。 */
-    let persisted = null
-    /** 生成过程记录（成功与失败都记；恢复查看器用）。不设字数限制：要大要全。 */
-    const trace = {
-      ts: startedAt,
+    return emptyCustomPrompt ? DEFAULT_STYLE_ID : conf.style
+  }
+
+  /**
+   * 构造一条完整的生成过程记录基础对象（运行路径与排队取消路径共用）。
+   * 不设字数限制，所有诊断键与配置快照由单一入口生成。
+   */
+  function createBaseTrace({
+    sessionId,
+    material,
+    ts,
+    conf,
+    effectiveStyle,
+    effectiveLang,
+    route,
+    reasoningEffort,
+    configuredReasoningEffort,
+    modelMeta,
+    sessionSelection,
+    routeMs,
+    timeoutMs,
+    materialText,
+    systemPrompt,
+  }) {
+    return {
+      ts,
       session: sessionId,
       turn: material.turn,
       // 会话日志定位坐标。step / messageId 在写 record 前确定；recordSeq 由 appendPluginRecord
@@ -902,7 +851,7 @@ export function apply(ctx, config) {
       /** finish 上的 provider 回放元数据（响应 id、原生结束原因等），原样；没有则 null。 */
       replayState: null,
       /**
-       * 耗时明细（毫秒）。除 rebuildMs / persistMs 是各自操作自身的耗时外，都相对发起时刻 ts：
+       * 耗时明细（毫秒）。除 rebuildMs / persistMs 是各自操作自身的耗时外，都相对发起时刻 startedAt：
        * routeMs 路由解析完成、firstChunkMs 首个 chunk、firstTextMs 首个正文增量、streamMs 流结束。
        * 没有发生的时刻为 null。
        */
@@ -934,8 +883,290 @@ export function apply(ctx, config) {
       durationMs: 0,
       error: null,
     }
+  }
+
+  /**
+   * 唯一的在途占位清理入口：按双引用核对后再摘除，并在未推出 quip 帧时补发 done。
+   * 回退或关闭可能已摘除旧任务并启动新一代，旧任务不能清理新占位或补发 done。
+   */
+  function releaseInFlight(sessionId, sessionControllers, task) {
+    if (abortsInFlight.get(sessionId) === sessionControllers && sessionControllers.get(task.turn) === task) {
+      sessionControllers.delete(task.turn)
+      if (sessionControllers.size === 0) abortsInFlight.delete(sessionId)
+      if (!task.quipPushed) broadcast(sessionId, { state: 'done', turn: task.turn })
+    }
+  }
+
+  /**
+   * 同步记录排队中任务被取消的轻量生成记录（不触发任何异步 IO，不走兜底，不写会话日志）。
+   */
+  function recordQueuedCancellation(task, code) {
+    const sessionId = task.session.id
+    const conf = currentConfig(config)
+    const effectiveStyle = resolveEffectiveStyle(conf)
+    const effectiveLang = outputLanguageOf(conf.outputLanguage, sessionUiLanguages.get(sessionId))
+    const sessionSelection = conf.followSessionModel ? task.sessionSelection : undefined
+    const route = sessionSelection !== undefined
+      ? { provider: sessionSelection.provider, model: sessionSelection.model }
+      : resolveRoute(ctx, conf.provider, conf.model)
+    const configuredReasoningEffort = sessionSelection !== undefined
+      ? (sessionSelection.reasoningEffort ?? null)
+      : conf.reasoningEffort
+    const trace = createBaseTrace({
+      sessionId,
+      material: task.material,
+      ts: nextTraceTs(),
+      conf,
+      effectiveStyle,
+      effectiveLang,
+      route,
+      reasoningEffort: undefined,
+      configuredReasoningEffort,
+      modelMeta: null,
+      sessionSelection,
+      routeMs: null,
+      timeoutMs: generationTimeoutMs(conf),
+      materialText: '',
+      systemPrompt: '',
+    })
+    trace.outcome = 'aborted'
+    trace.source = 'error'
+    trace.durationMs = 0
+    trace.timedOut = false
+    trace.failure = {
+      code,
+      message: code === 'session-disposed'
+        ? 'session disposed during generation'
+        : 'turn rewound during generation',
+    }
+    trace.error = withFailure('generation aborted', trace.failure)
+    generationStore.record(trace)
+  }
+
+  /** 返回当前阻挡指定轮次的最小轮次进行中补折；无阻挡返回 null。 */
+  function earliestBlockingRebuild(sessionId, turn) {
+    const rebuilds = pendingRebuilds.get(sessionId)
+    if (rebuilds === undefined || rebuilds.size === 0) return null
+    let earliest = null
+    for (const item of rebuilds) {
+      if (!item.cancelled && item.turn < turn && (earliest === null || item.turn < earliest.turn)) {
+        earliest = item
+      }
+    }
+    return earliest
+  }
+
+  /** 唤醒（或启动）会话队列调度循环。 */
+  function wakeSessionQueue(sessionId) {
+    const queue = sessionQueues.get(sessionId)
+    if (queue !== undefined && !queue.disposed) void drainSessionQueue(sessionId, queue)
+  }
+
+  /**
+   * 按会话严格按 turn 升序串行执行生成任务；不同会话完全独立并行。
+   * 仅当队列未失效、表项仍为当前队列且已清空时才删表项，隔离同 sessionId 关闭后重开。
+   */
+  async function drainSessionQueue(sessionId, queue) {
+    if (queue.draining || queue.disposed) return
+    queue.draining = true
+    try {
+      while (!queue.disposed) {
+        const next = queue.pending[0]
+        if (next === undefined) break
+        const blockingRebuild = earliestBlockingRebuild(sessionId, next.turn)
+        if (blockingRebuild !== null) {
+          await blockingRebuild.promise
+          continue
+        }
+        queue.pending.shift()
+        if (next.state !== 'queued' || disposedSessions.has(next.session)) continue
+        queue.running = next
+        try {
+          await runGenerationTask(next, sessionId)
+        } finally {
+          if (queue.running === next) queue.running = null
+        }
+      }
+    } finally {
+      queue.draining = false
+      if (!queue.disposed && sessionQueues.get(sessionId) === queue
+        && queue.pending.length === 0 && queue.running === null) {
+        sessionQueues.delete(sessionId)
+      }
+    }
+  }
+
+  /**
+   * 将本轮生成任务按 turn 升序加入会话串行队列，入队即登记在途并广播 generating，
+   * 避免前端在短兜底窗期间发生等待点闪烁；同会话内等待前序轮次彻底收尾后再启动调用。
+   *
+   * @param {object} session - 宿主 Session 实例（用于写 plugin record）。
+   * @param {import('./quip-lib.js').TurnMaterial} material - 本轮素材。
+   */
+  function enqueueGeneration(session, material) {
+    const sessionId = session.id
+    const turn = material.turn
+    if (disposedSessions.has(session)) return
+    const previous = abortsInFlight.get(sessionId)?.get(turn)
+    if (previous !== undefined) {
+      if (previous.startedAt === material.startedAt && previous.turnEndSeq === material.turnEndSeq) return
+      rewindSessionQuips(sessionId, turn, { time: material.startedAt })
+    }
+    const rawSelection = sessionModels.get(sessionId)
+    const sessionSelection = rawSelection ? { ...rawSelection } : undefined
+    let queue = sessionQueues.get(sessionId)
+    if (queue === undefined) {
+      queue = { pending: [], running: null, draining: false, disposed: false }
+      sessionQueues.set(sessionId, queue)
+    }
+    let sessionControllers = abortsInFlight.get(sessionId)
+    if (sessionControllers === undefined) {
+      sessionControllers = new Map()
+      abortsInFlight.set(sessionId, sessionControllers)
+    }
+    const task = {
+      session,
+      material,
+      turn,
+      startedAt: material.startedAt,
+      turnEndSeq: material.turnEndSeq,
+      sessionSelection,
+      sessionControllers,
+      state: 'queued',
+      quipPushed: false,
+      cancellation: null,
+      abortRunning: null,
+      cancel(code) {
+        if (task.state !== 'queued' && task.state !== 'running') return
+        const prevState = task.state
+        task.state = 'cancelled'
+        task.cancellation = code
+        if (prevState === 'queued') {
+          const idx = queue.pending.indexOf(task)
+          if (idx !== -1) queue.pending.splice(idx, 1)
+          recordQueuedCancellation(task, code)
+        } else {
+          task.abortRunning?.()
+        }
+      },
+    }
+    sessionControllers.set(turn, task)
+    if (queue.pending.length === 0 || queue.pending.at(-1).turn < turn) {
+      queue.pending.push(task)
+    } else {
+      let insertAt = queue.pending.length
+      while (insertAt > 0 && queue.pending[insertAt - 1].turn > turn) insertAt -= 1
+      queue.pending.splice(insertAt, 0, task)
+    }
+    broadcast(sessionId, { state: 'generating', turn })
+    void drainSessionQueue(sessionId, queue)
+  }
+
+  /**
+   * 执行单个已出队的俏皮话生成任务（所有异常吞掉并按配置降级）。
+   * 排队时间不扣减超时额度、不计入各耗时指标；完整收尾后再释放队列给下一轮。
+   */
+  async function runGenerationTask(task, sessionId) {
+    const { session, material, turn } = task
+    task.state = 'running'
+    // 真实时钟专用于耗时统计（永不为负）；单调 traceTs 专用于记录唯一键
+    const startedAt = Date.now()
+    const traceTs = nextTraceTs()
+    const conf = currentConfig(config)
+    if (!conf.enabled) {
+      releaseInFlight(sessionId, task.sessionControllers, task)
+      task.state = 'finished'
+      return
+    }
+    const effectiveLang = outputLanguageOf(conf.outputLanguage, sessionUiLanguages.get(sessionId))
+    const timeoutMs = generationTimeoutMs(conf)
+    const controller = new AbortController()
+    let timedOut = false
+    const isCancelled = () => task.cancellation !== null || disposedSessions.has(session)
+    const timer = setTimeout(() => { timedOut = true; controller.abort() }, timeoutMs)
+    task.abortRunning = () => {
+      controller.abort()
+      clearTimeout(timer)
+    }
+    // 跟随会话：使用入队时刻快照的模型选择，避免后续轮次切模型污染排在前面的旧轮次；
+    // 会话还没记录过选择时才回落到配置的 provider/model。
+    const sessionSelection = conf.followSessionModel ? task.sessionSelection : undefined
+    const route = sessionSelection !== undefined
+      ? { provider: sessionSelection.provider, model: sessionSelection.model }
+      : resolveRoute(ctx, conf.provider, conf.model)
+    // 生成与诊断字段复用同一份模型元数据。
+    const modelMeta = route !== null && typeof route.model === 'string' && route.model !== ''
+      ? await modelMetaOf(route.provider, route.model)
+      : null
+    const reasoningEffort = sessionSelection?.reasoningEffort
+      ?? resolveReasoningEffort(modelMeta, conf.reasoningEffort)
+    const configuredReasoningEffort = sessionSelection !== undefined
+      ? (sessionSelection.reasoningEffort ?? null)
+      : conf.reasoningEffort
+    /** 路由与思考等级解析完成的时刻（相对发起时刻）：之后的耗时都算模型的。 */
+    const routeMs = Date.now() - startedAt
+    const effectiveStyle = resolveEffectiveStyle(conf, { warn: true })
+    // 轻量前情：开启全局开关时取本会话最近 3 轮摘要；
+    // 关闭时仅在内存已观察到紧邻上一轮（turn - 1）被中断且未出尾注（!includeInterrupted）时，
+    // 自动带上该中断轮及之前相邻间隔 <= 10 分钟的最多 2 轮摘要（纯重启且开关关闭时不额外读盘）。
+    let recentSummaries = []
+    if (conf.includeRecentContext) {
+      recentSummaries = await recentSessionContext(sessionId, material.turn, isCancelled)
+    } else if (!conf.includeInterrupted && Number.isInteger(material.turn) && material.turn > 0) {
+      const prior = (recentTurnSummaries.get(sessionId) ?? []).filter((item) => item.turn < material.turn)
+      const latest = prior.at(-1)
+      if (latest && latest.turn === material.turn - 1 && isInterruptedReason(latest.endedReason)) {
+        const needed = INTERRUPTED_CONTEXT_MAX_EXTRA_TURNS + 1
+        const candidates = prior.length < needed && material.turn > 1 && !recentContextHydrated.has(sessionId)
+          ? await recentSessionContext(sessionId, material.turn, isCancelled, needed)
+          : prior.slice(-needed)
+        recentSummaries = selectInterruptedContext(candidates)
+      }
+    }
+    const recentContextText = recentSummaries.length > 0
+      ? renderRecentContext(recentSummaries, { lang: effectiveLang, redact: true })
+      : ''
+    // 历史去重：本会话最近用过的尾注作为素材的附加段，排在固定指令行之前（素材保持
+    // 「内容 → 指令」的结构）。冷读（内存 miss）发生在路由耗时记完之后，routeMs 口径不变；
+    // 没有历史（首轮 / 无日志）就不追加这一段。
+    const recentQuips = await recentSessionQuips(sessionId, effectiveStyle)
+    const recentPreamble = effectiveLang === 'en' ? RECENT_QUIPS_PREAMBLE_EN : RECENT_QUIPS_PREAMBLE
+    const forceCustomLanguage = effectiveStyle === CUSTOM_STYLE_ID
+      && (conf.outputLanguage === 'zh' || conf.outputLanguage === 'en')
+    const systemPrompt = buildSystemPrompt(effectiveStyle, conf.customPrompt, {
+      maxChars: conf.maxChars,
+      lang: effectiveLang,
+      forceLanguage: forceCustomLanguage,
+    })
+    const materialText = renderMaterial(material, {
+      includeReasoning: conf.includeReasoning,
+      includeDurationAndTools: effectiveStyle !== 'bigfish',
+      recentContext: recentContextText,
+      lang: effectiveLang,
+      appendix: recentQuips.length > 0 ? `${recentPreamble}\n${recentQuips.join('\n')}` : '',
+    })
+    /** 会话日志写入的 promise：拿到 seq 后回填 trace.recordSeq，再落生成记录。 */
+    let persisted = null
+    /** 生成过程记录（成功与失败都记；恢复查看器用）。不设字数限制：要大要全。 */
+    const trace = createBaseTrace({
+      sessionId,
+      material,
+      ts: traceTs,
+      conf,
+      effectiveStyle,
+      effectiveLang,
+      route,
+      reasoningEffort,
+      configuredReasoningEffort,
+      modelMeta,
+      sessionSelection,
+      routeMs,
+      timeoutMs,
+      materialText,
+      systemPrompt,
+    })
     const recordCancellation = () => {
-      const code = cancellation ?? 'session-disposed'
+      const code = task.cancellation ?? 'session-disposed'
       trace.outcome = 'aborted'
       trace.failure = { code, message: code === 'session-disposed'
         ? 'session disposed during generation' : 'turn rewound during generation' }
@@ -964,7 +1195,7 @@ export function apply(ctx, config) {
             signal: controller.signal,
             sessionId,
           }), controller.signal, startedAt)
-          // 直接以 trace.ts（startedAt）为单点基准统计流内耗时，避免两次 Date.now() 采样漂移
+          // 直接以真实出队时刻 startedAt 为单点基准统计流内耗时，避免两次 Date.now() 采样漂移
           trace.usage = snapshotJsonValue(result.usage)
           trace.rawText = result.rawText
           trace.reasoningText = result.reasoningText
@@ -1067,8 +1298,8 @@ export function apply(ctx, config) {
         const record = buildQuipRecord(trace)
         pushQuip(sessionId, record)
         // quip 帧已在 pushQuip 里同步广播给订阅者：从这一刻起这次尝试有了终态帧，
-        // session/disposed 不再为它补 done（索引里是同一个 inFlight 对象，直接可见）
-        inFlight.quipPushed = true
+        // session/disposed 不再为它补 done（索引里是同一个 task 对象，直接可见）
+        task.quipPushed = true
         if (conf.writeSessionLog) persisted = persistQuip(session, record, trace.timing, isCancelled)
       }
     } finally {
@@ -1079,12 +1310,8 @@ export function apply(ctx, config) {
       if (persisted !== null) trace.recordSeq = await persisted
       generationStore.record(trace)
       clearTimeout(timer)
-      // 回退或关闭可能已摘除旧任务并启动新一代，旧任务不能清理新占位或补发 done。
-      if (abortsInFlight.get(sessionId) === sessionControllers && sessionControllers.get(turn) === inFlight) {
-        sessionControllers.delete(turn)
-        if (sessionControllers.size === 0) abortsInFlight.delete(sessionId)
-        if (!inFlight.quipPushed) broadcast(sessionId, { state: 'done', turn })
-      }
+      releaseInFlight(sessionId, task.sessionControllers, task)
+      if (task.state === 'running') task.state = 'finished'
     }
   }
 
@@ -1160,8 +1387,10 @@ export function apply(ctx, config) {
         const branch = liveBranches.get(sessionId) ?? { maxTurn: -1, rewinds: [] }
         const list = quips.get(sessionId)
         const controllers = abortsInFlight.get(sessionId)
+        const rebuilds = pendingRebuilds.get(sessionId)
         if (turn <= branch.maxTurn || list?.some((entry) => entry.turn >= turn)
-          || [...(controllers?.keys() ?? [])].some((pendingTurn) => pendingTurn >= turn)) {
+          || [...(controllers?.keys() ?? [])].some((pendingTurn) => pendingTurn >= turn)
+          || [...(rebuilds ?? [])].some((item) => !item.cancelled && item.turn >= turn)) {
           rewindSessionQuips(sessionId, turn, { time: material.startedAt, seq: event.seq })
         } else {
           branch.maxTurn = turn
@@ -1178,9 +1407,35 @@ export function apply(ctx, config) {
       if (material === undefined) {
         // 内存里没有这一轮的素材：插件在轮次中途重载 / 重启过（folding 被清空）。
         // 从会话日志把这轮的事件补折回来，否则这一轮的俏皮话就丢了。
-        void rebuildMaterialFromLog(session, event).then((rebuilt) => {
-          if (rebuilt !== null) finishTurn(session, rebuilt, event)
-        })
+        const turn = event.data?.turn
+        if (!validTurn(turn)) {
+          void rebuildMaterialFromLog(session, event).then((rebuilt) => {
+            if (rebuilt !== null) finishTurn(session, rebuilt, event)
+          })
+          return
+        }
+        let set = pendingRebuilds.get(sessionId)
+        if (set === undefined) {
+          set = new Set()
+          pendingRebuilds.set(sessionId, set)
+        }
+        const item = { turn, promise: null, cancelled: false }
+        set.add(item)
+        item.promise = (async () => {
+          try {
+            const rebuilt = await rebuildMaterialFromLog(session, event)
+            if (rebuilt !== null && !item.cancelled) finishTurn(session, rebuilt, event)
+          } catch {
+            /* rebuildMaterialFromLog 自身已吞错，这里只防御 */
+          } finally {
+            set.delete(item)
+            // 双引用核对：防止旧会话补折晚归时误删同 sessionId 新会话刚创建的 set
+            if (set.size === 0 && pendingRebuilds.get(sessionId) === set) {
+              pendingRebuilds.delete(sessionId)
+            }
+            if (!item.cancelled && !disposedSessions.has(session)) wakeSessionQueue(sessionId)
+          }
+        })()
         return
       }
       folding.delete(sessionId)
@@ -1228,7 +1483,7 @@ export function apply(ctx, config) {
       done()
       return
     }
-    void generate(session, material)
+    enqueueGeneration(session, material)
   }
 
   /**
@@ -1311,10 +1566,22 @@ export function apply(ctx, config) {
     const sessionId = session?.id
     if (typeof sessionId !== 'string') return
     disposedSessions.add(session)
-    // 先摘掉索引并同步补发 done，避免取消后的 finally 影响重新打开的会话。
+    const queue = sessionQueues.get(sessionId)
+    if (queue !== undefined) {
+      queue.disposed = true
+      queue.pending.length = 0
+      sessionQueues.delete(sessionId)
+    }
+    const rebuilds = pendingRebuilds.get(sessionId)
+    if (rebuilds !== undefined) {
+      for (const item of rebuilds) item.cancelled = true
+      pendingRebuilds.delete(sessionId)
+    }
+    // 先摘掉索引、按轮次升序取消并落盘，再清各类缓存（取消记录依赖 sessionUiLanguages / sessionModels）。
     const controllers = abortsInFlight.get(sessionId)
     abortsInFlight.delete(sessionId)
-    for (const [turn, task] of controllers ?? []) {
+    const toCancel = [...(controllers?.entries() ?? [])].sort(([a], [b]) => a - b)
+    for (const [turn, task] of toCancel) {
       task.cancel('session-disposed')
       if (!task.quipPushed) broadcast(sessionId, { state: 'done', turn })
     }

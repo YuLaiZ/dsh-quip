@@ -129,7 +129,7 @@ DSH 要求会话日志 `seq === 行号 - 1` 严格连续，且 `.jsonl.zstd` 为
 
 | 字段 | 含义 |
 |---|---|
-| `ts` / `session` / `turn` / `style` | 发起毫秒时间戳、会话 id、轮次、生效风格 |
+| `ts` / `session` / `turn` / `style` | 发起毫秒时间戳（排队取消时为取消时刻；同毫秒内单调递增以保证 `(session, ts)` 唯一）、会话 id、轮次、生效风格 |
 | `outputLanguage` / `effectiveLanguage` | 配置值（`auto` / `zh` / `en`）与本轮选定的目标语言（`zh` / `en`）。旧记录可省略这两个字段 |
 | `recordSeq` / `step` / `messageId` / `afterSeq` / `afterMessageId` / `turnEndSeq` | 对应会话日志定位坐标（未写入会话日志时 `recordSeq` 为 `null`） |
 | `file` | 所属记录文件名 |
@@ -154,7 +154,7 @@ DSH 要求会话日志 `seq === 行号 - 1` 严格连续，且 `.jsonl.zstd` 为
 |---|---|---|---|
 | `GET /api/quip/v1/health` | DSH 认证 | 无参数 | `200` 返回 `{ ok, name, version, persistence }`。`persistence` 含 `enabled`、`ok`、`writerLabel`、`instanceMatch`、`hostSessionUrl`、`writerUrl`、`candidates`、`appended`、`failed` 与 `lastError`。关闭会话日志写入时为 `enabled: false, ok: true` |
 | `GET /api/quip/v1/status` | DSH 认证 | 可选 `uiLanguage=zh\|en`，在 DSH 无显式语言偏好时为本次响应提供预览语言 | `200` 返回当前 `config`、`providers`、`styles`、`outputLanguages`、`autoLanguage`、`stylePrompts`、`stylePromptsByLang`、`stylePromptTemplatesByLang`、`styleFallbacks`、`styleFallbacksByLang`、`neutralFallbacks`、`neutralFallbacksByLang`、`outputRules`、`outputRulesByLang`、`outputRulesAutoByLang`、`outputRuleTemplatesByLang`、`outputRuleTemplatesAutoByLang`、`defaults`、`sessions`、`sessionModels`、`dataDir`（目录 realpath） |
-| `GET /api/quip/v1/quips` | DSH 认证 | 必填非空 `session`。可选 `uiLanguage=zh\|en`，供该会话的 `auto` 语言选择使用 | `200` 返回 `{ quips, watch }`。冷读合并会话日志与本机记录，列表只保留最近 `historyPerSession` 条。`watch` 为 `{ enabled, subagent, includeInterrupted, generating }`，其中在途轮次升序排列。缺少 `session` 或为空时返回 `400` |
+| `GET /api/quip/v1/quips` | DSH 认证 | 必填非空 `session`。可选 `uiLanguage=zh\|en`，供该会话的 `auto` 语言选择使用 | `200` 返回 `{ quips, watch }`。冷读合并会话日志与本机记录，列表只保留最近 `historyPerSession` 条（按轮次升序）。`watch` 为 `{ enabled, subagent, includeInterrupted, generating }`，其中 `generating` 包含同会话串行队列中正在生成及排队等待的轮次（升序排列）。缺少 `session` 或为空时返回 `400` |
 | `GET /api/quip/v1/watch` | DSH 认证 | 必填非空 `session` | `200`，类型为 `text/event-stream`，开头发送 `retry: 3000`（毫秒），每 25 秒发送 `: ping` 心跳。缺少 `session` 或为空时返回 `400` |
 | `GET /api/quip/v1/generations` | DSH 认证 | 可选 `session` 过滤、`limit` 限条数（默认 20，正数四舍五入，上限 500）。非空 `session` 与 `ts`（Unix 毫秒）一起传入时按键查询单条全文，不受列表条数限制 | `200` 返回 `{ generations }`，查询范围为缓存的最近 500 条。列表用 `*Chars` 长度替代 `material`、`systemPrompt`、`rawText`、`reasoningText`。全文查询返回包含一条完整记录的数组，未找到时返回空数组 |
 | `POST /api/quip/v1/config` | DSH 认证 | JSON 配置补丁，直接传入或用 `{ config: patch }` 包装 | 保存成功返回 `200 { config }`。非 POST 返回 `405`，缺少 `configEditor` 或插件 entry 返回 `503`，非法 JSON、请求体超过 64 KiB、校验或保存失败返回 `400` |
@@ -163,7 +163,7 @@ DSH 要求会话日志 `seq === 行号 - 1` 严格连续，且 `.jsonl.zstd` 为
 
 启用会话日志写入时，写入器就绪、实例状态未出现 `mismatch`，且尚未尝试写入或最近一次写入成功时，`persistence.ok` 为 `true`。写入失败时记录 `lastError`，下一次成功时清空错误并恢复健康状态，`failed` 保留累计失败次数。
 
-**SSE 帧。** 每条消息在 `data:` 行携带 JSON。碎碎念帧（quip）是运行时 entry（record 的 `data` 加 `text`、`source`、`time`）。状态帧形如 `{ state, turn }`，其中 `generating` 表示开始生成，`done` 表示本次结束且无碎碎念帧，`rewind` 表示使该轮及后续尾注失效。碎碎念帧本身即为终态。
+**SSE 帧。** 每条消息在 `data:` 行携带 JSON。碎碎念帧（quip）是运行时 entry（record 的 `data` 加 `text`、`source`、`time`）。状态帧形如 `{ state, turn }`，其中 `generating` 在同会话轮次入队时即发出（涵盖正在生成与排队等待），`done` 表示本次结束且无碎碎念帧，`rewind` 表示使该轮及后续尾注失效。碎碎念帧本身即为终态。
 
 ---
 
