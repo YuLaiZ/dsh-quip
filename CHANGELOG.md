@@ -2,6 +2,17 @@
 
 本文件记录 `@yulaiz/dsh-quip`（大肥鱼碎碎念）各版本的用户可见变更，格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 
+## [0.1.3] - 2026-12-15
+
+### 安全
+- **HTTP/SSE 路由双版本鉴权加固**：全部 6 条端点显式声明 `auth: 'required'`（DSH `0.3+` 由宿主 `webServer` 统一校验 Host/Origin 与凭据），并在 DSH `0.2.x` 上通过入口门卫委托 `connection.requestRejection` 拦截跨站与未认证请求（未授权返回 `401`/`403`，认证服务不可用或校验异常时 fail-closed 返回 `503`，均附带 `Cache-Control: no-store`）。
+
+### 优化
+- **同会话串行顺序生成与乱序自愈**：同一会话内的多轮碎碎念改为按轮次串行排队生成，避免并发抢跑造成的前情遗漏与顺序错乱，并加固乱序场景自愈及 `generating` 队列状态回报。
+
+### 文档
+- 同步更新中英文 `README` 与 `docs/DATA-FORMAT` 中的两代宿主 HTTP 认证说明，并润色 `package.json` 的双语包简介。
+
 ## [0.1.2] - 2026-12-14
 
 ### 修复
@@ -35,6 +46,7 @@
 - 支持跟随会话模型或指定固定模型与思考等级、自动/指定中英文输出、素材脱敏（`redact`）、近 5 条同风格去重与可选「轻量前情」（最近 3 轮摘要）。
 - 提供热更新设置页、本机分文件生成记录（`generations/`）与诊断面板，以及可选的 `plugin:dsh-quip/quip`（`v = 1`）会话日志持久化。
 
+[0.1.3]: https://github.com/YuLaiZ/dsh-quip/compare/v0.1.2...v0.1.3
 [0.1.2]: https://github.com/YuLaiZ/dsh-quip/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/YuLaiZ/dsh-quip/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/YuLaiZ/dsh-quip/releases/tag/v0.1.0
