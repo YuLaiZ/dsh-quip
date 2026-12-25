@@ -32,12 +32,43 @@ export function isSkipSentinel(text) {
 /**
  * 解析最终生效的输出语言。
  * @param {unknown} configured - 配置值（'auto' | 'zh' | 'en'）。
- * @param {string | null} [uiLanguage] - DSH 界面语言。
+ * @param {string | null} [uiLanguage] - 界面语言或系统 locale；中文识别兼容 BCP 47（`zh-CN`、`zh-Hans-CN`）
+ *   与 POSIX（`zh_CN.UTF-8`）两种写法。
  * @returns {'zh' | 'en'}
  */
 export function resolveOutputLanguage(configured, uiLanguage) {
   if (configured === 'zh' || configured === 'en') return configured
-  return /^zh(?:-|$)/i.test(typeof uiLanguage === 'string' ? uiLanguage.trim() : '') ? 'zh' : 'en'
+  return /^zh(?:[-_]|$)/i.test(typeof uiLanguage === 'string' ? uiLanguage.trim() : '') ? 'zh' : 'en'
+}
+
+/**
+ * 探测宿主进程的系统 locale。会话没有在前端打开（CLI / HTTP / MCP / 后台直接运行）时拿不到
+ * 任何客户端上报的界面语言，`auto` 只能靠它回退。
+ * 依次读 `LC_ALL`、`LC_MESSAGES`、`LANG`：`C` / `POSIX` 及其 `.charset` 变体（如 `C.UTF-8`）
+ * 不代表任何语言，视为无信号跳过；其余值去掉 `.charset` 与 `@modifier` 后返回（如 `zh_CN`）。
+ * 三个变量均无有效值时回退到 `intlLocale`，未传则现取 `Intl.DateTimeFormat()` 的当前 locale；
+ * 探测失败或结果不是字符串时返回空串，交由上层落回英文。
+ * @param {Record<string, string | undefined> | null} [env] - 环境变量来源，默认 `process.env`。
+ * @param {string} [intlLocale] - 已探测好的 Intl locale；传 `undefined` 表示需要现取。
+ * @returns {string} 去掉编码与修饰符的 locale 标识；无法确定时为空串。
+ */
+export function detectSystemLocale(env = process.env, intlLocale) {
+  for (const key of ['LC_ALL', 'LC_MESSAGES', 'LANG']) {
+    const raw = env?.[key]
+    if (typeof raw !== 'string') continue
+    const base = raw.trim().replace(/[.@].*$/, '')
+    if (base === '' || /^(?:c|posix)$/i.test(base)) continue
+    return base
+  }
+  let resolved = intlLocale
+  if (resolved === undefined) {
+    try {
+      resolved = Intl.DateTimeFormat().resolvedOptions().locale
+    } catch {
+      resolved = ''
+    }
+  }
+  return typeof resolved === 'string' ? resolved : ''
 }
 
 /**

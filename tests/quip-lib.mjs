@@ -35,6 +35,7 @@ import {
   buildOutputRulesTemplate,
   buildSystemPrompt,
   buildSystemPromptTemplate,
+  detectSystemLocale,
   fallbackPoolOf,
   isSkipSentinel,
   resolveOutputLanguage,
@@ -348,6 +349,13 @@ assert.equal(redactSecrets(123), '', '非字符串入参返回空串')
   assert.equal(resolveOutputLanguage('auto'), 'en', 'auto defaults to en without a UI language')
   assert.equal(resolveOutputLanguage('zh', 'en'), 'zh', 'explicit zh overrides the UI')
   assert.equal(resolveOutputLanguage('en', 'zh'), 'en', 'explicit en overrides the UI')
+  assert.equal(resolveOutputLanguage('auto', 'zh_CN.UTF-8'), 'zh', 'auto recognizes POSIX-style zh locale with charset')
+  assert.equal(resolveOutputLanguage('auto', 'zh-Hans-CN'), 'zh', 'auto recognizes BCP 47 zh locale with subtags')
+  assert.equal(resolveOutputLanguage('auto', 'zh_TW'), 'zh', 'auto recognizes underscore-separated zh region code')
+  assert.equal(resolveOutputLanguage('auto', 'en_US.UTF-8'), 'en', 'auto recognizes POSIX-style en locale with charset')
+  assert.equal(resolveOutputLanguage('auto', ' zh_CN.UTF-8 '), 'zh', 'auto trims surrounding whitespace before matching')
+  assert.equal(resolveOutputLanguage('auto', 'zh'), 'zh', 'auto matches bare zh language code')
+  assert.equal(resolveOutputLanguage('auto', 'en'), 'en', 'auto matches bare en language code')
   assert.ok(buildOutputRules({ maxChars: 64, lang: 'en' }).includes('at most 26 words'), 'en output rules converts the budget to words')
   assert.ok(buildOutputRules({ maxChars: 8, lang: 'en' }).includes('at most 6 words'), 'English word budget has a minimum of 6')
   assert.ok(!buildOutputRules({ lang: 'en' }).includes('even if the persona specifies another language'), 'default en output rules do not override persona language')
@@ -367,6 +375,52 @@ assert.equal(redactSecrets(123), '', '非字符串入参返回空串')
   assert.ok(customEnglish.includes('Write in English even if the persona specifies another language'), 'explicit en overrides the custom persona language')
   assert.ok(fallbackPoolOf('playful', 'en').every((line) => !/[\u4e00-\u9fff]/.test(line)), 'en fallback pool contains English lines')
   assert.ok(isSkipSentinel('（这轮不说了）') && isSkipSentinel('(skipping this turn)') && !isSkipSentinel('normal line'), 'isSkipSentinel matches both languages')
+}
+
+{
+  // ---- detectSystemLocale：环境变量探测系统 locale 的优先级、无信号跳过与兜底 ----
+  // 优先级 LC_ALL > LC_MESSAGES > LANG，逐级回落
+  assert.equal(detectSystemLocale({ LC_ALL: 'zh_CN.UTF-8', LC_MESSAGES: 'en_US.UTF-8', LANG: 'fr_FR.UTF-8' }), 'zh_CN', 'LC_ALL takes precedence over LC_MESSAGES and LANG')
+  assert.equal(detectSystemLocale({ LC_MESSAGES: 'en_US.UTF-8', LANG: 'fr_FR.UTF-8' }), 'en_US', 'LC_MESSAGES is used when LC_ALL is missing')
+  assert.equal(detectSystemLocale({ LANG: 'fr_FR.UTF-8' }), 'fr_FR', 'LANG is used when LC_ALL and LC_MESSAGES are missing')
+  assert.equal(detectSystemLocale({ LC_ALL: 'C', LC_MESSAGES: 'zh_CN.UTF-8' }), 'zh_CN', 'LC_ALL value C falls through to LC_MESSAGES')
+  assert.equal(detectSystemLocale({ LC_ALL: 'POSIX', LC_MESSAGES: 'zh_CN.UTF-8' }), 'zh_CN', 'LC_ALL value POSIX falls through to LC_MESSAGES')
+  assert.equal(detectSystemLocale({ LC_ALL: 'C.UTF-8', LC_MESSAGES: 'zh_CN.UTF-8' }), 'zh_CN', 'LC_ALL value C.UTF-8 falls through to LC_MESSAGES')
+  assert.equal(detectSystemLocale({ LC_ALL: '', LC_MESSAGES: 'zh_CN.UTF-8' }), 'zh_CN', 'empty LC_ALL falls through to LC_MESSAGES')
+  assert.equal(detectSystemLocale({ LC_ALL: '   ', LC_MESSAGES: 'zh_CN.UTF-8' }), 'zh_CN', 'whitespace-only LC_ALL falls through to LC_MESSAGES')
+  assert.equal(detectSystemLocale({ LC_ALL: 42, LC_MESSAGES: 'zh_CN.UTF-8' }), 'zh_CN', 'non-string LC_ALL falls through to LC_MESSAGES')
+  assert.equal(detectSystemLocale({ LC_MESSAGES: 'C', LANG: 'zh_CN.UTF-8' }), 'zh_CN', 'no-signal LC_MESSAGES falls through to LANG')
+  // C / POSIX 及其 .charset / @modifier 变体忽略大小写，无语言前缀的畸形值也跳过
+  assert.equal(detectSystemLocale({ LC_ALL: 'c.utf8', LANG: 'zh_CN.UTF-8' }), 'zh_CN', 'lowercase C.UTF-8 variant is ignored')
+  assert.equal(detectSystemLocale({ LC_ALL: 'POSIX.UTF-8', LANG: 'zh_CN.UTF-8' }), 'zh_CN', 'POSIX.UTF-8 is ignored case-insensitively')
+  assert.equal(detectSystemLocale({ LC_ALL: 'C@euro', LANG: 'zh_CN.UTF-8' }), 'zh_CN', 'C@modifier is ignored and falls through')
+  assert.equal(detectSystemLocale({ LC_ALL: 'POSIX@foo', LANG: 'zh_CN.UTF-8' }), 'zh_CN', 'POSIX@modifier is ignored and falls through')
+  assert.equal(detectSystemLocale({ LC_ALL: '.UTF-8', LANG: 'zh_CN.UTF-8' }), 'zh_CN', 'bare charset value without language prefix is ignored')
+  assert.equal(detectSystemLocale({ LC_ALL: '@modifier', LANG: 'zh_CN.UTF-8' }), 'zh_CN', 'bare modifier value without language prefix is ignored')
+  // 去掉首尾空白与 .charset / @modifier 后缀，仅保留 locale 标识
+  assert.equal(detectSystemLocale({ LC_ALL: 'zh_CN.UTF-8' }), 'zh_CN', 'strips the charset suffix')
+  assert.equal(detectSystemLocale({ LC_ALL: 'zh-CN@Hans' }), 'zh-CN', 'strips the @modifier suffix')
+  assert.equal(detectSystemLocale({ LC_ALL: 'en_US.UTF-8@x' }), 'en_US', 'strips charset and modifier together')
+  assert.equal(detectSystemLocale({ LC_ALL: 'zh-Hans-CN' }), 'zh-Hans-CN', 'keeps plain locale identifiers intact')
+  assert.equal(detectSystemLocale({ LC_ALL: ' zh_CN.UTF-8 ' }), 'zh_CN', 'trims surrounding whitespace from the value')
+  // 环境变量全无有效值时回退到传入的 intl locale
+  assert.equal(detectSystemLocale({}, 'ja-JP'), 'ja-JP', 'falls back to the provided intl locale when env has no signal')
+  assert.equal(detectSystemLocale({ LC_ALL: 'C' }, 'zh-TW'), 'zh-TW', 'falls back to intl locale when only a no-signal value exists')
+  assert.equal(detectSystemLocale(null, 'en-US'), 'en-US', 'null env skips probing and uses the intl locale')
+  // intl locale 不是字符串时返回空串
+  assert.equal(detectSystemLocale({}, null), '', 'null intl locale yields an empty string')
+  assert.equal(detectSystemLocale({}, 42), '', 'numeric intl locale yields an empty string')
+  // Intl 不可用时兜底为空串而不是抛错，恢复后仍能拿到真实系统 locale
+  const realIntl = globalThis.Intl
+  try {
+    globalThis.Intl = { DateTimeFormat() { throw new Error('Intl unavailable') } }
+    assert.equal(detectSystemLocale({}), '', 'Intl failure yields an empty string instead of throwing')
+  } finally {
+    globalThis.Intl = realIntl
+  }
+  const restored = detectSystemLocale({})
+  assert.ok(typeof restored === 'string' && restored.length > 0, 'restored Intl locale is a non-empty string')
+  assert.equal(restored, Intl.DateTimeFormat().resolvedOptions().locale, 'restored Intl resolves the real system locale again')
 }
 
 {

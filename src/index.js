@@ -45,6 +45,7 @@ import {
   buildOutputRulesTemplate,
   buildSystemPrompt,
   buildSystemPromptTemplate,
+  detectSystemLocale,
   fallbackPoolOf,
   isSkipSentinel,
   resolveOutputLanguage,
@@ -246,6 +247,12 @@ export function apply(ctx, config) {
   const sessionModels = new Map()
   /** DSH 未显式设置语言偏好时，使用本会话客户端上报的界面语言。 */
   const sessionUiLanguages = new Map()
+  /**
+   * @type {'zh' | 'en' | null} 进程级最近一次经校验的客户端界面语言。会话没有在前端打开（CLI / HTTP /
+   * MCP / 后台直接运行）时 `sessionUiLanguages` 里没有它，`auto` 据此回退而不是直接落英文。
+   * 只在 `/quips` 确认会话可验证、或 `/status` 带合法 `uiLanguage` 时写入，伪造的会话不会污染它。
+   */
+  let lastClientUiLanguage = null
 
   function readHostLocalePreference() {
     try {
@@ -261,10 +268,21 @@ export function apply(ctx, config) {
     }
   }
 
+  /**
+   * `auto` 的解析优先级：显式配置 → 宿主 `locale.preference`（非 auto / system / 空白）→ 本会话客户端
+   * 上报 → 进程级最近一次客户端界面语言 → 系统 locale（`LC_ALL` / `LC_MESSAGES` / `LANG` / Intl）。
+   * 非中文最终仍兜底英文。
+   * @param {unknown} configured - 配置值（'auto' | 'zh' | 'en'）。
+   * @param {string | undefined} [clientLanguage] - 本会话客户端上报的界面语言（`sessionUiLanguages` 或本次请求的 `uiLanguage`）。
+   * @returns {'zh' | 'en'}
+   */
   function outputLanguageOf(configured, clientLanguage) {
-    if (configured !== 'auto') return configured
+    if (configured === 'zh' || configured === 'en') return configured
     const preference = readHostLocalePreference()
-    return resolveOutputLanguage(configured, preference ?? clientLanguage)
+    if (preference !== null) return resolveOutputLanguage('auto', preference)
+    if (clientLanguage === 'zh' || clientLanguage === 'en') return clientLanguage
+    if (lastClientUiLanguage !== null) return lastClientUiLanguage
+    return resolveOutputLanguage('auto', detectSystemLocale())
   }
   /**
    * 冷读判定过的「是否子代理会话」，按会话索引。`/quips` 的 `watch.subagent` 只在缓存
@@ -1714,6 +1732,7 @@ export function apply(ctx, config) {
         const opened = ctx.get('sessions')?.get(sessionId)
         if (reportsLanguage && (opened !== undefined || subagentBySession.has(sessionId))) {
           sessionUiLanguages.set(sessionId, uiLanguage)
+          lastClientUiLanguage = uiLanguage
         }
         const conf = currentConfig(config)
         const limit = historyLimit()
@@ -1725,6 +1744,7 @@ export function apply(ctx, config) {
             // 冷会话有可验证的 header 即可保存语言，优先保留期间已收到的活会话上报。
             if (reportsLanguage && !sessionUiLanguages.has(sessionId)) {
               sessionUiLanguages.set(sessionId, uiLanguage)
+              lastClientUiLanguage = uiLanguage
             }
           }
           const localQuips = await restoreLocalQuips(sessionId, header ?? opened?.header, branch)
@@ -1814,6 +1834,9 @@ export function apply(ctx, config) {
       kind: 'exact',
       path: `${API_PREFIX}/status`,
       handler: async (req, res) => {
+        // 必须在首个 await 之前同步更新：避免慢 provider 拖延上报生效，或先发晚归的旧请求覆盖新语言
+        const reqUiLanguage = paramOf(req, 'uiLanguage')
+        if (reqUiLanguage === 'zh' || reqUiLanguage === 'en') lastClientUiLanguage = reqUiLanguage
         const conf = currentConfig(config)
         const providers = []
         for (const id of providerIds(ctx)) {
@@ -1845,7 +1868,6 @@ export function apply(ctx, config) {
          * 每次请求现算、不缓存：配置是 volatile 的，缓存会把旧的字数上限展示给用户。
          * client 把它渲染成设置卡风格行正下方的只读文本块。
          */
-        const reqUiLanguage = paramOf(req, 'uiLanguage')
         const autoLanguage = outputLanguageOf('auto', reqUiLanguage)
         const promptLang = conf.outputLanguage === 'auto' ? autoLanguage : conf.outputLanguage
         const stylePromptsByLang = { zh: {}, en: {} }

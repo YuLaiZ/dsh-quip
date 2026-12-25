@@ -356,6 +356,10 @@ const mockCtx = {
 }
 moduleExports.apply(mockCtx)
 for (const [name, callback] of injected.entries()) { currentSlotName = name; callback() }
+// 启动即报到：客户端立即加载，还没挂载任何会话或设置卡，apply 就把当前界面语言报给宿主，
+// 且此时只有这一次请求（宿主据此让未在前端打开的会话在 auto 下回退到正确语言）
+await settle()
+assert.deepEqual(fetchCalls, ['/api/quip/v1/status?uiLanguage=zh'], 'apply reports the interface language on startup before anything mounts')
 
 const tailEntry = registered.get('conversation.chat.turnTail:dsh-quip')
 const settingsEntry = registered.get('settings.section:dsh-quip-settings')
@@ -410,6 +414,16 @@ assert.notEqual(tailEntry.options.id, settingsEntry.options.id, 'tail and settin
     container.remove()
   }
   assert.equal(sessionStreams()[0].readyState, FakeEventSource.CLOSED)
+}
+
+// ---- 无活跃会话时切换语言：没有 /quips 会携带新语言，补发一次 /status 让宿主记录 ----
+{
+  const statusReports = (language) => fetchCalls.filter((url) => url === `/api/quip/v1/status?uiLanguage=${language}`).length
+  // 上面有会话打开时切换语言只走了 /quips，没有重复打 /status
+  assert.equal(statusReports('en'), 0, 'a locale change with an open session reports through /quips only')
+  await actFn(async () => { clientEvents.get('locale/change')({ active: 'en' }) })
+  await settle()
+  assert.equal(statusReports('en'), 1, 'a locale change with no open session re-reports the language through /status')
 }
 
 // ---- 真渲染 turnTail：已有俏皮话 → 显示文本，不显示等待态 ----

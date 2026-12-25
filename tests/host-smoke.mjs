@@ -413,6 +413,8 @@ function logFixtureOf(id) {
   if (id === 'session-rewind-quips') return { events: rewindEvents }
   if (id === 'session-fresh' || id.startsWith('session-regression-')) return { events: [] }
   if (id === 'session-lang-auto') return { events: [], session: { origin: null, delegationDepth: 0 } }
+  // 不在活会话表、但冷读能拿到有效 header 的会话：/quips 凭 header 接受其语言上报
+  if (id === 'session-lang-cold-report') return { events: [], session: { origin: null, delegationDepth: 0 } }
   if (id === 'session-dedupe') return { events: dedupeEvents }
   if (id === 'session-reload') return { events: reloadEvents }
   // 主流程历史先于实时轮 1。格式兼容夹具单独用于冷读和切换日志写入的会话。
@@ -1883,11 +1885,12 @@ const readQuips = async (sessionId) => {
 }
 const watchOf = async (sessionId) => (await readQuips(sessionId)).watch
 /** 一轮完整事件（turn/start → user → assistant → turn/end）。 */
-const emitTurnOn = (sess, turn, userText, reason = 'completed') => {
-  emit({ type: 'turn/start', time: Date.now() - 1000, data: { turn }, seq: 9000 + turn }, sess)
-  emit({ type: 'user/message', time: Date.now() - 900, data: { source: { kind: 'user' }, content: [{ type: 'text', text: userText }] }, seq: 9000.1 + turn }, sess)
-  emit({ type: 'assistant/message', time: Date.now() - 500, data: { turn, step: 1, message: { id: `asst-b2-${turn}`, source: { kind: 'model', provider: 'deepseek', model: 'deepseek-chat' }, content: [{ type: 'text', text: `第二批次第 ${turn} 轮的回复` }] } }, seq: 9000.2 + turn }, sess)
-  emit({ type: 'turn/end', time: Date.now(), data: { turn, reason: { kind: reason } }, seq: 9000.3 + turn }, sess)
+// emitFn 可换成另一插件实例的事件分发器（独立实例有自己的监听器表）。
+const emitTurnOn = (sess, turn, userText, reason = 'completed', emitFn = emit) => {
+  emitFn({ type: 'turn/start', time: Date.now() - 1000, data: { turn }, seq: 9000 + turn }, sess)
+  emitFn({ type: 'user/message', time: Date.now() - 900, data: { source: { kind: 'user' }, content: [{ type: 'text', text: userText }] }, seq: 9000.1 + turn }, sess)
+  emitFn({ type: 'assistant/message', time: Date.now() - 500, data: { turn, step: 1, message: { id: `asst-b2-${turn}`, source: { kind: 'model', provider: 'deepseek', model: 'deepseek-chat' }, content: [{ type: 'text', text: `第二批次第 ${turn} 轮的回复` }] } }, seq: 9000.2 + turn }, sess)
+  emitFn({ type: 'turn/end', time: Date.now(), data: { turn, reason: { kind: reason } }, seq: 9000.3 + turn }, sess)
 }
 const runTurnOn = async (...args) => {
   emitTurnOn(...args)
@@ -2651,22 +2654,148 @@ const runTurnOn = async (...args) => {
   await runTurnOn(sessAuto, 275, 'Please inspect the routing middleware')
   assert.equal((await fullTraceOf(275, sessAuto.id)).effectiveLanguage, 'zh', 'auto falls back to the active client language')
 
-  // 3b) 未设置显式偏好时，新会话只使用自己的语言上报，设置预览按当前请求渲染。
+  // 3b) 无显式偏好时的完整优先级：宿主显式偏好 > 本会话上报 > 进程级最近客户端语言 > 系统 locale。
+  //   lastClientUiLanguage 只由可验证会话的 /quips 上报与 /status 的合法 uiLanguage 写入。
+  const sessZhOpen = { id: 'session-lang-open-zh', header: { origin: null, delegationDepth: 0 } }
+  const sessEnOpen = { id: 'session-lang-open-en', header: { origin: null, delegationDepth: 0 } }
   try {
-    for (const [turnNo, pref] of [[276, 'system'], [277, 'auto'], [278, '   ']]) {
+    streamMode = 'ok'
+    liveSessions.set(sessZhOpen.id, sessZhOpen)
+    liveSessions.set(sessEnOpen.id, sessEnOpen)
+    for (const [sess, lang] of [[sessZhOpen, 'zh'], [sessEnOpen, 'en']]) {
+      const opened = makeRes()
+      await routes.get('/api/quip/v1/quips').handler({ url: `/api/quip/v1/quips?session=${sess.id}&uiLanguage=${lang}` }, opened)
+      assert.equal(opened.statusCode, 200)
+    }
+    // 已打开的会话各用自己的上报、互不串语言；宿主偏好为 system / auto / 空白 / 未设置时都一样
+    for (const [turnNo, pref] of [[276, 'system'], [277, 'auto'], [278, '   '], [279, undefined]]) {
       localePreference = pref
-      const freshSess = { id: `session-lang-fresh-${turnNo}`, header: { origin: null, delegationDepth: 0 } }
-      await runTurnOn(freshSess, turnNo, 'Check fallback on non-explicit preference')
-      assert.equal((await fullTraceOf(turnNo, freshSess.id)).effectiveLanguage, 'en', `preference=${JSON.stringify(pref)} does not borrow another session's language`)
+      await runTurnOn(sessZhOpen, turnNo, '请检查一下路由中间件')
+      await runTurnOn(sessEnOpen, turnNo, 'Please inspect the routing middleware')
+      assert.equal((await fullTraceOf(turnNo, sessZhOpen.id)).effectiveLanguage, 'zh', `preference=${JSON.stringify(pref)}: the zh session keeps its own report`)
+      assert.equal((await fullTraceOf(turnNo, sessEnOpen.id)).effectiveLanguage, 'en', `preference=${JSON.stringify(pref)}: the en session keeps its own report`)
+    }
+    // 宿主显式偏好高于所有客户端缓存与系统 locale
+    for (const [turnNo, pref, expected] of [[286, 'ja', 'en'], [287, 'zh-CN', 'zh']]) {
+      localePreference = pref
+      await runTurnOn(sessZhOpen, turnNo, '请检查一下路由中间件')
+      assert.equal((await fullTraceOf(turnNo, sessZhOpen.id)).effectiveLanguage, expected, `host preference ${pref} overrides every client language`)
+    }
+    // 宿主偏好为 system / auto / 空白：从未调用过 /quips 的新会话复用 lastClientUiLanguage（此刻为 /quips 最近一次上报的 en）
+    for (const [turnNo, pref] of [[288, 'system'], [289, 'auto'], [290, '   ']]) {
+      localePreference = pref
+      const viaQuips = { id: `session-lang-fresh-quips-${turnNo}`, header: { origin: null, delegationDepth: 0 } }
+      await runTurnOn(viaQuips, turnNo, 'Check fallback on non-explicit preference')
+      assert.equal((await fullTraceOf(turnNo, viaQuips.id)).effectiveLanguage, 'en', `preference=${JSON.stringify(pref)}: a fresh session reuses the last client language reported via /quips`)
+      const zhStatus = makeRes()
+      await routes.get('/api/quip/v1/status').handler({ url: '/api/quip/v1/status?uiLanguage=zh' }, zhStatus)
+      assert.equal(JSON.parse(zhStatus.body).autoLanguage, 'zh', 'status previews its request language')
+      const viaStatus = { id: `session-lang-fresh-status-${turnNo}`, header: { origin: null, delegationDepth: 0 } }
+      await runTurnOn(viaStatus, turnNo, 'Check fallback on non-explicit preference')
+      assert.equal((await fullTraceOf(turnNo, viaStatus.id)).effectiveLanguage, 'zh', `preference=${JSON.stringify(pref)}: a fresh session reuses the last client language reported via /status`)
+      const backToEn = makeRes()
+      await routes.get('/api/quip/v1/quips').handler({ url: `/api/quip/v1/quips?session=${sessEnOpen.id}&uiLanguage=en` }, backToEn)
+    }
+    // 伪造不污染：未知会话的 /quips 上报与非法 uiLanguage 的 /status 都不改 lastClientUiLanguage（仍为 en）
+    localePreference = 'system'
+    const forgedQuips = makeRes()
+    await routes.get('/api/quip/v1/quips').handler({ url: '/api/quip/v1/quips?session=session-lang-nonexistent&uiLanguage=zh' }, forgedQuips)
+    assert.equal(forgedQuips.statusCode, 200, 'quips for an unknown session still responds')
+    const forgedStatus = makeRes()
+    await routes.get('/api/quip/v1/status').handler({ url: '/api/quip/v1/status?uiLanguage=fr' }, forgedStatus)
+    assert.equal(JSON.parse(forgedStatus.body).autoLanguage, 'en', 'status ignores an invalid uiLanguage')
+    const viaForged = { id: 'session-lang-fresh-forged', header: { origin: null, delegationDepth: 0 } }
+    await runTurnOn(viaForged, 291, 'Check fallback after forged reports')
+    assert.equal((await fullTraceOf(291, viaForged.id)).effectiveLanguage, 'en', 'forged reports do not pollute the last client language')
+    // /quips 的另一条安全路径：不在活会话表、但冷读到有效 header 的会话，其上报同样更新缓存
+    const coldReport = makeRes()
+    await routes.get('/api/quip/v1/quips').handler({ url: '/api/quip/v1/quips?session=session-lang-cold-report&uiLanguage=zh' }, coldReport)
+    assert.equal(coldReport.statusCode, 200, 'quips for a cold session with a valid header still responds')
+    const afterColdReport = { id: 'session-lang-fresh-cold-report', header: { origin: null, delegationDepth: 0 } }
+    await runTurnOn(afterColdReport, 295, 'Check fallback after a cold-read report')
+    assert.equal((await fullTraceOf(295, afterColdReport.id)).effectiveLanguage, 'zh', 'a verifiable cold session report via /quips updates the last client language')
+    // 冷读后仍不在活会话表，再次请求 /quips 命中 subagentBySession 缓存路径时同样更新 lastClientUiLanguage
+    const knownColdReport = makeRes()
+    await routes.get('/api/quip/v1/quips').handler({ url: '/api/quip/v1/quips?session=session-lang-cold-report&uiLanguage=en' }, knownColdReport)
+    assert.equal(knownColdReport.statusCode, 200, 'repeated quips for a known cold session still responds')
+    const afterKnownCold = { id: 'session-lang-fresh-known-cold', header: { origin: null, delegationDepth: 0 } }
+    await runTurnOn(afterKnownCold, 296, 'Check fallback after a known cold-session report')
+    assert.equal((await fullTraceOf(296, afterKnownCold.id)).effectiveLanguage, 'en', 'a report for a session cached in subagentBySession updates the last client language')
+    // 验证 /status 在首个 await（listModels）挂起期间已同步更新 lastClientUiLanguage
+    const origListModels = ctx.llm.listModels
+    let releaseListModels
+    const listModelsGate = new Promise((resolve) => { releaseListModels = resolve })
+    ctx.llm.listModels = async (id) => {
+      await listModelsGate
+      return origListModels.call(ctx.llm, id)
+    }
+    const pendingStatusRes = makeRes()
+    const pendingStatusPromise = routes.get('/api/quip/v1/status').handler({ url: '/api/quip/v1/status?uiLanguage=zh' }, pendingStatusRes)
+    try {
+      const duringStatus = { id: 'session-lang-during-status', header: { origin: null, delegationDepth: 0 } }
+      await runTurnOn(duringStatus, 297, 'Check language while /status is still awaiting listModels')
+      assert.equal((await fullTraceOf(297, duringStatus.id)).effectiveLanguage, 'zh', '/status records uiLanguage synchronously before awaiting listModels')
+    } finally {
+      releaseListModels()
+      await pendingStatusPromise
+      ctx.llm.listModels = origListModels
     }
     settingsDescribeThrows = true
     const errStatus = makeRes()
     await routes.get('/api/quip/v1/status').handler({ url: '/api/quip/v1/status?uiLanguage=en' }, errStatus)
     assert.equal(errStatus.statusCode, 200, 'status survives settings.describe throwing')
     assert.equal(JSON.parse(errStatus.body).autoLanguage, 'en', 'status previews its request language when settings.describe throws')
-    await runTurnOn(sessAuto, 279, 'Check settings.describe throw resilience')
-    assert.equal((await fullTraceOf(279, sessAuto.id)).effectiveLanguage, 'zh', 'generate survives settings.describe throwing')
+    await runTurnOn(sessAuto, 292, 'Check settings.describe throw resilience')
+    assert.equal((await fullTraceOf(292, sessAuto.id)).effectiveLanguage, 'zh', 'generate survives settings.describe throwing')
     settingsDescribeThrows = false
+
+    // 冷启动：独立插件实例（lastClientUiLanguage === null），会话也从未上报，只能靠系统 locale。
+    //   两种 LC_ALL 都验证，中文机与英文 CI runner 上结果一致。
+    const savedEnv = { LC_ALL: process.env.LC_ALL, LC_MESSAGES: process.env.LC_MESSAGES, LANG: process.env.LANG }
+    const coldRoutes = new Map()
+    const coldListeners = []
+    const coldDisposers = []
+    try {
+      for (const key of Object.keys(savedEnv)) delete process.env[key]
+      // 路由、事件监听与 effect 各自隔离，宿主服务（llm / sessions / settings）复用
+      const coldCtx = {
+        ...ctx,
+        on: (name, listener) => { coldListeners.push({ name, listener }); return () => {} },
+        effect: (setup) => { const dispose = setup(); coldDisposers.push(dispose); return dispose },
+        get: (name) => (name === 'webServer'
+          ? { register: (route) => { coldRoutes.set(route.path, route); return () => coldRoutes.delete(route.path) } }
+          : ctx.get(name)),
+      }
+      apply(coldCtx, config)
+      localePreference = 'system'
+      const emitCold = (event, sess) => {
+        for (const { name, listener } of coldListeners) if (name === 'session/event') listener(sess, event)
+      }
+      const coldTraceOf = async (turn, sessionId) => {
+        const list = makeRes()
+        await coldRoutes.get('/api/quip/v1/generations').handler({ url: '/api/quip/v1/generations?limit=100' }, list)
+        const slim = JSON.parse(list.body).generations.find((entry) => entry.turn === turn && entry.session === sessionId)
+        assert.ok(slim, `the cold instance recorded turn ${turn}`)
+        const full = makeRes()
+        await coldRoutes.get('/api/quip/v1/generations').handler({ url: `/api/quip/v1/generations?session=${encodeURIComponent(sessionId)}&ts=${slim.ts}` }, full)
+        return JSON.parse(full.body).generations[0]
+      }
+      for (const [turnNo, lcAll, expected] of [[293, 'zh_CN.UTF-8', 'zh'], [294, 'en_US.UTF-8', 'en']]) {
+        process.env.LC_ALL = lcAll
+        const coldSess = { id: `session-lang-cold-${expected}`, header: { origin: null, delegationDepth: 0 } }
+        emitTurnOn(coldSess, turnNo, 'Check system locale fallback on cold start', 'completed', emitCold)
+        await wait(120)
+        const trace = await coldTraceOf(turnNo, coldSess.id)
+        assert.equal(trace.effectiveLanguage, expected, `LC_ALL=${lcAll} resolves a cold-start session to ${expected}`)
+        assert.ok(trace.systemPrompt.includes(expected === 'zh' ? '中文为主' : 'Write in English'), `LC_ALL=${lcAll} sends the ${expected} system prompt`)
+      }
+    } finally {
+      for (const key of Object.keys(savedEnv)) {
+        if (savedEnv[key] === undefined) delete process.env[key]
+        else process.env[key] = savedEnv[key]
+      }
+      for (const dispose of coldDisposers.splice(0)) dispose?.()
+    }
 
     // 4) custom 风格：auto 不强行覆盖人设语言（支持日语等其他语言）；显式选 en 则附加语言覆盖规则且与预览一致。
     localePreference = 'zh'
@@ -2696,6 +2825,8 @@ const runTurnOn = async (...args) => {
     config.outputLanguage = 'auto'
     liveSessions.delete(sessAuto.id)
     liveSessions.delete(sessOther.id)
+    liveSessions.delete(sessZhOpen.id)
+    liveSessions.delete(sessEnOpen.id)
   }
 }
 

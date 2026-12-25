@@ -21,7 +21,7 @@
 | `src/prompt-loader.js` | **Markdown 加载器**：零依赖解析 `prompts/` 的二级标题、段落、兜底列表、占位符模板及启动校验 | 是 |
 | `src/styles.js` | **风格与规则装配**：从 `prompts/` 加载预设、公共输出规则及带占位符模板、跳过哨兵识别、自定义兜底池解析与兜底抽取 | 是 |
 | `src/quip-lib.js` | **素材纯逻辑**：事件折叠、凭据模式脱敏、轻量前情摘要与双语素材渲染 | 是 |
-| `src/client.js` | **Client 半边**：`conversation.chat.turnTail` 尾注渲染、`conversation.input.dock` 提前订阅与语言上报、`settings.section` 多卡片分组设置页（宿主 `Switch` / `Menu` / `SegmentedControl` / `SegmentedTabs` / `DisclosureRow` 优先复用、提示词/兜底池 Tab 与长度实时预览）、分层生成记录面板；内置 `zh` / `en` UI 词典 | 是 |
+| `src/client.js` | **Client 半边**：`conversation.chat.turnTail` 尾注渲染、`conversation.input.dock` 提前订阅与语言上报（启动即报到）、`settings.section` 多卡片分组设置页（宿主 `Switch` / `Menu` / `SegmentedControl` / `SegmentedTabs` / `DisclosureRow` 优先复用、提示词/兜底池 Tab 与长度实时预览）、分层生成记录面板；内置 `zh` / `en` UI 词典 | 是 |
 | `locale/zh.json` / `locale/en.json` | 插件市场元信息（`meta.title` / `meta.description` / `meta.detail`） | 是 |
 | `cordis.patch.yml` | Bundle patch，向 profile 插入 `{ id: quip, name: '@yulaiz/dsh-quip' }` | 是 |
 | `package.json` | `@yulaiz/dsh-quip` 包定义、发布配置与 `dsh.client` 注入目标；零运行时依赖，`@deepseek-ai/schemastery` 与 `react` 声明为可选 `peerDependencies` | 是 |
@@ -153,8 +153,8 @@ DSH 要求会话日志 `seq === 行号 - 1` 严格连续，且 `.jsonl.zstd` 为
 | 端点 | 访问 | 请求 | 响应 |
 |---|---|---|---|
 | `GET /api/quip/v1/health` | DSH 认证 | 无参数 | `200` 返回 `{ ok, name, version, persistence }`。`persistence` 含 `enabled`、`ok`、`writerLabel`、`instanceMatch`、`hostSessionUrl`、`writerUrl`、`candidates`、`appended`、`failed` 与 `lastError`。关闭会话日志写入时为 `enabled: false, ok: true` |
-| `GET /api/quip/v1/status` | DSH 认证 | 可选 `uiLanguage=zh\|en`，在 DSH 无显式语言偏好时为本次响应提供预览语言 | `200` 返回当前 `config`、`providers`、`styles`、`outputLanguages`、`autoLanguage`、`stylePrompts`、`stylePromptsByLang`、`stylePromptTemplatesByLang`、`styleFallbacks`、`styleFallbacksByLang`、`neutralFallbacks`、`neutralFallbacksByLang`、`outputRules`、`outputRulesByLang`、`outputRulesAutoByLang`、`outputRuleTemplatesByLang`、`outputRuleTemplatesAutoByLang`、`defaults`、`sessions`、`sessionModels`、`dataDir`（目录 realpath） |
-| `GET /api/quip/v1/quips` | DSH 认证 | 必填非空 `session`。可选 `uiLanguage=zh\|en`，供该会话的 `auto` 语言选择使用 | `200` 返回 `{ quips, watch }`。冷读合并会话日志与本机记录，列表只保留最近 `historyPerSession` 条（按轮次升序）。`watch` 为 `{ enabled, subagent, includeInterrupted, generating }`，其中 `generating` 包含同会话串行队列中正在生成及排队等待的轮次（升序排列）。缺少 `session` 或为空时返回 `400` |
+| `GET /api/quip/v1/status` | DSH 认证 | 可选 `uiLanguage=zh\|en`，在 DSH 无显式语言偏好时为本次响应提供预览语言；合法值同时会被记为进程内最近一次客户端界面语言，供未在前端打开的会话 `auto` 回退；客户端启动时及无打开会话的语言切换也会带当前界面语言调用本端点 | `200` 返回当前 `config`、`providers`、`styles`、`outputLanguages`、`autoLanguage`、`stylePrompts`、`stylePromptsByLang`、`stylePromptTemplatesByLang`、`styleFallbacks`、`styleFallbacksByLang`、`neutralFallbacks`、`neutralFallbacksByLang`、`outputRules`、`outputRulesByLang`、`outputRulesAutoByLang`、`outputRuleTemplatesByLang`、`outputRuleTemplatesAutoByLang`、`defaults`、`sessions`、`sessionModels`、`dataDir`（目录 realpath） |
+| `GET /api/quip/v1/quips` | DSH 认证 | 必填非空 `session`。可选 `uiLanguage=zh\|en`，供该会话的 `auto` 语言选择使用；会话可验证时该值同时更新该进程级缓存 | `200` 返回 `{ quips, watch }`。冷读合并会话日志与本机记录，列表只保留最近 `historyPerSession` 条（按轮次升序）。`watch` 为 `{ enabled, subagent, includeInterrupted, generating }`，其中 `generating` 包含同会话串行队列中正在生成及排队等待的轮次（升序排列）。缺少 `session` 或为空时返回 `400` |
 | `GET /api/quip/v1/watch` | DSH 认证 | 必填非空 `session` | `200`，类型为 `text/event-stream`，开头发送 `retry: 3000`（毫秒），每 25 秒发送 `: ping` 心跳。缺少 `session` 或为空时返回 `400` |
 | `GET /api/quip/v1/generations` | DSH 认证 | 可选 `session` 过滤、`limit` 限条数（默认 20，正数四舍五入，上限 500）。非空 `session` 与 `ts`（Unix 毫秒）一起传入时按键查询单条全文，不受列表条数限制 | `200` 返回 `{ generations }`，查询范围为缓存的最近 500 条。列表用 `*Chars` 长度替代 `material`、`systemPrompt`、`rawText`、`reasoningText`。全文查询返回包含一条完整记录的数组，未找到时返回空数组 |
 | `POST /api/quip/v1/config` | DSH 认证 | JSON 配置补丁，直接传入或用 `{ config: patch }` 包装 | 保存成功返回 `200 { config }`。非 POST 返回 `405`，缺少 `configEditor` 或插件 entry 返回 `503`，非法 JSON、请求体超过 64 KiB、校验或保存失败返回 `400` |

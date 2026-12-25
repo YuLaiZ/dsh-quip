@@ -2149,8 +2149,16 @@ window.__ModuleLoader__.load({
         ))
         ctx.on?.('locale/change', (snapshot) => {
           const language = detectLocale(snapshot?.active)
+          let refreshed = 0
           for (const [sessionId, store] of stores) {
-            if (store.refCount > 0) void refresh(sessionId, store, language)
+            if (store.refCount > 0) {
+              refreshed += 1
+              void refresh(sessionId, store, language)
+            }
+          }
+          // 当前没有打开的会话（停在首页等）：没有 /quips 会带上新语言，补发一次 /status 让宿主跟上这次切换
+          if (refreshed === 0 && typeof fetch === 'function') {
+            void apiGet(`${API}/status?uiLanguage=${language}`).catch(() => {})
           }
         })
 
@@ -2194,6 +2202,11 @@ window.__ModuleLoader__.load({
         } catch {
           /* 旧版宿主无 settings.section.icon 槽位：静默回退默认齿轮图标 */
         }
+
+        // 启动即报到：客户端是立即加载的，哪怕停在首页、没打开任何会话或设置卡，也让宿主记下
+        // 当前界面语言，供未在前端打开的会话（CLI / HTTP / MCP / 后台运行）在 auto 下回退；
+        // 失败静默，不打扰页面启动。
+        if (typeof fetch === 'function') void loadStatus().catch(() => {})
       },
     }
   },
