@@ -35,7 +35,7 @@ After each completed AI turn, **Whale-chan Quips** (`dsh-quip`) spins up an inde
 ### Behavioral Boundaries
 
 - **Excluded from official DSH token dashboards**: Official panels only aggregate main conversation messages. Quip token usage is always recorded in local generation logs and—when **Write to session log** is enabled—written into `plugin:dsh-quip/quip` records for `plugin:*`-aware usage trackers.
-- **Knows when to stay quiet**: Subagent sessions, empty turns, and turns where the model decides there is nothing worth saying (`outcome: skip`) are skipped silently—leaving the turn blank without pulling a fallback line or writing a session record.
+- **Knows when to stay quiet**: Subagent sessions and empty turns are skipped silently; when the model decides there is nothing worth saying (`outcome: skip`), it never pulls a fallback line—the `calm` style stays blank without writing a session record, while other styles display the skip sentinel verbatim (`（这轮不说了）` / `(skipping this turn)`) and persist it according to your settings.
 
 ### Material redaction
 

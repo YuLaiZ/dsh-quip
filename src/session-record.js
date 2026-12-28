@@ -18,11 +18,11 @@ export const RECORD_TYPE = 'plugin:dsh-quip/quip'
  *   { v, turn, step, message, usage, request, after, plugin }
  * - step = 本轮最后一个 step/end + 1：quip 在 turn/end 后才生成，挂在最后一步之后，占一个
  *   DSH 循环永远不会走到的虚拟步，(turn, step) 不与本轮任何 assistant/message 同槽
- * - message.source.kind 说的是「谁产生了这句话」：模型生成 → model（带 provider/model）；
+ * - message.source.kind 说的是「谁产生了这句话」：模型生成（含直接展示的跳过哨兵）→ model（带 provider/model）；
  *   兜底句 → 插件自有 producer kind（见 FALLBACK_SOURCE_KIND），不挂任何模型归属
  * - after = { seq, messageId, turnEndSeq }：钉回所评论的那条 assistant/message 与 turn/end
  * - plugin = { name, purpose, style, source, outcome, routeSource, durationMs, finish?, failure? }：
- *   source 标文本来源（model / fallback / no-provider），outcome 标模型调用的结局（ok / empty /
+ *   source 标文本来源（model / skip / fallback / no-provider），outcome 标模型调用的结局（ok / skip / empty /
  *   timeout / aborted / error / no-provider），「调了但失败→兜底」与「没调→兜底」在日志里可分辨；
  *   finish 是结束原因（finish chunk 的 reason.kind，调过模型才写），failure 是失败码精简版
  *   { code, message, status? }（只在失败事实存在时写）。两者是 v1 之后追加的可选字段，不改版本
@@ -240,7 +240,7 @@ export function buildQuipRecord(trace) {
     message: {
       role: 'assistant',
       content: [{ type: 'text', text: trace.text }],
-      source: trace.source === 'model'
+      source: (trace.source === 'model' || trace.source === 'skip')
         ? {
           kind: 'model',
           ...(trace.provider == null ? {} : { provider: trace.provider }),

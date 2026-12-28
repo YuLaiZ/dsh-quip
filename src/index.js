@@ -1245,11 +1245,14 @@ export function apply(ctx, config) {
             ctx.logger.warn(`${PLUGIN_TAG}: generation failed (%s): %s`,
               result.failure?.code ?? describeError(result.thrown).name, trace.error)
           } else if (isSkipSentinel(modelText)) {
-            // 模型自己判定素材不足：尊重它，不用兜底池；哨兵原文留在 text 里供面板查看。
+            // 模型自己判定素材不足：不触发兜底池；哨兵原文留在 trace.text 里供面板查看。
+            // calm 风格保持静默留白、不落会话日志；其余风格直接展示哨兵原文并按配置落盘。
             trace.outcome = 'skip'
             trace.source = 'skip'
             trace.text = modelText
-            return
+            if (effectiveStyle === 'calm') return
+            text = modelText
+            source = 'skip'
           } else if (modelText !== '') {
             // 正常停 / tool-calls / max-tokens / 流没有 finish 就结束（宿主自己的组装器也按 stop 对待）：
             text = modelText

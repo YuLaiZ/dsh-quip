@@ -1502,13 +1502,30 @@ await wait(500) // > QUIP_TIMEOUT_MS(150) + 余量
       },
     },
     {
-      // 哨兵 + finish stop：模型自己决定不说，不写会话日志 record
+      // 哨兵 + finish stop（非 calm 风格）：展示哨兵原文并按配置落盘，不触发兜底
       mode: 'skipOnStop', turn: 37,
       check: (t, rec) => {
         assert.equal(t.outcome, 'skip', '37: sentinel with a clean stop is a skip')
-        assert.equal(t.source, 'skip', '37: nothing was shown')
+        assert.equal(t.source, 'skip', '37: source stays skip')
         assert.equal(t.finishKind, 'stop', '37: finish kind is stop')
-        assert.equal(rec, undefined, '37: skip writes no session-log record')
+        assert.equal(t.text, '（这轮不说了）', '37: non-calm style displays the skip sentinel verbatim')
+        assert.ok(rec, '37: non-calm skip writes a session-log record when writeSessionLog is enabled')
+        assert.equal(rec.message.content[0].text, '（这轮不说了）', '37: record text equals the skip sentinel')
+        assert.equal(rec.message.source.kind, 'model', '37: skip sentinel is attributed to the model')
+        assert.equal(rec.plugin.source, 'skip', '37: record plugin.source stays skip')
+        assert.equal(rec.plugin.outcome, 'skip', '37: record plugin.outcome stays skip')
+      },
+    },
+    {
+      // 哨兵 + finish stop（calm 风格）：维持静默留白，不展示也不写会话日志
+      mode: 'skipOnStop', turn: 41, style: 'calm',
+      check: (t, rec) => {
+        assert.equal(t.outcome, 'skip', '41: sentinel with a clean stop is a skip')
+        assert.equal(t.source, 'skip', '41: calm style keeps source skip')
+        assert.equal(t.finishKind, 'stop', '41: finish kind is stop')
+        assert.equal(t.text, '（这轮不说了）', '41: sentinel text stays in trace for panel inspection')
+        assert.equal(t.recordSeq, null, '41: calm skip writes no session-log record')
+        assert.equal(rec, undefined, '41: calm skip writes no session-log record')
       },
     },
     {
@@ -1546,15 +1563,21 @@ await wait(500) // > QUIP_TIMEOUT_MS(150) + 余量
       },
     },
   ]
-  for (const { mode, turn, check } of scenarios) {
-    streamMode = mode
-    await runTurn(turn)
-    const res = makeRes()
-    await routes.get('/api/quip/v1/generations').handler({ url: '/api/quip/v1/generations?limit=50' }, res)
-    const t = JSON.parse(res.body).generations.find((entry) => entry.turn === turn)
-    assert.ok(t, `${mode}: turn ${turn} traced`)
-    const rec = fakeSession.calls.map((c) => c.data).find((d) => d?.turn === turn)
-    await check(t, rec)
+  for (const { mode, turn, style, check } of scenarios) {
+    const savedStyle = config.style
+    if (style !== undefined) config.style = style
+    try {
+      streamMode = mode
+      await runTurn(turn)
+      const res = makeRes()
+      await routes.get('/api/quip/v1/generations').handler({ url: '/api/quip/v1/generations?limit=50' }, res)
+      const t = JSON.parse(res.body).generations.find((entry) => entry.turn === turn)
+      assert.ok(t, `${mode}: turn ${turn} traced`)
+      const rec = fakeSession.calls.map((c) => c.data).find((d) => d?.turn === turn)
+      await check(t, rec)
+    } finally {
+      config.style = savedStyle
+    }
   }
   streamMode = 'ok'
 }
@@ -1794,10 +1817,10 @@ await wait(500) // > QUIP_TIMEOUT_MS(150) + 余量
   assert.match(freshName, /^generations-\d{8}-\d{6}\.jsonl$/, 'file name is the first record\'s local time')
   const lines = readFileSync(join(dir, freshName), 'utf8').split('\n').filter(Boolean)
   // 主流程至轮 21 共 15 次生成，另 3 次来自独立的日志补折会话（rebuild、rebuild3、rebuild4）。
-  // 30–40(结束形态，error/aborted/skip/empty/ok/timeout 等每次尝试都记) = 11 条；
+  // 30–41(结束形态，error/aborted/skip/empty/ok/timeout 等每次尝试都记) = 12 条；
   // 50 51(超时配置) 52(无兜底失败) = 3 条；
-  // 60 61 62 63 64 65 66(流程 10 素材逐字/思考首尾/百步/脱敏开关) + 80(session-rebuild2 补折) = 8 条，共 40 条
-  assert.equal(lines.length, 40, 'one generation record per attempted turn, all in the fresh file')
+  // 60 61 62 63 64 65 66(流程 10 素材逐字/思考首尾/百步/脱敏开关) + 80(session-rebuild2 补折) = 8 条，共 41 条
+  assert.equal(lines.length, 41, 'one generation record per attempted turn, all in the fresh file')
   const traces = lines.map((line) => JSON.parse(line))
   // 文件按追加顺序，第一条是 turn 1
   const first = traces[0]
@@ -1850,7 +1873,7 @@ await wait(500) // > QUIP_TIMEOUT_MS(150) + 余量
   await routes.get('/api/quip/v1/generations').handler({ url: '/api/quip/v1/generations?limit=500' }, after)
   const afterList = JSON.parse(after.body).generations
   assert.equal(afterList.some((entry) => entry.session === 'session-prefill'), false, 'deleted file drops out without a restart')
-  assert.equal(afterList.length, 41, '40 fresh + 1 migrated legacy record')
+  assert.equal(afterList.length, 42, '41 fresh + 1 migrated legacy record')
   const legacy = afterList.find((entry) => entry.session === 'session-legacy')
   assert.equal(legacy.text, '旧格式的最终文本', 'legacy cleaned field is normalised into text on load')
   assert.equal('raw' in legacy, false, 'legacy raw is dropped on load')
@@ -2030,15 +2053,23 @@ const runTurnOn = async (...args) => {
   assert.equal(framesA.some((f) => f.state === 'done'), false, 'frames: a pushed quip frame is not followed by done')
   assert.equal(framesA.length, 2, 'frames: a normal turn is exactly generating + quip')
 
-  // 跳过（哨兵 + stop）：generating → done，没有 quip 帧
-  streamMode = 'skipOnStop'
-  const sessS = { id: 'session-frames-skip', header: { origin: null, delegationDepth: 0 } }
-  const wS = attachWatcher(sessS.id)
-  await runTurnOn(sessS, 202, '状态帧跳过轮')
-  const framesS = dataFramesOf(wS)
-  assert.deepEqual(framesS[0], { state: 'generating', turn: 202 }, 'frames: skip announces generating too')
-  assert.deepEqual(framesS.at(-1), { state: 'done', turn: 202 }, 'frames: a skipped attempt ends with done')
-  assert.equal(framesS.some((f) => f.text !== undefined), false, 'frames: a skipped attempt produces no quip frame')
+  // 跳过（哨兵 + stop）：calm 风格保持 generating → done，没有 quip 帧
+  {
+    const savedStyle = config.style
+    config.style = 'calm'
+    try {
+      streamMode = 'skipOnStop'
+      const sessS = { id: 'session-frames-skip', header: { origin: null, delegationDepth: 0 } }
+      const wS = attachWatcher(sessS.id)
+      await runTurnOn(sessS, 202, '状态帧跳过轮')
+      const framesS = dataFramesOf(wS)
+      assert.deepEqual(framesS[0], { state: 'generating', turn: 202 }, 'frames: skip announces generating too')
+      assert.deepEqual(framesS.at(-1), { state: 'done', turn: 202 }, 'frames: a calm skipped attempt ends with done')
+      assert.equal(framesS.some((f) => f.text !== undefined), false, 'frames: a calm skipped attempt produces no quip frame')
+    } finally {
+      config.style = savedStyle
+    }
+  }
 
   // 无兜底失败：generating → done
   config.fallback = false
@@ -2623,6 +2654,8 @@ const runTurnOn = async (...args) => {
   await wait(120)
   const tSkipEn = await fullTraceOf(271, 'session-lang-en')
   assert.equal(tSkipEn.outcome, 'skip', 'English skip sentinel yields outcome skip')
+  assert.equal(tSkipEn.source, 'skip', 'English skip sentinel keeps source skip')
+  assert.equal(tSkipEn.text, '(skipping this turn)', 'non-calm English skip displays sentinel verbatim')
 
   streamMode = 'fail'
   emit({ type: 'turn/start', time: Date.now() - 500, data: { turn: 272 }, seq: 9272 }, sessEn)
