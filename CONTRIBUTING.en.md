@@ -113,13 +113,14 @@ npm test        # quip-lib, host-smoke, client-render, and scripts test suites
 When changing the settings page (`src/client.js`) or HTTP routes, spin up a disposable `dsh web` instance so you can visually verify real DSH host primitives (`Switch`, `Menu`, `SegmentedControl`, `SegmentedTabs`, `DisclosureRow`) without touching your personal `~/.dsh`:
 
 ```bash
-rm -rf /tmp/dsh-quip-dev && mkdir -p /tmp/dsh-quip-dev
-DSH_HOME=/tmp/dsh-quip-dev dsh plugin --profile web add link:$(pwd)
-cp ./cordis.patch.yml /tmp/dsh-quip-dev/profiles/web/cordis.patch.yml
-DSH_HOME=/tmp/dsh-quip-dev dsh web --no-open --port 0
+preview_home="$(mktemp -d)"
+DSH_HOME="$preview_home" dsh plugin --profile web add "link:$PWD"
+DSH_HOME="$preview_home" dsh web --no-open --port 0
 ```
 
-Open the printed URL in your browser and navigate to **Settings → Whale-chan Quips**. Changes to `src/client.js` take effect on page reload; remove `/tmp/dsh-quip-dev` when done.
+`dsh plugin add` registers the bundle automatically. Do not manually copy the plugin’s `cordis.patch.yml` into the Web profile, as this may override the configuration and prevent settings from being saved.
+
+Open the printed URL in your browser and navigate to **Settings → Whale-chan Quips**. Changes to `src/client.js` take effect on page reload. When done, press Ctrl+C to stop the host, then remove the temporary directory named by `$preview_home`.
 
 ---
 

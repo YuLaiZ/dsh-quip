@@ -170,6 +170,6 @@ With session log writing enabled, `persistence.ok` is true once the writer is re
 ## 4. Writer Probing & Compatibility
 
 - The plugin follows the DSH host’s Node.js requirements. The repository maintenance scripts in `scripts/` use built-in zstd and require Node.js `22.15.0` or later.
-- Compatible with DeepSeek Harness `0.2.0-rc.1` through `0.3.x` (see `engines.dsh`).
+- Compatible with DeepSeek Harness `0.2.x` (starting with `0.2.0-rc.1`), `0.3.x`, and `0.4.x` (starting with `0.4.0-rc.1`). See `engines.dsh` for the exact version range.
 - **How persistence works**: DSH's `appendPluginRecord` accesses private `#` fields on `Session`, so V8 brand checks bind to the exact `Session` module instance loaded by the host process (`@deepseek-ai/dsh-session-store` on DSH `0.3+`, `@deepseek-ai/dsh-session` on `0.2.x`). The plugin calls `session.append(null)` to trigger a harmless `TypeError`, extracts the host writer module URL via `Error.prepareStackTrace`, and `import()`s that exact URL to hit the host's module cache; static candidates prefer `@deepseek-ai/dsh-session-store` and fall back to `@deepseek-ai/dsh-session`.
 - If a future DSH change alters `Session` internals and breaks probing, quip generation and live UI rendering continue to work, while session log persistence is skipped; check `/api/quip/v1/health` (`persistence`) to diagnose.

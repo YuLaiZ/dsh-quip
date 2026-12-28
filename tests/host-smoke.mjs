@@ -17,12 +17,26 @@ import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join, dirname } from 'node:path'
 import { pathToFileURL } from 'node:url'
+import semver from 'semver'
 import { validateConfigPatch } from '../src/config.js'
 import { NEUTRAL_FALLBACKS, NEUTRAL_FALLBACKS_EN, SKIP_SENTINEL, STYLE_IDS, buildOutputRules, buildSystemPrompt, fallbackPoolOf, isSkipSentinel } from '../src/styles.js'
 
 process.on('unhandledRejection', (err) => { throw err })
 
-const packageVersion = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version
+const { version: packageVersion, engines } = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
+
+// 与 DSH 加载插件时的预发布版本匹配规则保持一致。
+{
+  const lock = JSON.parse(readFileSync(new URL('../package-lock.json', import.meta.url), 'utf8'))
+  assert.equal(lock.packages[''].engines.dsh, engines.dsh, 'package-lock.json 的 engines.dsh 应与 package.json 一致')
+  const supports = version => semver.satisfies(version, engines.dsh, { includePrerelease: true })
+  for (const version of ['0.2.0-rc.1', '0.2.2-rc.5', '0.2.2', '0.3.0-alpha.1', '0.3.0-rc.5', '0.3.1', '0.4.0-rc.1', '0.4.0', '0.4.1']) {
+    assert.ok(supports(version), `应支持 DSH ${version}`)
+  }
+  for (const version of ['0.2.0-rc.0', '0.4.0-alpha.3', '0.4.0-rc.0', '0.5.0-alpha.1', '0.5.0']) {
+    assert.ok(!supports(version), `应排除 DSH ${version}`)
+  }
+}
 
 // ---- 临时目录：假 dsh-session 包 + 生成记录目录 ----
 const root = realpathSync(mkdtempSync(join(tmpdir(), 'dsh-quip-test-')))

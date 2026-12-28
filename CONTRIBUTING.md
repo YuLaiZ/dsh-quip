@@ -113,13 +113,14 @@ npm test        # quip-lib、host-smoke、client-render、scripts 四组测试
 修改设置页 UI（`src/client.js`）或接口后，可以用临时 `DSH_HOME` 启动独立的 `dsh web` 验证真实宿主组件（`Switch`、`Menu`、`SegmentedControl`、`SegmentedTabs`、`DisclosureRow`）渲染效果：
 
 ```bash
-rm -rf /tmp/dsh-quip-dev && mkdir -p /tmp/dsh-quip-dev
-DSH_HOME=/tmp/dsh-quip-dev dsh plugin --profile web add link:$(pwd)
-cp ./cordis.patch.yml /tmp/dsh-quip-dev/profiles/web/cordis.patch.yml
-DSH_HOME=/tmp/dsh-quip-dev dsh web --no-open --port 0
+preview_home="$(mktemp -d)"
+DSH_HOME="$preview_home" dsh plugin --profile web add "link:$PWD"
+DSH_HOME="$preview_home" dsh web --no-open --port 0
 ```
 
-在浏览器中打开终端输出的 URL，进入「设置 → 大肥鱼碎碎念」即可实时检查；只修改 `src/client.js` 时刷新浏览器页面即可生效。验证结束后直接删除 `/tmp/dsh-quip-dev` 即可。
+`dsh plugin add` 会自动注册插件包。无需再手动复制插件的 `cordis.patch.yml` 到 Web Profile，否则可能覆盖插件配置，导致设置无法保存。
+
+在浏览器中打开终端输出的 URL，进入「设置 → 大肥鱼碎碎念」。只修改 `src/client.js` 时刷新页面即可生效。验证结束后按 Ctrl+C 停止宿主，再删除 `$preview_home` 指向的临时目录。
 
 ---
 
