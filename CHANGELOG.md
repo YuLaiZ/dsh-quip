@@ -2,6 +2,15 @@
 
 本文件记录 `@yulaiz/dsh-quip`（大肥鱼碎碎念）各版本的用户可见变更，格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 
+## [0.1.5] - 2026-12-28
+
+### 兼容性
+- **支持 DeepSeek Harness `0.4.x`**：更新插件的宿主版本声明，允许 DSH `0.4.0-rc.1` 及后续 `0.4.x` 版本安装和加载插件，继续支持 `0.2.x` 和 `0.3.x`。
+
+### 文档
+- 更新中英文数据格式参考中的宿主兼容范围。
+- 修正中英文贡献指南中的独立 Web 调试步骤，避免重复覆盖插件配置导致设置无法保存。
+
 ## [0.1.4] - 2026-12-25
 
 ### 修复
@@ -55,6 +64,7 @@
 - 支持跟随会话模型或指定固定模型与思考等级、自动/指定中英文输出、素材脱敏（`redact`）、近 5 条同风格去重与可选「轻量前情」（最近 3 轮摘要）。
 - 提供热更新设置页、本机分文件生成记录（`generations/`）与诊断面板，以及可选的 `plugin:dsh-quip/quip`（`v = 1`）会话日志持久化。
 
+[0.1.5]: https://github.com/YuLaiZ/dsh-quip/compare/v0.1.4...v0.1.5
 [0.1.3]: https://github.com/YuLaiZ/dsh-quip/compare/v0.1.2...v0.1.3
 [0.1.2]: https://github.com/YuLaiZ/dsh-quip/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/YuLaiZ/dsh-quip/compare/v0.1.0...v0.1.1
