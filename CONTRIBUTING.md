@@ -120,7 +120,7 @@ DSH_HOME="$preview_home" dsh web --no-open --port 0
 
 `dsh plugin add` 会自动注册插件包。无需再手动复制插件的 `cordis.patch.yml` 到 Web Profile，否则可能覆盖插件配置，导致设置无法保存。
 
-在浏览器中打开终端输出的 URL，进入「设置 → 大肥鱼碎碎念」。只修改 `src/client.js` 时刷新页面即可生效。验证结束后按 Ctrl+C 停止宿主，再删除 `$preview_home` 指向的临时目录。
+在浏览器中打开终端输出的 URL，进入「插件 → 大肥鱼碎碎念 → 设置」。只修改 `src/client.js` 时刷新页面即可生效。验证结束后按 Ctrl+C 停止宿主，再删除 `$preview_home` 指向的临时目录。
 
 ---
 

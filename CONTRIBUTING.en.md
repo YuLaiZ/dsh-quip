@@ -120,7 +120,7 @@ DSH_HOME="$preview_home" dsh web --no-open --port 0
 
 `dsh plugin add` registers the bundle automatically. Do not manually copy the plugin’s `cordis.patch.yml` into the Web profile, as this may override the configuration and prevent settings from being saved.
 
-Open the printed URL in your browser and navigate to **Settings → Whale-chan Quips**. Changes to `src/client.js` take effect on page reload. When done, press Ctrl+C to stop the host, then remove the temporary directory named by `$preview_home`.
+Open the printed URL in your browser and navigate to **Plugins → Whale-chan Quips → Settings**. Changes to `src/client.js` take effect on page reload. When done, press Ctrl+C to stop the host, then remove the temporary directory named by `$preview_home`.
 
 ---
 

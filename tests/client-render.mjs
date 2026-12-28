@@ -351,7 +351,7 @@ const mockCtx = {
   },
   slots: {
     inject(name, callback) { injected.set(name, callback) },
-    register(options, component) { registered.set(`${currentSlotName}:${options.id}`, { options, component }) },
+    register(options, component) { registered.set(`${currentSlotName}:${options.id ?? options.key}`, { options, component }) },
   },
 }
 moduleExports.apply(mockCtx)
@@ -362,27 +362,14 @@ await settle()
 assert.deepEqual(fetchCalls, ['/api/quip/v1/status?uiLanguage=zh'], 'apply reports the interface language on startup before anything mounts')
 
 const tailEntry = registered.get('conversation.chat.turnTail:dsh-quip')
-const settingsEntry = registered.get('settings.section:dsh-quip-settings')
-const settingsIconEntry = registered.get('settings.section.icon:dsh-quip-settings')
+const settingsEntry = registered.get('plugins.bundle.config:@yulaiz/dsh-quip')
 const inputEntry = registered.get('conversation.input.dock:dsh-quip-session')
 assert.ok(tailEntry, 'tail component registered')
-assert.ok(settingsEntry, 'settings component registered')
-assert.ok(settingsIconEntry, 'settings nav icon component registered under the same id')
-assert.equal(settingsEntry.options.label(), '大肥鱼碎碎念', 'settings nav label uses the Chinese plugin title')
-// 两个槽登记 id 必须不同（同 id 会互相干扰，见 0.2.2 修复）
-assert.notEqual(tailEntry.options.id, settingsEntry.options.id, 'tail and settings ids differ')
-{
-  const iconContainer = document.createElement('div')
-  const iconRoot = createRoot(iconContainer)
-  try {
-    await actFn(async () => { iconRoot.render(React.createElement(settingsIconEntry.component, { size: 16 })) })
-    const svg = iconContainer.querySelector('svg')
-    assert.ok(svg !== null, 'settings nav icon renders an svg')
-    assert.equal(svg.getAttribute('width'), '16', 'settings nav icon honors size prop')
-  } finally {
-    await actFn(async () => iconRoot.unmount())
-  }
-}
+assert.ok(settingsEntry, 'settings component registered under plugins.bundle.config')
+assert.equal(settingsEntry.options.name, 'plugins.bundle.config', 'settings slot name is plugins.bundle.config')
+assert.equal(settingsEntry.options.key, '@yulaiz/dsh-quip', 'settings slot key matches package.json name')
+assert.ok(!injected.has('settings.section'), 'legacy settings.section slot is no longer injected')
+assert.ok(!injected.has('settings.section.icon'), 'legacy settings.section.icon slot is no longer injected')
 
 // ---- 空白会话先从输入区上报，尾注挂载后复用同一 SSE 连接 ----
 {
@@ -424,6 +411,63 @@ assert.notEqual(tailEntry.options.id, settingsEntry.options.id, 'tail and settin
   await actFn(async () => { clientEvents.get('locale/change')({ active: 'en' }) })
   await settle()
   assert.equal(statusReports('en'), 1, 'a locale change with no open session re-reports the language through /status')
+}
+
+// ---- plugins.bundle.config 视图防御与 locale/change 实时切换 ----
+{
+  const viewContainer = document.createElement('div')
+  document.body.appendChild(viewContainer)
+  const viewRoot = createRoot(viewContainer)
+  const prevLang = document.documentElement.lang
+  const prevAuto = autoLanguageMock
+  const prevPostCount = postBodies.length
+  try {
+    await actFn(async () => { viewRoot.render(React.createElement(settingsEntry.component, { view: 'summary' })) })
+    assert.equal(viewContainer.innerHTML, '', 'summary view renders null')
+
+    await actFn(async () => { viewRoot.render(React.createElement(settingsEntry.component, { view: 'page' })) })
+    await settle()
+    assert.ok(viewContainer.querySelector('.qp-settings') !== null, 'page view renders settings')
+    assert.ok(viewContainer.textContent.includes('人设与表达'), 'settings renders Chinese text initially')
+    assert.equal(viewContainer.querySelector('.qp-prompt-view').textContent, stylePromptsByLangMock.zh.playful, 'auto preview starts in Chinese')
+
+    const saveBtn = viewContainer.querySelector('.qp-save-bar button[data-variant="primary"]')
+    await actFn(async () => { saveBtn.click() })
+    await settle()
+    assert.equal(viewContainer.querySelector('.qp-status').textContent, '已保存', 'status shows Chinese saved message')
+
+    await actFn(async () => {
+      document.documentElement.lang = 'en'
+      autoLanguageMock = 'en'
+      clientEvents.get('locale/change')({ active: 'en' })
+    })
+    await settle()
+    assert.ok(viewContainer.textContent.includes('Persona and expression'), 'settings switches to English on locale/change')
+    assert.equal(viewContainer.querySelector('.qp-status').textContent, 'Saved', 'saved status re-translates immediately on locale/change')
+    assert.equal(viewContainer.querySelector('.qp-prompt-view').textContent, stylePromptsByLangMock.en.playful, 'auto preview switches to English immediately on locale/change')
+
+    // 模拟宿主异步写入 settings.locale.preference 的竞态：服务端 autoLanguage 仍为陈旧 'en'，
+    // 切回中文时客户端预览与状态提示仍必须实时切回中文、不被陈旧响应覆写
+    await actFn(async () => {
+      document.documentElement.lang = prevLang
+      clientEvents.get('locale/change')({ active: 'zh-CN' })
+    })
+    await settle()
+    assert.ok(viewContainer.textContent.includes('人设与表达'), 'settings switches back to Chinese on locale/change')
+    assert.equal(viewContainer.querySelector('.qp-status').textContent, '已保存', 'saved status switches back to Chinese on locale/change')
+    assert.equal(viewContainer.querySelector('.qp-prompt-view').textContent, stylePromptsByLangMock.zh.playful, 'auto preview switches back to Chinese immediately even if host autoLanguage lags')
+
+    await actFn(async () => { saveBtn.click() })
+    await settle()
+    assert.equal(viewContainer.querySelector('.qp-status').textContent, '已保存', 'status stays Chinese after saving while host autoLanguage lags')
+    assert.equal(viewContainer.querySelector('.qp-prompt-view').textContent, stylePromptsByLangMock.zh.playful, 'auto preview does not revert to stale English after saving')
+  } finally {
+    document.documentElement.lang = prevLang
+    autoLanguageMock = prevAuto
+    postBodies.length = prevPostCount
+    await actFn(async () => viewRoot.unmount())
+    viewContainer.remove()
+  }
 }
 
 // ---- 真渲染 turnTail：已有俏皮话 → 显示文本，不显示等待态 ----
@@ -533,10 +577,12 @@ assert.notEqual(tailEntry.options.id, settingsEntry.options.id, 'tail and settin
     'narrow panels narrow the time column to HH:mm by hiding only the date part')
   assert.match(sectionCss, /@container \(max-width: 640px\)\{[^{}]*\.qp-gen-file\{display:none/)
   assert.match(sectionCss, /\.qp-gen-row\[aria-expanded="true"\] \.qp-gen-row-chevron\{transform:rotate\(180deg\)/)
-  // 警告色与插件管理页：0.3 宿主换了 warn token 名（旧名作回退），插件管理页自带标题时隐藏自绘头部
+  // 警告色与头部精简：0.3+ 宿主换了 warn token 名（旧名作回退），插件详情页已自带标题与简介
   assert.ok(sectionCss.includes('--dsw-alias-state-warn-primary'), 'outcome badge color prefers the renamed host warn token')
   assert.ok(sectionCss.includes('--dsw-alias-state-warn-tertiary'), 'outcome badge background prefers the renamed host warn fill token')
-  assert.ok(sectionCss.includes('[data-plugin-config] .qp-settings-heading{display:none}'), 'embedded plugin pages hide the duplicate self-drawn heading')
+  assert.ok(!sectionCss.includes('.qp-settings-heading'), 'legacy heading hide/style rules are removed')
+  assert.equal(container.querySelector('.qp-settings-heading'), null, 'no duplicate self-drawn heading wrapper')
+  assert.equal(container.querySelector('h2'), null, 'no duplicate h2 heading in bundle config page')
 
   // 控件态：风格下拉 + 风格标签
   assert.ok(html.includes('qp-select'), 'selects rendered')
@@ -735,12 +781,12 @@ const applySettingsWith = (remote, injectCalls = null, ctxExtras = null) => {
     ...(injectCalls === null ? {} : { inject(deps, callback) { injectCalls.push({ deps, callback }) } }),
     slots: {
       inject(name, callback) { slotName = name; callback() },
-      register(options, component) { registeredLocal.set(`${slotName}:${options.id}`, { options, component }) },
+      register(options, component) { registeredLocal.set(`${slotName}:${options.id ?? options.key}`, { options, component }) },
     },
     ...(ctxExtras === null ? {} : ctxExtras),
   }
   moduleExports.apply(ctx)
-  const settings = registeredLocal.get('settings.section:dsh-quip-settings')?.component
+  const settings = registeredLocal.get('plugins.bundle.config:@yulaiz/dsh-quip')?.component
   assert.ok(settings !== undefined, 'settings component registered on the custom remote')
   return settings
 }
@@ -2104,7 +2150,7 @@ const openGenLog = async (settings) => {
     postBodies.length = 0
     await actFn(async () => { root.render(React.createElement(settingsEntry.component, {})) })
     await settle()
-    assert.equal(container.querySelector('h2').textContent, '大肥鱼碎碎念')
+    assert.equal(container.querySelector('h2'), null)
     assert.deepEqual([...container.querySelectorAll('.qp-group-title')].map((node) => node.textContent), ['人设与表达', '模型与生成', '素材与隐私'])
     assert.equal(chosenTab().textContent, '提示词')
     assert.equal(fallbackTab().textContent, '兜底池 (2)')
@@ -2261,11 +2307,11 @@ const openGenLog = async (settings) => {
       remote: mockCtx.remote,
       slots: {
         inject(name, callback) { stubSlotName = name; callback() },
-        register(options, component) { stubRegistered.set(`${stubSlotName}:${options.id}`, { options, component }) },
+        register(options, component) { stubRegistered.set(`${stubSlotName}:${options.id ?? options.key}`, { options, component }) },
       },
     })
     const stubTail = stubRegistered.get('conversation.chat.turnTail:dsh-quip')
-    const stubSettings = stubRegistered.get('settings.section:dsh-quip-settings')
+    const stubSettings = stubRegistered.get('plugins.bundle.config:@yulaiz/dsh-quip')
     assert.ok(stubTail !== undefined && stubSettings !== undefined, 'stubbed primitives instance registers both slots')
 
     // 尾注：Tooltip 收到原悬停文案，children 原样渲染，原生 title 不再设置
@@ -2459,11 +2505,11 @@ const openGenLog = async (settings) => {
       remote: mockCtx.remote,
       slots: {
         inject(name, callback) { slotName = name; callback() },
-        register(options, component) { registeredLocal.set(`${slotName}:${options.id}`, { options, component }) },
+        register(options, component) { registeredLocal.set(`${slotName}:${options.id ?? options.key}`, { options, component }) },
       },
     })
     assert.ok(registeredLocal.get('conversation.chat.turnTail:dsh-quip'), 'the /client instance registers the tail')
-    const settings = registeredLocal.get('settings.section:dsh-quip-settings')?.component
+    const settings = registeredLocal.get('plugins.bundle.config:@yulaiz/dsh-quip')?.component
     assert.ok(settings !== undefined, 'the /client instance registers settings')
     const container = document.createElement('div')
     document.body.appendChild(container)

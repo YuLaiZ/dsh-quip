@@ -74,7 +74,7 @@ Enable the plugin and restart when prompted. You can also install directly from 
 
 ### Settings Page
 
-Open the **Whale-chan Quips** section in DSH Settings. All fields support live updates and apply immediately on **Save**; **Restore defaults** resets only the draft until you save:
+Open **Plugins → Whale-chan Quips → Settings** in DSH. All fields support live updates and apply immediately on **Save**; **Restore defaults** resets only the draft until you save:
 
 <details>
 <summary>Preview settings screenshots (Persona & expression / Model & privacy)</summary>

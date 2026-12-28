@@ -3,9 +3,8 @@
  *
  * 注册点：
  * 1. conversation.chat.turnTail 在已完成的轮次末尾渲染碎碎念。
- * 2. settings.section 提供生成配置、提示词、兜底池与生成记录。
+ * 2. plugins.bundle.config 在插件详情页「设置」Tab 提供生成配置、提示词、兜底池与生成记录。
  * 3. conversation.input.dock 提前订阅，在第一轮完成前上报界面语言。
- * 4. settings.section.icon 提供设置页侧栏图标。
  *
  * 数据层：每会话一份 store——首挂 fetch 全量，EventSource 订阅增量；
  * SSE 因认证或网络失败进入 CLOSED 时降级为 8s 轮询。连接与订阅随引用
@@ -100,14 +99,14 @@ window.__ModuleLoader__.load({
     const LIVE_WINDOW_MS = 3_000
     /** turnTail 槽登记 id：新 id 与宿主条目并列。 */
     const TAIL_ID = 'dsh-quip'
-    /** settings.section 槽登记 id（与 tail 分开，避免同 id 注册互相干扰；宿主插件页 order 15，本分区排其后）。 */
-    const SECTION_ID = 'dsh-quip-settings'
-    const SECTION_ORDER = 40
+    /** plugins.bundle.config 槽位 key，必须与 package.json 包名严格一致。 */
+    const PACKAGE_NAME = '@yulaiz/dsh-quip'
+    /** 未传入 localeWatch 时的稳定空订阅源。 */
+    const NOOP_LOCALE_WATCH = { subscribe: () => () => {}, getSnapshot: () => 0, getLanguage: () => null }
 
     // ---- 文案（zh 为主，en 兜底；meta 部分由 locale/*.json 提供） ----
     const DICTS = {
       zh: {
-        settingsNav: '大肥鱼碎碎念',
         personaGroup: '人设与表达',
         modelGroup: '模型与生成',
         materialGroup: '素材与隐私',
@@ -126,7 +125,6 @@ window.__ModuleLoader__.load({
         neutralFallbackHint: '留空时，使用当前预览语言的默认中性兜底句。',
         neutralFallbacks: '默认中性兜底池',
         unsaved: '有未保存的更改',
-        settingsHint: '每轮回复结束后，让大肥鱼（或其他风格）在回复末尾顺嘴嘀咕一句心里话，不占主对话上下文。',
         waiting: '大肥鱼正在碎碎念…',
         enabled: '启用大肥鱼碎碎念',
         disabledStatus: '已停用',
@@ -250,7 +248,6 @@ window.__ModuleLoader__.load({
         advHistoryPerSessionHint: '单个会话最多显示最近多少条碎碎念，更早的会自动隐藏（不影响已保存的记录）；调大后重新打开会话即可显示更多。范围 4–512。',
       },
       en: {
-        settingsNav: 'Whale-chan Quips',
         personaGroup: 'Persona and expression',
         modelGroup: 'Model and generation',
         materialGroup: 'Material and privacy',
@@ -269,7 +266,6 @@ window.__ModuleLoader__.load({
         neutralFallbackHint: 'Leave this blank to use the neutral pool in the current preview language.',
         neutralFallbacks: 'Default neutral fallback pool',
         unsaved: 'Unsaved changes',
-        settingsHint: 'After each completed reply, Whale-chan (or another persona) drops a one-line inner monologue at the turn tail without touching the main context.',
         waiting: 'Whale-chan is mumbling…',
         enabled: 'Enable Whale-chan Quips',
         disabledStatus: 'Off',
@@ -488,7 +484,7 @@ window.__ModuleLoader__.load({
     }
 
     const SECTION_CSS = [
-      '.qp-settings{display:flex;flex-direction:column;gap:16px;padding:8px 0;',
+      '.qp-settings{display:flex;flex-direction:column;gap:16px;padding:0;',
       'font-size:13px;line-height:22px;color:var(--dsw-alias-label-primary)}',
       // 面板自身做容器查询的锚：列表按面板宽度（不是视口）决定列的取舍
       '.qp-card{container-type:inline-size;display:flex;flex-direction:column;gap:4px;padding:12px 16px;',
@@ -499,12 +495,6 @@ window.__ModuleLoader__.load({
       // 标签区弹性吸收宽度，控件区不收缩：否则控件区被挤到内部换行（刷新按钮掉到下一行）
       '.qp-row-copy{display:flex;flex-direction:column;min-width:0;flex:1 1 auto}',
       '.qp-hint{font-size:12px;line-height:18px;color:var(--dsw-alias-label-tertiary)}',
-      '.qp-settings-heading h2{margin:0;font-size:18px;line-height:26px;font-weight:650}',
-      '.qp-settings-heading p{margin:4px 0 0}',
-      // 宿主 0.3 的插件管理页（外层带 data-plugin-config）已自带插件标题与简介，
-      // 嵌入时隐藏自绘头部避免重复；旧版插件管理页虽有该属性，但不把 settings.section
-      // 嵌入该区域，设置弹窗也无该属性，均不受影响
-      '[data-plugin-config] .qp-settings-heading{display:none}',
       '.qp-settings-groups,.qp-group{display:flex;flex-direction:column}',
       '.qp-settings-groups{gap:20px}',
       '.qp-group{gap:8px}',
@@ -1827,17 +1817,32 @@ window.__ModuleLoader__.load({
 
     /** 设置卡组件。 */
     function QuipSettings(props) {
+      const localeWatch = props.localeWatch ?? NOOP_LOCALE_WATCH
+      const localeRev = React.useSyncExternalStore(localeWatch.subscribe, localeWatch.getSnapshot, localeWatch.getSnapshot)
       const [status, setStatus] = React.useState(null)
       const [failed, setFailed] = React.useState(false)
       const [draft, setDraft] = React.useState(null)
       const [saving, setSaving] = React.useState(false)
-      const [saveNote, setSaveNote] = React.useState('')
+      const [saveNote, setSaveNote] = React.useState(null)
       const [promptInvalid, setPromptInvalid] = React.useState(false)
       // 高级选项折叠区默认收起：低频项不与常用项抢位置
       const advancedId = React.useId()
       const [advancedOpen, setAdvancedOpen] = React.useState(false)
       const [detailTab, setDetailTab] = React.useState('prompt')
       const focusPromptOnOpen = React.useRef(false)
+      const lastLocaleRev = React.useRef(localeRev)
+      const hasLocaleChanged = React.useRef(false)
+
+      const mergeStatus = React.useCallback((current, updated, startRev) => {
+        if (updated === null || typeof updated !== 'object') return current
+        const next = { ...updated }
+        if (hasLocaleChanged.current || localeWatch.getSnapshot() !== startRev) {
+          const liveLang = localeWatch.getLanguage()
+          if (liveLang !== null && liveLang !== undefined) next.autoLanguage = liveLang
+          else if (current?.autoLanguage !== undefined) next.autoLanguage = current.autoLanguage
+        }
+        return next
+      }, [localeWatch])
 
       React.useEffect(() => {
         if (detailTab !== 'prompt' || !focusPromptOnOpen.current) return
@@ -1846,13 +1851,32 @@ window.__ModuleLoader__.load({
       }, [detailTab])
 
       const reload = React.useCallback(() => {
+        const startRev = localeWatch.getSnapshot()
         setFailed(false)
         loadStatus().then((data) => {
-          setStatus(data)
+          setStatus((current) => mergeStatus(current, data, startRev))
           setDraft(draftFrom(data?.config))
         }).catch(() => setFailed(true))
-      }, [])
+      }, [localeWatch, mergeStatus])
       React.useEffect(reload, [reload])
+
+      // 宿主语言变化后，直接按新语言更新 autoLanguage（新版宿主已下发中英双语提示词与兜底池），
+      // 避免宿主异步写入 settings.locale.preference 前发出的 /status 返回陈旧语言覆盖预览；
+      // 仅在旧版单语宿主（缺少 stylePromptsByLang）时才降级重新拉取 /status
+      React.useEffect(() => {
+        if (localeRev === lastLocaleRev.current) return
+        lastLocaleRev.current = localeRev
+        hasLocaleChanged.current = true
+        const nextLang = localeWatch.getLanguage() ?? detectLocale()
+        setStatus((current) => current === null ? null : { ...current, autoLanguage: nextLang })
+        if (status?.stylePromptsByLang != null) return
+        let cancelled = false
+        loadStatus().then((data) => {
+          if (cancelled || data === null || typeof data !== 'object') return
+          setStatus((current) => current === null ? data : { ...current, ...data, autoLanguage: nextLang, config: current.config })
+        }).catch(() => {})
+        return () => { cancelled = true }
+      }, [localeRev, localeWatch, status?.stylePromptsByLang])
 
       if (draft === null) {
         return h('div', { className: 'qp-settings' },
@@ -1863,11 +1887,11 @@ window.__ModuleLoader__.load({
       const patch = (part) => {
         setDraft((current) => ({ ...current, ...part }))
         if ('customPrompt' in part || 'style' in part) setPromptInvalid(false)
-        setSaveNote('')
+        setSaveNote(null)
       }
       const refreshModels = () => loadStatus().then((data) => {
         setStatus((current) => ({ ...current, providers: data.providers }))
-      }).catch(() => setSaveNote(tr('loadFailed')))
+      }).catch(() => setSaveNote({ key: 'loadFailed' }))
       const modelOptions = []
       /** provider/model → 该模型声明的思考等级（容错旧形态：纯字符串 id）。 */
       const effortsByModel = new Map()
@@ -1887,7 +1911,7 @@ window.__ModuleLoader__.load({
 
       const onSave = () => {
         if (draft.style === 'custom' && (typeof draft.customPrompt !== 'string' || draft.customPrompt.trim() === '')) {
-          setSaveNote(tr('customPromptRequired'))
+          setSaveNote({ key: 'customPromptRequired' })
           setPromptInvalid(true)
           if (detailTab === 'fallbacks') {
             focusPromptOnOpen.current = true
@@ -1927,7 +1951,7 @@ window.__ModuleLoader__.load({
           next.model = draft.model.slice(index + 1)
         }
         setSaving(true)
-        setSaveNote('')
+        setSaveNote(null)
         fetch(`${API}/config`, {
           method: 'POST',
           credentials: 'same-origin',
@@ -1937,12 +1961,13 @@ window.__ModuleLoader__.load({
           const body = await res.json().catch(() => null)
           if (!res.ok) throw new Error(body?.error ?? `HTTP ${res.status}`)
           const config = body?.config ?? next
+          const statusStartRev = localeWatch.getSnapshot()
           const updated = await loadStatus().catch(() => null)
-          setStatus((current) => ({ ...(updated ?? current), config }))
+          setStatus((current) => ({ ...(updated === null ? current : mergeStatus(current, updated, statusStartRev)), config }))
           setDraft((current) => current === draft ? draftFrom(config) : current)
-          setSaveNote((note) => note || tr('saved'))
+          setSaveNote((note) => note ?? { key: 'saved' })
         }).catch((error) => {
-          setSaveNote(tr('saveFailed', { msg: error instanceof Error ? error.message : String(error) }))
+          setSaveNote({ key: 'saveFailed', params: { msg: error instanceof Error ? error.message : String(error) } })
         }).finally(() => setSaving(false))
       }
 
@@ -1956,7 +1981,7 @@ window.__ModuleLoader__.load({
         if (defaults === null || typeof defaults !== 'object') return
         setDraft(draftFrom(defaults))
         setPromptInvalid(false)
-        setSaveNote(tr('defaultsRestored'))
+        setSaveNote({ key: 'defaultsRestored' })
       }
       // 旧版 host 的 /status 不带 defaults：不渲染按钮、不报错
       const restoreButton = status?.defaults !== null && typeof status?.defaults === 'object'
@@ -2049,12 +2074,11 @@ window.__ModuleLoader__.load({
         : h('span', { className: 'qp-disabled-tag' }, tr('disabledStatus'))
       const savedDraft = draftFrom(status?.config)
       const dirty = Object.keys(savedDraft).some((key) => draft[key] !== savedDraft[key])
-      const statusNote = dirty && saveNote === tr('saved') ? tr('unsaved') : saveNote || (dirty ? tr('unsaved') : '')
+      const statusNote = dirty && saveNote?.key === 'saved'
+        ? tr('unsaved')
+        : saveNote !== null ? tr(saveNote.key, saveNote.params) : (dirty ? tr('unsaved') : '')
       return h('div', { className: 'qp-settings' },
         h('style', null, SECTION_CSS),
-        h('header', { className: 'qp-settings-heading' },
-          h('h2', null, tr('settingsNav')),
-          h('p', { className: 'qp-hint' }, tr('settingsHint'))),
         h('div', { className: 'qp-card qp-group-card' },
           row('enabled', h('div', { className: 'qp-actions' }, disabledTag, switchOf('enabled', 'enabled')))),
         h('div', { className: 'qp-settings-groups', 'data-disabled': !draft.enabled || undefined },
@@ -2129,6 +2153,22 @@ window.__ModuleLoader__.load({
           injectedDesktopFiles = null
           desktopFilesListeners.clear()
         }, 'dsh-quip: desktopFiles listeners release')
+
+        // 界面语言变更版本号订阅源：供设置页订阅后实时重渲染中英文文案
+        const localeListeners = new Set()
+        let localeRev = 0
+        let lastLocale = null
+        const localeWatch = {
+          subscribe(listener) {
+            localeListeners.add(listener)
+            return () => { localeListeners.delete(listener) }
+          },
+          getSnapshot() { return localeRev },
+          getLanguage() { return lastLocale },
+        }
+        ctx.effect(() => () => {
+          localeListeners.clear()
+        }, 'dsh-quip: locale listeners release')
         // 旧宿主没有 ctx.inject：跳过订阅，面板走 remote.session 回退
         if (typeof ctx.inject === 'function') {
           ctx.inject(['remote.desktopFiles'], (child) => {
@@ -2149,6 +2189,9 @@ window.__ModuleLoader__.load({
         ))
         ctx.on?.('locale/change', (snapshot) => {
           const language = detectLocale(snapshot?.active)
+          lastLocale = language
+          localeRev += 1
+          for (const listener of [...localeListeners]) listener()
           let refreshed = 0
           for (const [sessionId, store] of stores) {
             if (store.refCount > 0) {
@@ -2168,40 +2211,13 @@ window.__ModuleLoader__.load({
           QuipTail,
         ))
 
-        // 设置页卡片（label 用 thunk，跟随活跃语言重读）
-        ctx.slots.inject('settings.section', () => ctx.slots.register(
-          { name: 'settings.section', id: SECTION_ID, order: SECTION_ORDER, label: () => tr('settingsNav') },
-          (slotProps) => h(QuipSettings, { ...slotProps, remote: ctx.remote, desktopFilesWatch }),
+        // 插件详情页「设置」Tab（key 必须严格等于 package.json 包名）
+        ctx.slots.inject('plugins.bundle.config', () => ctx.slots.register(
+          { name: 'plugins.bundle.config', key: PACKAGE_NAME },
+          (ownerProps = {}) => (ownerProps.view === 'summary'
+            ? null
+            : h(QuipSettings, { ...ownerProps, remote: ctx.remote, desktopFilesWatch, localeWatch })),
         ))
-
-        // 设置页侧栏图标（DSH 0.2.2+ 的 settings.section.icon 槽位；与 SECTION_ID 同 id）
-        // 极简线性「气泡引号」（MessageSquareQuote 风格，匹配宿主 Lucide 侧栏图标）
-        const SettingsNavQuipIcon = (iconProps) => {
-          const edge = typeof iconProps?.size === 'number' ? iconProps.size : 16
-          return h('svg', {
-            width: edge,
-            height: edge,
-            viewBox: '0 0 24 24',
-            fill: 'none',
-            stroke: 'currentColor',
-            strokeWidth: '1.8',
-            strokeLinecap: 'round',
-            strokeLinejoin: 'round',
-            'aria-hidden': 'true',
-            style: { display: 'block', flexShrink: 0 },
-          },
-          h('path', { d: 'M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z' }),
-          h('path', { d: 'M9 12V9.5c0-.8.6-1.5 1.5-1.5' }),
-          h('path', { d: 'M14 12V9.5c0-.8.6-1.5 1.5-1.5' }))
-        }
-        try {
-          ctx.slots.inject('settings.section.icon', () => ctx.slots.register(
-            { name: 'settings.section.icon', id: SECTION_ID },
-            SettingsNavQuipIcon,
-          ))
-        } catch {
-          /* 旧版宿主无 settings.section.icon 槽位：静默回退默认齿轮图标 */
-        }
 
         // 启动即报到：客户端是立即加载的，哪怕停在首页、没打开任何会话或设置卡，也让宿主记下
         // 当前界面语言，供未在前端打开的会话（CLI / HTTP / MCP / 后台运行）在 auto 下回退；
