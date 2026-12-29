@@ -624,6 +624,15 @@ assert.ok(!injected.has('settings.section.icon'), 'legacy settings.section.icon 
   assert.ok(narrow.textContent.includes('High'), 'effort options rendered')
   assert.equal(narrow.value, 'auto', 'effort defaults to auto')
 
+  // 先在多等级模型上选中 high，再切到同样支持 high 的模型：仍一律重置为 auto
+  await actFn(async () => {
+    const setter = Object.getOwnPropertyDescriptor(dom.window.HTMLSelectElement.prototype, 'value').set
+    setter.call(narrow, 'high')
+    narrow.dispatchEvent(new dom.window.Event('change', { bubbles: true }))
+  })
+  await actFn(async () => { await new Promise((resolve) => setImmediate(resolve)) })
+  assert.equal(container.querySelector('.qp-select--narrow').value, 'high', 'effort updated to high before switching model')
+
   // 只有一个思考等级时也要显示（例如 hy4flash-free 只有 high），而不是隐藏
   await actFn(async () => {
     const setter = Object.getOwnPropertyDescriptor(dom.window.HTMLSelectElement.prototype, 'value').set
@@ -634,6 +643,22 @@ assert.ok(!injected.has('settings.section.icon'), 'legacy settings.section.icon 
   const single = container.querySelector('.qp-select--narrow')
   assert.ok(single !== null, 'a single reasoning level is still shown, not hidden')
   assert.ok(single.textContent.includes('High'), 'the only level is listed')
+  assert.equal(single.value, 'auto', 'switching models always resets effort to auto even when the new model supports the old effort')
+
+  // 重新选回 high 后，若再次以相同模型值触发 change，不应误重置
+  await actFn(async () => {
+    const setter = Object.getOwnPropertyDescriptor(dom.window.HTMLSelectElement.prototype, 'value').set
+    setter.call(single, 'high')
+    single.dispatchEvent(new dom.window.Event('change', { bubbles: true }))
+  })
+  await actFn(async () => { await new Promise((resolve) => setImmediate(resolve)) })
+  assert.equal(container.querySelector('.qp-select--narrow').value, 'high')
+  await actFn(async () => {
+    const select = container.querySelector('.qp-select[aria-label="生成模型"]')
+    select.dispatchEvent(new dom.window.Event('change', { bubbles: true }))
+  })
+  await actFn(async () => { await new Promise((resolve) => setImmediate(resolve)) })
+  assert.equal(container.querySelector('.qp-select--narrow').value, 'high', 're-selecting the same model keeps the chosen effort')
   // 收回：切回多等级模型继续后面的断言
   await actFn(async () => {
     const setter = Object.getOwnPropertyDescriptor(dom.window.HTMLSelectElement.prototype, 'value').set

@@ -2020,10 +2020,9 @@ window.__ModuleLoader__.load({
           label: tr('model'), value: draft.model,
           options: [{ value: 'auto', label: tr('modelAuto') }, ...modelOptions],
           onChange: (value) => {
-            const efforts = effortsByModel.get(value) ?? []
-            // 切换模型时，只保留新模型也支持的思考等级。
-            const keep = draft.reasoningEffort === 'auto' || efforts.some((effort) => effort.id === draft.reasoningEffort)
-            patch(keep ? { model: value } : { model: value, reasoningEffort: 'auto' })
+            if (value === draft.model) return
+            // 只要切换了模型，思考等级一律重置回 auto。
+            patch({ model: value, reasoningEffort: 'auto' })
           },
         })
 
