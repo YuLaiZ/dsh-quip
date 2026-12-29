@@ -52,6 +52,7 @@
     "locale/*.json",
     "cordis.patch.yml",
     "icon.png",
+    "assets/quip.webp",
     "docs",
     "README.md",
     "README.en.md",

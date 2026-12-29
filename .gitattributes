@@ -1,5 +1,6 @@
 # GitHub 源码归档（git archive / codeload tarball）排除非运行时文件，不影响 git clone 与仓库浏览
-/assets export-ignore
+/assets/* export-ignore
+/assets/quip.webp -export-ignore
 /tests export-ignore
 /scripts export-ignore
 /.github export-ignore

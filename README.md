@@ -1,14 +1,20 @@
-中文 | [English](./README.en.md)
-
-# <img src="icon.png" alt="" width="48" height="48" align="absmiddle"> 大肥鱼碎碎念 · dsh-quip
+# <img src="icon.png" alt="" width="36" height="36" align="absmiddle"> 大肥鱼碎碎念 · dsh-quip
 
 [![Awesome DSH Plugin](https://awesome-dsh-plugin.com/badge.svg)](https://awesome-dsh-plugin.com/p/YuLaiZ/dsh-quip/) [![dshfind](https://dshfind.com/api/badge/YuLaiZ/dsh-quip?lang=zh)](https://dshfind.com/zh/plugins/YuLaiZ/dsh-quip?ref=badge) [![npm version](https://img.shields.io/npm/v/@yulaiz/dsh-quip)](https://www.npmjs.com/package/@yulaiz/dsh-quip) [![npm downloads](https://img.shields.io/npm/dm/@yulaiz/dsh-quip)](https://www.npmjs.com/package/@yulaiz/dsh-quip) [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](./LICENSE)
 
-GitHub：<https://github.com/YuLaiZ/dsh-quip>
+简体中文 · [English](./README.en.md) · [GitHub](https://github.com/YuLaiZ/dsh-quip)
 
-正经写代码、聊方案太枯燥？把 **大肥鱼** 请到每轮回复末尾当「后台嘴替」吧！
+![机器人得意地宣布完成，大肥鱼却偷偷指向身后的废稿堆和逃跑的 Bug](assets/quip.webp)
 
-**大肥鱼碎碎念**（`dsh-quip`）会在 AI 每次交完作业后，用一次独立的模型调用在末尾补上一句大肥鱼的心里话——修完 Bug 甩尾邀功、踩了坑懒洋洋吐槽，给严肃干活添点赛博陪伴感；同时它只在幕后碎碎念，**完全不进主对话上下文**，绝不干扰正经干活。
+> 「他说一遍就过了。那他身后那堆废稿……本鱼写的？」
+
+**AI 用「已修复」三个字，略过了整件事里最精彩的部分。**
+
+比如它是怎么修好一个 Bug，顺手又生了俩的。
+
+**大肥鱼碎碎念**（`dsh-quip`）给 DSH 的每轮回复留了个小尾巴。AI 交完作业，插件就单独调用一次模型，让大肥鱼在底下嘀咕一句。修得漂亮，功劳归本鱼。折腾了一下午，晚饭谁管？
+
+这些话只说给你听，**不进主对话上下文**。给它留点面子。
 
 ![日常对话末尾的大肥鱼碎碎念效果](docs/images/quip-chat.png)
 
@@ -160,7 +166,7 @@ npm test        # quip-lib、host-smoke、client-render、scripts
 ## 致谢与声明
 
 - 本插件为社区个人开发的非商业开源插件，与 DeepSeek 官方无从属关系。
-- 插件名称、默认风格与图标中的「大肥鱼 / Whale-chan」拟人化形象灵感源自广大网友共创的 DeepSeek 社区二创文化，视觉设定参考了 [DeepSeek Whale-chan](https://github.com/Neko3000/deepseek-whalechan) 社区设定项目，特此致谢。
+- 插件名称、默认风格、图标与横幅中的「大肥鱼 / Whale-chan」拟人化形象灵感源自广大网友共创的 DeepSeek 社区二创文化，视觉设定参考了 [DeepSeek Whale-chan](https://github.com/Neko3000/deepseek-whalechan) 社区设定项目，特此致谢。
 
 ## License
 

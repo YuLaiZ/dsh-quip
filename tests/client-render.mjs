@@ -429,6 +429,12 @@ assert.ok(!injected.has('settings.section.icon'), 'legacy settings.section.icon 
     await settle()
     assert.ok(viewContainer.querySelector('.qp-settings') !== null, 'page view renders settings')
     assert.ok(viewContainer.textContent.includes('人设与表达'), 'settings renders Chinese text initially')
+    const banner = viewContainer.querySelector('.qp-settings > img.qp-banner')
+    assert.equal(banner?.getAttribute('src'), '/api/quip/v1/banner')
+    assert.equal(banner.getAttribute('alt'), '')
+    assert.ok(banner.nextElementSibling.matches('.qp-card'))
+    await actFn(async () => banner.dispatchEvent(new dom.window.Event('error')))
+    assert.equal(viewContainer.querySelector('.qp-banner'), null, 'broken banner disappears without blocking settings')
     assert.equal(viewContainer.querySelector('.qp-prompt-view').textContent, stylePromptsByLangMock.zh.playful, 'auto preview starts in Chinese')
 
     const saveBtn = viewContainer.querySelector('.qp-save-bar button[data-variant="primary"]')

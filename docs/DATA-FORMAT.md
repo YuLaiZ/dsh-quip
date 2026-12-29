@@ -30,7 +30,7 @@
 | `docs/DATA-FORMAT.md` / `docs/DATA-FORMAT.en.md` | 中英文参考文档（文件清单、数据格式与接口契约） | 是 |
 | `docs/images/` | 插件效果截图（供 README 与插件市场详情页展示） | 是 |
 | `screenshots.json` | 插件市场截图清单（声明 `docs/images/` 下的展示图顺序） | 否 |
-| `.gitattributes` | GitHub 源码归档规则（通过 `export-ignore` 排除 `assets/`、`tests/`、`scripts/` 等非运行时文件） | 否 |
+| `.gitattributes` | GitHub 源码归档规则（通过 `export-ignore` 排除 `tests/`、`scripts/` 等非运行时文件） | 否 |
 | `icon.png` / `LICENSE` | 插件图标与 MIT 许可证 | 是 |
 | `tests/quip-lib.mjs` | `quip-lib` 与双语风格 / 语言映射单元测试 | 否 |
 | `tests/host-smoke.mjs` | Host 集成冒烟测试（临时目录 mock `dsh-session` 与 `dsh-session-store`，不碰 `$DSH_HOME`） | 否 |
@@ -40,7 +40,7 @@
 | `scripts/restore-workspace-membership.mjs` | 工具脚本：将掉出工作区列表的会话重新挂回 `sessionIds` | 否 |
 | `scripts/session-zstd.mjs` / `scripts/maintenance-files.mjs` | 运维脚本共用的 `node:zlib` zstd 帧校验及文件安全替换工具 | 否 |
 | `tests/scripts.mjs` | 使用临时夹具验证运维脚本 | 否 |
-| `assets/` | 留存在仓库的图标素材 | 否 |
+| `assets/quip.webp` | README 与设置页共用横幅 | 是 |
 
 ---
 
@@ -152,6 +152,7 @@ DSH 要求会话日志 `seq === 行号 - 1` 严格连续，且 `.jsonl.zstd` 为
 
 | 端点 | 访问 | 请求 | 响应 |
 |---|---|---|---|
+| `GET /api/quip/v1/banner` | DSH 认证 | 无参数 | `200` 返回设置页横幅（`image/webp`），文件不可用时返回 `404`，其他方法返回 `405` |
 | `GET /api/quip/v1/health` | DSH 认证 | 无参数 | `200` 返回 `{ ok, name, version, persistence }`。`persistence` 含 `enabled`、`ok`、`writerLabel`、`instanceMatch`、`hostSessionUrl`、`writerUrl`、`candidates`、`appended`、`failed` 与 `lastError`。关闭会话日志写入时为 `enabled: false, ok: true` |
 | `GET /api/quip/v1/status` | DSH 认证 | 可选 `uiLanguage=zh\|en`，在 DSH 无显式语言偏好时为本次响应提供预览语言；合法值同时会被记为进程内最近一次客户端界面语言，供未在前端打开的会话 `auto` 回退；客户端启动时及无打开会话的语言切换也会带当前界面语言调用本端点 | `200` 返回当前 `config`、`providers`、`styles`、`outputLanguages`、`autoLanguage`、`stylePrompts`、`stylePromptsByLang`、`stylePromptTemplatesByLang`、`styleFallbacks`、`styleFallbacksByLang`、`neutralFallbacks`、`neutralFallbacksByLang`、`outputRules`、`outputRulesByLang`、`outputRulesAutoByLang`、`outputRuleTemplatesByLang`、`outputRuleTemplatesAutoByLang`、`defaults`、`sessions`、`sessionModels`、`dataDir`（目录 realpath） |
 | `GET /api/quip/v1/quips` | DSH 认证 | 必填非空 `session`。可选 `uiLanguage=zh\|en`，供该会话的 `auto` 语言选择使用；会话可验证时该值同时更新该进程级缓存 | `200` 返回 `{ quips, watch }`。冷读合并会话日志与本机记录，列表只保留最近 `historyPerSession` 条（按轮次升序）。`watch` 为 `{ enabled, subagent, includeInterrupted, generating }`，其中 `generating` 包含同会话串行队列中正在生成及排队等待的轮次（升序排列）。缺少 `session` 或为空时返回 `400` |
@@ -159,7 +160,7 @@ DSH 要求会话日志 `seq === 行号 - 1` 严格连续，且 `.jsonl.zstd` 为
 | `GET /api/quip/v1/generations` | DSH 认证 | 可选 `session` 过滤、`limit` 限条数（默认 20，正数四舍五入，上限 500）。非空 `session` 与 `ts`（Unix 毫秒）一起传入时按键查询单条全文，不受列表条数限制 | `200` 返回 `{ generations }`，查询范围为缓存的最近 500 条。列表用 `*Chars` 长度替代 `material`、`systemPrompt`、`rawText`、`reasoningText`。全文查询返回包含一条完整记录的数组，未找到时返回空数组 |
 | `POST /api/quip/v1/config` | DSH 认证 | JSON 配置补丁，直接传入或用 `{ config: patch }` 包装 | 保存成功返回 `200 { config }`。非 POST 返回 `405`，缺少 `configEditor` 或插件 entry 返回 `503`，非法 JSON、请求体超过 64 KiB、校验或保存失败返回 `400` |
 
-六条端点均声明 `auth: 'required'`：在 DSH `0.3+` 上由宿主 `webServer` 执行 Host/Origin 围栏与凭据准入；在 DSH `0.2.x` 上由插件门卫委托 `connection.requestRejection` 执行同等校验（认证服务不可用时 fail-closed）。鉴权失败返回 `401`（未登录）、`403`（跨站或来源拒绝）或 `503`（认证不可用），均附带 `Cache-Control: no-store`。业务层 JSON 错误响应统一为 `{ error: string }`。`/quips` 或 `/watch` 缺少非空 `session` 时返回 `{ error: "missing session parameter" }`。
+所有端点均声明 `auth: 'required'`：在 DSH `0.3+` 上由宿主 `webServer` 执行 Host/Origin 围栏与凭据准入；在 DSH `0.2.x` 上由插件门卫委托 `connection.requestRejection` 执行同等校验（认证服务不可用时 fail-closed）。鉴权失败返回 `401`（未登录）、`403`（跨站或来源拒绝）或 `503`（认证不可用），均附带 `Cache-Control: no-store`。业务层 JSON 错误响应统一为 `{ error: string }`。`/quips` 或 `/watch` 缺少非空 `session` 时返回 `{ error: "missing session parameter" }`。
 
 启用会话日志写入时，写入器就绪、实例状态未出现 `mismatch`，且尚未尝试写入或最近一次写入成功时，`persistence.ok` 为 `true`。写入失败时记录 `lastError`，下一次成功时清空错误并恢复健康状态，`failed` 保留累计失败次数。
 

@@ -1,14 +1,18 @@
-[中文](./README.md) | English
-
-# <img src="icon.png" alt="" width="48" height="48" align="absmiddle"> Whale-chan Quips · dsh-quip
+# <img src="icon.png" alt="" width="36" height="36" align="absmiddle"> Whale-chan Quips · dsh-quip
 
 [![Awesome DSH Plugin](https://awesome-dsh-plugin.com/badge.svg)](https://awesome-dsh-plugin.com/p/YuLaiZ/dsh-quip/) [![dshfind](https://dshfind.com/api/badge/YuLaiZ/dsh-quip?lang=en)](https://dshfind.com/en/plugins/YuLaiZ/dsh-quip?ref=badge) [![npm version](https://img.shields.io/npm/v/@yulaiz/dsh-quip)](https://www.npmjs.com/package/@yulaiz/dsh-quip) [![npm downloads](https://img.shields.io/npm/dm/@yulaiz/dsh-quip)](https://www.npmjs.com/package/@yulaiz/dsh-quip) [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](./LICENSE)
 
-GitHub: <https://github.com/YuLaiZ/dsh-quip>
+[简体中文](./README.md) · English · [GitHub](https://github.com/YuLaiZ/dsh-quip)
 
-Coding and planning feeling a little too serious? Invite **Whale-chan** to sit at the end of every reply as your backstage inner voice!
+![The robot proudly reports success while Whale-chan points out the pile of rejected drafts and fleeing bugs](assets/quip.webp)
 
-After each completed AI turn, **Whale-chan Quips** (`dsh-quip`) spins up an independent model call to drop a one-line aside—bragging after a clean fix, groaning through a gnarly detour, and adding a bit of cyber companionship to the grind. Best of all, it stays strictly backstage and **never enters the main conversation context**.
+> "He says he nailed it on the first try. So who wrote all those drafts behind him… me?"
+
+**The AI says “Fixed.” Whale-chan remembers the part where it broke two more things.**
+
+**Whale-chan Quips** (`dsh-quip`) gives her the last word in DSH. After the AI finishes a reply, a separate model call adds a one-line aside underneath. If the fix was clever, she’ll take the credit. If it took all afternoon, she’d like to know who’s paying for dinner.
+
+Her asides **stay out of the main conversation context**. You get the gossip. The AI gets to keep its dignity.
 
 ![Whale-chan quip shown at the end of a casual reply (Chinese UI example)](docs/images/quip-chat.png)
 
@@ -160,7 +164,7 @@ Pull requests for new persona styles, prompt/fallback improvements, UI polish, a
 ## Acknowledgements & Disclaimer
 
 - This is an independent, non-commercial community open-source plugin and is not officially affiliated with DeepSeek.
-- The "Big Fat Fish / Whale-chan" persona, default style, and mascot icon are inspired by the DeepSeek community fanwork culture, with visual design cues referencing the [DeepSeek Whale-chan](https://github.com/Neko3000/deepseek-whalechan) community project.
+- The "Big Fat Fish / Whale-chan" persona, default style, mascot icon, and banner are inspired by the DeepSeek community fanwork culture, with visual design cues referencing the [DeepSeek Whale-chan](https://github.com/Neko3000/deepseek-whalechan) community project.
 
 ## License
 

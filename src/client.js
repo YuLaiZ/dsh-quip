@@ -486,6 +486,8 @@ window.__ModuleLoader__.load({
     const SECTION_CSS = [
       '.qp-settings{display:flex;flex-direction:column;gap:16px;padding:0;',
       'font-size:13px;line-height:22px;color:var(--dsw-alias-label-primary)}',
+      '.qp-banner{display:block;width:100%;height:auto;aspect-ratio:3/1;box-sizing:border-box;',
+      'border-radius:var(--dsw-radius-xl,14px);border:1px solid var(--dsw-alias-settings-card-stroke,#8884)}',
       // 面板自身做容器查询的锚：列表按面板宽度（不是视口）决定列的取舍
       '.qp-card{container-type:inline-size;display:flex;flex-direction:column;gap:4px;padding:12px 16px;',
       'border:0.5px solid var(--dsw-alias-settings-card-stroke);border-radius:var(--dsw-radius-xl);',
@@ -1820,6 +1822,7 @@ window.__ModuleLoader__.load({
       const localeWatch = props.localeWatch ?? NOOP_LOCALE_WATCH
       const localeRev = React.useSyncExternalStore(localeWatch.subscribe, localeWatch.getSnapshot, localeWatch.getSnapshot)
       const [status, setStatus] = React.useState(null)
+      const [bannerFailed, setBannerFailed] = React.useState(false)
       const [failed, setFailed] = React.useState(false)
       const [draft, setDraft] = React.useState(null)
       const [saving, setSaving] = React.useState(false)
@@ -1878,8 +1881,16 @@ window.__ModuleLoader__.load({
         return () => { cancelled = true }
       }, [localeRev, localeWatch, status?.stylePromptsByLang])
 
+      const banner = !bannerFailed && h('img', {
+        className: 'qp-banner',
+        src: API + '/banner',
+        alt: '',
+        onError: () => setBannerFailed(true),
+      })
       if (draft === null) {
         return h('div', { className: 'qp-settings' },
+          h('style', null, SECTION_CSS),
+          banner,
           h('div', { className: 'qp-card' }, h('span', { className: 'qp-hint' },
             failed ? tr('loadFailed') : tr('loading'))))
       }
@@ -2079,6 +2090,7 @@ window.__ModuleLoader__.load({
         : saveNote !== null ? tr(saveNote.key, saveNote.params) : (dirty ? tr('unsaved') : '')
       return h('div', { className: 'qp-settings' },
         h('style', null, SECTION_CSS),
+        banner,
         h('div', { className: 'qp-card qp-group-card' },
           row('enabled', h('div', { className: 'qp-actions' }, disabledTag, switchOf('enabled', 'enabled')))),
         h('div', { className: 'qp-settings-groups', 'data-disabled': !draft.enabled || undefined },

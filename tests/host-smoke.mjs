@@ -966,10 +966,22 @@ const schemaDefaults = {
 }
 
 // ---- 所有插件端点都显式要求宿主认证 ----
-assert.deepEqual([...routes.keys()].sort(), ['config', 'generations', 'health', 'quips', 'status', 'watch']
+assert.deepEqual([...routes.keys()].sort(), ['banner', 'config', 'generations', 'health', 'quips', 'status', 'watch']
   .map((endpoint) => '/api/quip/v1/' + endpoint))
 for (const [path, route] of routes) {
   assert.equal(route.auth, 'required', `${path} requires host authentication`)
+}
+
+{
+  const route = routes.get('/api/quip/v1/banner')
+  const res = makeRes()
+  await route.handler({ method: 'GET' }, res)
+  assert.equal(res.statusCode, 200)
+  assert.equal(res.headers['Content-Type'], 'image/webp')
+  assert.deepEqual(res.body, readFileSync(new URL('../assets/quip.webp', import.meta.url)))
+  const post = makeRes()
+  await route.handler({ method: 'POST' }, post)
+  assert.equal(post.statusCode, 405)
 }
 
 // ---- 流程 2：品牌检查失败必须可见 ----
@@ -4266,6 +4278,7 @@ const regressionSession = (name) => ({
 // ---- HTTP 路由鉴权门卫（auth: 'required' 与 0.2.x connection.requestRejection） ----
 {
   const paths = [
+    '/api/quip/v1/banner',
     '/api/quip/v1/health',
     '/api/quip/v1/status',
     '/api/quip/v1/quips',

@@ -34,9 +34,10 @@ jobs:
           const parsed = JSON.parse(readFileSync(process.argv[2], 'utf8'))
           const { files } = Array.isArray(parsed) ? parsed[0] : Object.values(parsed)[0]
           assert.ok(Array.isArray(files) && files.length > 0, 'Expected file list from npm pack')
-          const unexpected = files.filter(({ path }) => /^(assets|scripts|tests|\.github)\//.test(path))
+          const banner = 'assets/quip.webp'
+          const unexpected = files.filter(({ path }) => path !== banner && /^(assets|scripts|tests|\.github)\//.test(path))
           assert.deepEqual(unexpected.map(({ path }) => path), [], 'Unexpected files in npm package')
           const paths = new Set(files.map(({ path }) => path))
-          const required = ['package.json', 'src/index.js', 'src/client.js', 'README.md', 'README.en.md', 'LICENSE', 'icon.png', 'cordis.patch.yml']
+          const required = ['package.json', 'src/index.js', 'src/client.js', 'README.md', 'README.en.md', 'LICENSE', 'icon.png', banner, 'cordis.patch.yml']
           assert.deepEqual(required.filter((path) => !paths.has(path)), [], 'Missing required files in npm package')
           JS

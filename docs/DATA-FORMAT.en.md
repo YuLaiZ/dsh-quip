@@ -30,7 +30,7 @@ This document covers the repository file layout, the three persisted data layers
 | `docs/DATA-FORMAT.md` / `docs/DATA-FORMAT.en.md` | Bilingual technical reference (project layout, data formats, and API contract) | Yes |
 | `docs/images/` | Plugin screenshots displayed in the README and marketplace detail view | Yes |
 | `screenshots.json` | Marketplace screenshot manifest listing display images under `docs/images/` | No |
-| `.gitattributes` | GitHub source-archive rules (`export-ignore` for non-runtime files such as `assets/`, `tests/`, and `scripts/`) | No |
+| `.gitattributes` | GitHub source-archive rules (`export-ignore` for non-runtime files such as `tests/` and `scripts/`) | No |
 | `icon.png` / `LICENSE` | Plugin icon and MIT license | Yes |
 | `tests/quip-lib.mjs` | Unit tests for `quip-lib` and bilingual styles/language mapping | No |
 | `tests/host-smoke.mjs` | Host integration smoke tests (mock `dsh-session` and `dsh-session-store` in temp dir; never touches `$DSH_HOME`) | No |
@@ -40,7 +40,7 @@ This document covers the repository file layout, the three persisted data layers
 | `scripts/restore-workspace-membership.mjs` | Utility to reattach detached sessions back into workspace membership | No |
 | `scripts/session-zstd.mjs` / `scripts/maintenance-files.mjs` | Shared maintenance helpers for `node:zlib` zstd frame validation and safe file replacement | No |
 | `tests/scripts.mjs` | Maintenance script tests using temporary fixtures | No |
-| `assets/` | Icon source artwork kept in the repository | No |
+| `assets/quip.webp` | Shared README and settings banner | Yes |
 
 ---
 
@@ -152,6 +152,7 @@ The generation panel's **Copy location command** requires `find`, `zstd`, and `j
 
 | Endpoint | Access | Request | Response |
 |---|---|---|---|
+| `GET /api/quip/v1/banner` | DSH authentication | No parameters | `200` with the settings banner (`image/webp`), `404` if unavailable, `405` for other methods |
 | `GET /api/quip/v1/health` | DSH authentication | No parameters | `200` with `{ ok, name, version, persistence }`. `persistence` contains `enabled`, `ok`, `writerLabel`, `instanceMatch`, `hostSessionUrl`, `writerUrl`, `candidates`, `appended`, `failed`, and `lastError`. With session log writing disabled, `enabled: false, ok: true` |
 | `GET /api/quip/v1/status` | DSH authentication | Optional `uiLanguage=zh\|en` for this response's preview when DSH has no explicit language preference; a valid value is also recorded as the process-wide most recent client interface language, the `auto` fallback for sessions not opened in the frontend; the client also calls this endpoint with the active interface language on startup and on locale changes with no open session | `200` with `config`, `providers`, `styles`, `outputLanguages`, `autoLanguage`, `stylePrompts`, `stylePromptsByLang`, `stylePromptTemplatesByLang`, `styleFallbacks`, `styleFallbacksByLang`, `neutralFallbacks`, `neutralFallbacksByLang`, `outputRules`, `outputRulesByLang`, `outputRulesAutoByLang`, `outputRuleTemplatesByLang`, `outputRuleTemplatesAutoByLang`, `defaults`, `sessions`, `sessionModels`, `dataDir` |
 | `GET /api/quip/v1/quips` | DSH authentication | Required nonempty `session`. Optional `uiLanguage=zh\|en` for per-session `auto` language selection; when the session is verifiable, it also updates that process-level cache | `200` with `{ quips, watch }`. The list keeps the newest `historyPerSession` entries (ordered by ascending turn) after merging log and local records on cold read. `watch` contains `{ enabled, subagent, includeInterrupted, generating }`, where `generating` lists both active and queued turns in the per-session serial queue in ascending order. Missing or empty `session` returns `400` |
@@ -159,7 +160,7 @@ The generation panel's **Copy location command** requires `find`, `zstd`, and `j
 | `GET /api/quip/v1/generations` | DSH authentication | Optional `session` filter and `limit` (default 20, positive values rounded and capped at 500). Nonempty `session` plus `ts` (Unix ms) selects one full record and bypasses the list limit | `200` with `{ generations }`, from the 500 most recent cached records. List mode replaces `material`, `systemPrompt`, `rawText`, and `reasoningText` with their `*Chars` lengths. Detail mode returns an array with one full record or an empty array |
 | `POST /api/quip/v1/config` | DSH authentication | JSON configuration patch, either directly or wrapped in `{ config: patch }` | `200` with `{ config }` after saving. A non-POST request returns `405`. Missing `configEditor` or plugin entry returns `503`. Invalid JSON, a body over 64 KiB, or validation or save failure returns `400` |
 
-All six endpoints declare `auth: 'required'`: on DSH `0.3+`, the host `webServer` enforces Host/Origin fencing and credential admission; on DSH `0.2.x`, the plugin route guard delegates the same checks to `connection.requestRejection` (failing closed when the authentication service is unavailable). Failed auth returns `401` (unauthorized), `403` (cross-site or origin rejected), or `503` (authentication unavailable), each with `Cache-Control: no-store`. Route-level JSON errors use `{ error: string }`. An absent or empty `session` on `/quips` or `/watch` returns `{ error: "missing session parameter" }`.
+All endpoints declare `auth: 'required'`: on DSH `0.3+`, the host `webServer` enforces Host/Origin fencing and credential admission; on DSH `0.2.x`, the plugin route guard delegates the same checks to `connection.requestRejection` (failing closed when the authentication service is unavailable). Failed auth returns `401` (unauthorized), `403` (cross-site or origin rejected), or `503` (authentication unavailable), each with `Cache-Control: no-store`. Route-level JSON errors use `{ error: string }`. An absent or empty `session` on `/quips` or `/watch` returns `{ error: "missing session parameter" }`.
 
 With session log writing enabled, `persistence.ok` is true once the writer is ready, its instance status is anything other than `mismatch`, and either no write has been attempted or the latest write succeeded. A write failure sets `lastError`, and the next successful write clears it. `failed` retains the cumulative failure count.
 

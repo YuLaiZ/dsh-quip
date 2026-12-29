@@ -10,6 +10,7 @@
  * 3. 生成结果进入内存（供端点与 SSE 读）和生成记录（按 500 条分文件的 JSONL）。
  *    可选写入会话日志 plugin record，供支持插件事件的统计工具读取用量，随会话 fork / 导出携带。
  * 4. 通过 `ctx.webServer.register` 开放同源端点，统一声明 `auth: 'required'` 并兼容 0.2.x `connection.requestRejection` 鉴权门卫：
+ *    - GET  /api/quip/v1/banner              设置页横幅
  *    - GET  /api/quip/v1/health              运行态与持久化诊断
  *    - GET  /api/quip/v1/status              配置 + provider/model 目录
  *    - GET  /api/quip/v1/quips?session=<id>  当前会话最近 historyPerSession 条尾注 + watch 概览
@@ -1691,6 +1692,22 @@ export function apply(ctx, config) {
         },
       }))
     }
+
+    addRoute({
+      kind: 'exact',
+      path: `${API_PREFIX}/banner`,
+      handler: (req, res) => {
+        if (req.method !== 'GET') return sendJson(res, 405, { error: 'method not allowed' })
+        let banner
+        try {
+          banner = readFileSync(new URL('../assets/quip.webp', import.meta.url))
+        } catch {
+          return sendJson(res, 404, { error: 'banner not found' })
+        }
+        res.writeHead(200, { 'Content-Type': 'image/webp', 'Cache-Control': 'private, max-age=3600' })
+        res.end(banner)
+      },
+    })
 
     addRoute({
       kind: 'exact',
