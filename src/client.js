@@ -61,15 +61,19 @@ window.__ModuleLoader__.load({
       }, h('span', { 'aria-hidden': true }))
     }
 
-    const SegmentedControl = primitives?.SegmentedControl ?? function SegmentedControlFallback({ id, value, options, onChange, label, disabled }) {
+    /** 零构建降级实现：无滑动指示器；value 不在选项中时以首项作为键盘停靠点（宿主版此时 selected=-1 会左溢且全部失焦）。 */
+    const SegmentedControlFallback = function SegmentedControlFallback({ id, value, options, onChange, label, disabled }) {
+      // value 不在选项中时（如已保存的来源在当前宿主不可用）以第一项作为键盘停靠点，不让整个控件失去 Tab 停靠
+      const hasActive = options.some((option) => option.value === value)
       return h('div', { id, className: 'qp-segments', role: 'radiogroup', 'aria-label': label, 'aria-disabled': disabled },
         options.map((option, index) => h('button', {
           key: option.value, type: 'button', role: 'radio', disabled,
-          'aria-checked': option.value === value, tabIndex: option.value === value ? 0 : -1,
+          'aria-checked': option.value === value, tabIndex: option.value === value || (index === 0 && !hasActive) ? 0 : -1,
           onClick: () => onChange(option.value),
           onKeyDown: (event) => segmentKeys(event, options, index, onChange),
         }, option.label)))
     }
+    const SegmentedControl = primitives?.SegmentedControl ?? SegmentedControlFallback
 
     const SegmentedTabs = primitives?.SegmentedTabs ?? function SegmentedTabsFallback({ items, value, onChange, label }) {
       return h('div', { className: 'qp-segments', role: 'tablist', 'aria-label': label },
@@ -151,11 +155,14 @@ window.__ModuleLoader__.load({
         writeSessionLogHint: '开启后，将新生成的碎碎念和 token 用量写入会话日志，随 fork / 导出携带并供支持 plugin:* 的统计插件读取。',
         timeoutSeconds: '生成超时',
         timeoutSecondsHint: '超过这个时间没生成完就按超时处理并走兜底。范围 5–600。',
-        followSession: '跟随会话模型',
+        modelSource: '生成模型来源',
+        modelSources: { session: '跟随会话', auxiliary: '跟随辅助', fixed: '固定模型' },
         followSessionHint: '用本会话当前选中的模型生成（含思考等级），与你在输入框上方选的保持一致。',
+        auxiliaryHint: '跟随 DSH「设置 → 模型 → 辅助模型」里的默认辅助模型与推理等级，每次生成实时读取。',
+        auxiliaryUnavailable: '当前宿主不支持 DSH 辅助模型（需 DSH 0.4+），生成时已回退为跟随会话模型；可改选「跟随会话」或「固定模型」后保存。',
         model: '生成模型',
         modelAuto: '自动（第一个已注册）',
-        modelFixedHint: '固定模型：不跟随会话时使用。',
+        modelFixedHint: '固定模型：使用下方选择的 provider / 模型与思考等级。',
         reasoning: '思考等级',
         reasoningAuto: '自动（该模型最低等级）',
         reasoningNone: '（该模型无思考等级）',
@@ -292,11 +299,14 @@ window.__ModuleLoader__.load({
         writeSessionLogHint: 'Write new quips and their token usage to the session log for usage trackers that support plugin:* records.',
         timeoutSeconds: 'Generation timeout',
         timeoutSecondsHint: 'Give up and fall back after this many seconds. Range 5–600.',
-        followSession: 'Follow the session model',
+        modelSource: 'Model source',
+        modelSources: { session: 'Follow session', auxiliary: 'Follow auxiliary', fixed: 'Fixed model' },
         followSessionHint: 'Generate with the model the session currently uses (including its reasoning effort), matching what you picked above the composer.',
+        auxiliaryHint: 'Follow the default auxiliary model and reasoning effort configured in DSH "Settings → Models → Auxiliary model", read live for every generation.',
+        auxiliaryUnavailable: 'This host has no DSH auxiliary model service (DSH 0.4+ required); generation falls back to the session model. Pick "Follow session" or "Fixed model" and save.',
         model: 'Generation model',
         modelAuto: 'Auto (first registered)',
-        modelFixedHint: 'Fixed model, used only when not following the session.',
+        modelFixedHint: 'Fixed model: uses the provider / model and reasoning effort chosen below.',
         reasoning: 'Reasoning effort',
         reasoningAuto: 'Auto (lowest level the model offers)',
         reasoningNone: '(this model has no reasoning levels)',
@@ -508,7 +518,11 @@ window.__ModuleLoader__.load({
       '.qp-group-card .qp-row + .qp-row,.qp-group-card .qp-style-details + .qp-row,.qp-advanced-body > .qp-row,.qp-style-details{',
       'border-top:0.5px solid var(--dsw-alias-border-l2)}',
       '.qp-adv-head{background:transparent;border:0;color:inherit;font:inherit;text-align:start}',
-      '.qp-model-actions{flex-wrap:wrap}',
+      '.qp-model-row{flex-direction:column;align-items:stretch;gap:8px}',
+      '.qp-actions.qp-model-actions{flex-wrap:nowrap;justify-content:flex-start}',
+      '.qp-actions.qp-model-actions > :not(.qp-model-refresh){min-width:0;flex:0 1 auto}',
+      '.qp-model-refresh{flex:none;margin-inline-start:auto}',
+      '.qp-aux-warning{margin:0;padding:6px 0 2px;color:var(--dsw-alias-state-warn-primary, var(--dsw-alias-label-secondary))}',
       '.qp-switch{display:inline-flex;align-items:center;flex:none;width:34px;height:20px;padding:2px;',
       'border:1px solid var(--dsw-alias-border-l3);border-radius:999px;',
       'background:var(--dsw-alias-interactive-bg-hover);cursor:pointer}',
@@ -538,8 +552,9 @@ window.__ModuleLoader__.load({
       '.qp-disabled-tag{padding:0 6px;border-radius:var(--dsw-radius-sm);font-size:12px;',
       'color:var(--dsw-alias-label-secondary);background:var(--dsw-alias-interactive-bg-hover)}',
       '.qp-save-bar{flex-wrap:wrap}.qp-save-bar .qp-status{margin-inline-end:auto}',
-      '@container (max-width: 520px){.qp-model-row{flex-direction:column;align-items:stretch;gap:8px}',
-      '.qp-model-actions{justify-content:flex-start}}',
+      // 窄面板：三选一分段控件放不下时整行下沉并允许自身换行，不挤压标签
+      '@container (max-width: 520px){.qp-source-row{flex-direction:column;align-items:stretch;gap:8px}',
+      '.qp-source-row .qp-segments{align-self:stretch;flex-wrap:wrap}}',
       '@container (max-width: 420px){.qp-language-row{flex-direction:column;align-items:stretch;gap:8px}}',
       '@media (prefers-reduced-motion: reduce){.qp-switch span{transition:none}}',
       '.qp-select,.qp-number-field{box-sizing:border-box;height:30px;',
@@ -549,6 +564,7 @@ window.__ModuleLoader__.load({
       '.qp-select{padding:0 8px;background-color:var(--dsw-alias-bg-layer-1, transparent)}',
       '.qp-select:disabled{opacity:.55;cursor:default}',
       '.qp-select--narrow,.qp-menu-trigger--narrow{width:130px}',
+      '.qp-model-actions .qp-select,.qp-model-actions .qp-menu-trigger{width:auto;max-width:100%;min-width:0}',
       '.qp-menu-trigger{box-sizing:border-box;display:inline-flex;align-items:center;justify-content:space-between;',
       'gap:8px;height:30px;padding:0 10px;border:0;border-radius:var(--dsw-radius-md, var(--dsw-radius-sm));',
       'background:var(--dsw-alias-bg-module-platform, var(--dsw-alias-interactive-bg-hover));',
@@ -1090,6 +1106,10 @@ window.__ModuleLoader__.load({
      * 能直接显示的值，不存在空串等输入中间态。
      */
     function draftFrom(source) {
+      // modelSource 优先；旧版 host 的 /status 或老配置只有 followSessionModel 时据此推导
+      const modelSource = source?.modelSource === 'session' || source?.modelSource === 'auxiliary' || source?.modelSource === 'fixed'
+        ? source.modelSource
+        : (source?.followSessionModel !== false ? 'session' : 'fixed')
       return {
         enabled: source?.enabled !== false,
         style: source?.style ?? 'bigfish',
@@ -1102,7 +1122,7 @@ window.__ModuleLoader__.load({
         reasoningEffort: source?.reasoningEffort ?? 'auto',
         includeReasoning: source?.includeReasoning !== false,
         includeRecentContext: source?.includeRecentContext === true,
-        followSessionModel: source?.followSessionModel !== false,
+        modelSource,
         timeoutSeconds: source?.timeoutSeconds ?? 120,
         redact: source?.redact !== false,
         writeSessionLog: source?.writeSessionLog === true,
@@ -1901,7 +1921,8 @@ window.__ModuleLoader__.load({
         setSaveNote(null)
       }
       const refreshModels = () => loadStatus().then((data) => {
-        setStatus((current) => ({ ...current, providers: data.providers }))
+        // 刷新同时更新 providers 与 auxiliary（两者同来自一次 /status，保持一致）
+        setStatus((current) => ({ ...current, providers: data.providers, ...(data.auxiliary === undefined ? {} : { auxiliary: data.auxiliary }) }))
       }).catch(() => setSaveNote({ key: 'loadFailed' }))
       const modelOptions = []
       /** provider/model → 该模型声明的思考等级（容错旧形态：纯字符串 id）。 */
@@ -1941,7 +1962,9 @@ window.__ModuleLoader__.load({
           reasoningEffort: draft.reasoningEffort ?? 'auto',
           includeReasoning: draft.includeReasoning !== false,
           includeRecentContext: draft.includeRecentContext === true,
-          followSessionModel: draft.followSessionModel !== false,
+          // 模型来源与兼容字段一起提交（host 以 modelSource 为准并同步 followSessionModel）
+          modelSource: draft.modelSource ?? 'session',
+          followSessionModel: (draft.modelSource ?? 'session') === 'session',
           redact: draft.redact !== false,
           writeSessionLog: draft.writeSessionLog === true,
           // 超时按 5 秒步长取整并夹到 5–600，非法输入回落到 120。
@@ -2036,6 +2059,31 @@ window.__ModuleLoader__.load({
           onChange: (value) => patch({ reasoningEffort: value }),
         })
         : null
+
+      /**
+       * 模型来源（三选一分段控件）：宿主支持 DSH 辅助模型（status.auxiliary.available）时才有「跟随辅助」。
+       * 草稿仍是 auxiliary 但宿主不支持（旧版宿主运行新配置）时：控件的 value 仍传草稿值——它不在选项中，两项均不高亮，
+       * 这样点「跟随会话」或「固定模型」都能正常触发 onChange（宿主 SegmentedControl 点击已激活项不触发 onChange，
+       * 若强行高亮「跟随会话」会让用户按提示点它却毫无反应）；下方给出提示，并以 session 的说明作为回落解释。
+       * 用户改选后保存即切换，直接保存则保留 auxiliary（host 侧安全回落）。
+       */
+      const auxiliaryAvailable = status?.auxiliary?.available === true
+      const sourceOptions = [
+        { value: 'session', label: tr('modelSources').session },
+        ...(auxiliaryAvailable ? [{ value: 'auxiliary', label: tr('modelSources').auxiliary }] : []),
+        { value: 'fixed', label: tr('modelSources').fixed },
+      ]
+      const sourceUnsupported = draft.modelSource === 'auxiliary' && !auxiliaryAvailable
+      // 下方内容按「实际展示的来源」渲染：不支持的 auxiliary 以 session 的说明作为回落解释
+      const shownSource = sourceUnsupported ? 'session' : draft.modelSource
+      // 宿主 SegmentedControl 在 value 不匹配任何 option 时 selected=-1（指示器左溢、全部 tab 失焦），
+      // 因此仅在不支持 auxiliary 的回退态改走零构建降级实现；其余情况与输出语言一样复用宿主组件
+      const SourceControl = sourceUnsupported ? SegmentedControlFallback : SegmentedControl
+      const modelSourceControl = h(SourceControl, {
+        id: 'qp-model-source', value: draft.modelSource, label: tr('modelSource'), disabled: false,
+        options: sourceOptions,
+        onChange: (value) => patch({ modelSource: value }),
+      })
       const row = (label, control, hint, className = '') => h('div', { className: `qp-row ${className}` },
         h('div', { className: 'qp-row-copy' },
           h('span', null, tr(label)),
@@ -2100,11 +2148,24 @@ window.__ModuleLoader__.load({
             toggleRow('fallback', 'advFallback', 'advFallbackHint'),
             numberRow('maxChars', 'advMaxChars', 'advMaxCharsHint', 8, 200, 1, 'unitChars')),
           group('qp-model-heading', 'modelGroup',
-            toggleRow('followSessionModel', 'followSession', 'followSessionHint'),
-            !draft.followSessionModel ? row('model', h('div', { className: 'qp-actions qp-model-actions' },
-              modelSelect, reasoningSelect,
-              withTip(makeButton({ onClick: refreshModels, 'aria-label': tr('reload') }, tr('genRefresh')), tr('reload'))),
-            'modelFixedHint', 'qp-model-row') : null),
+            row('modelSource', modelSourceControl, null, 'qp-source-row'),
+            sourceUnsupported
+              ? h('p', { className: 'qp-hint qp-aux-warning', role: 'status' }, tr('auxiliaryUnavailable'))
+              : null,
+            shownSource === 'session'
+              ? h('div', { className: 'qp-row' },
+                h('div', { className: 'qp-row-copy' }, h('span', { className: 'qp-hint' }, tr('followSessionHint'))))
+              : null,
+            shownSource === 'auxiliary'
+              ? h('div', { className: 'qp-row qp-aux-row' },
+                h('div', { className: 'qp-row-copy' }, h('span', { className: 'qp-hint' }, tr('auxiliaryHint'))))
+              : null,
+            shownSource === 'fixed' ? h('div', { className: 'qp-row qp-model-row' },
+              h('span', { className: 'qp-hint' }, tr('modelFixedHint')),
+              h('div', { className: 'qp-actions qp-model-actions' },
+                modelSelect, reasoningSelect,
+                h('span', { className: 'qp-model-refresh' },
+                  withTip(makeButton({ onClick: refreshModels, 'aria-label': tr('reload') }, tr('genRefresh')), tr('reload'))))) : null),
           group('qp-material-heading', 'materialGroup',
             toggleRow('includeReasoning', 'includeReasoning', 'includeReasoningHint'),
             toggleRow('includeRecentContext', 'includeRecentContext', 'includeRecentContextHint'),

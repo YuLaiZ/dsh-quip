@@ -1,6 +1,15 @@
 import { createRequire } from 'node:module'
 import { CUSTOM_STYLE_ID, DEFAULT_STYLE_ID, OUTPUT_LANGUAGES, STYLE_IDS } from './styles.js'
 
+/**
+ * 生成模型的来源（三选一）：
+ * - session：跟随会话当前选中的模型与思考等级；
+ * - auxiliary：跟随 DSH「设置 → 模型 → 辅助模型」的默认辅助模型（仅 DSH 0.4+ 提供 auxiliaryModel 服务，
+ *   旧版宿主运行此配置时安全回退到会话模型，无会话模型再回退固定模型）；
+ * - fixed：使用本插件配置的固定 provider/model。
+ */
+export const MODEL_SOURCES = ['session', 'auxiliary', 'fixed']
+
 /** 生成超时配置项 `timeoutSeconds` 的默认值与合法范围（秒）。 */
 const DEFAULT_TIMEOUT_SECONDS = 120
 const TIMEOUT_SECONDS_MIN = 5
@@ -54,14 +63,20 @@ export const Config = Schema === null ? undefined : Schema.object({
     .description('custom 风格的自定义提示词（描述人设、视角与语气；输出规则会自动附加在末尾）'),
   customFallbacks: Schema.string().default('').volatile().role('textarea')
     .description('custom 风格失败时使用的兜底句，每行一句；留空使用中性兜底池'),
+  // Schema 默认值必须是空串而不是 'session'：老用户配置文件里只有 followSessionModel: false 而没有
+  // modelSource 时，若此处默认 'session'，Schemastery 会把缺省的 modelSource 填成 'session'，
+  // 从而静默覆盖老配置（老用户明明关了跟随会话却被改成跟随）。空串表示「未设置，由
+  // followSessionModel 推导」；CONFIG_DEFAULTS 再把它规范化为 'session'。
+  modelSource: Schema.union(['', ...MODEL_SOURCES]).default('').volatile()
+    .description('生成模型来源：session 跟随会话模型 / auxiliary 跟随 DSH 辅助模型（需 DSH 0.4+，旧版回退会话模型）/ fixed 固定模型；留空时按 followSessionModel 推导'),
   followSessionModel: Schema.boolean().default(true).volatile()
-    .description('跟随会话：用本会话当前选中的模型生成（含思考等级）；关闭后改用下面的 provider/model'),
+    .description('兼容字段：等价于 modelSource 为 session（开启）或 fixed（关闭）；以 modelSource 为准，两者同时写入时自动同步'),
   provider: Schema.string().default('auto').volatile()
-    .description('固定 provider（仅 followSessionModel 关闭时生效）：auto（第一个已注册）或 provider id'),
+    .description('固定 provider（仅 modelSource 为 fixed 时生效）：auto（第一个已注册）或 provider id'),
   model: Schema.string().default('auto').volatile()
-    .description('生成用的模型：auto、provider/model 或裸 model id'),
+    .description('固定模式生成用的模型：auto、provider/model 或裸 model id'),
   reasoningEffort: Schema.string().default('auto').volatile()
-    .description('思考等级：auto（取该模型可选的最低等级）或模型声明的具体等级 id'),
+    .description('固定模式的思考等级：auto（取该模型可选的最低等级）或模型声明的具体等级 id'),
   maxChars: Schema.number().default(64).volatile().min(8).max(200).step(1)
     .description('单句长度设置。中文按字数，英文按 0.4 倍四舍五入为词数，上限最少 6 词。'),
   temperature: Schema.number().default(1.2).volatile().step(0.1).min(0).max(2)
@@ -118,13 +133,20 @@ function readBoolean(config, key, fallback) {
 export function currentConfig(config) {
   const rawLang = readConfig(config, 'outputLanguage', 'auto')
   const outputLanguage = OUTPUT_LANGUAGES.includes(rawLang) ? rawLang : 'auto'
+  // modelSource 优先；非法或未设置（老配置只有 followSessionModel）时由兼容字段推导
+  const rawSource = readConfig(config, 'modelSource', '')
+  const modelSource = MODEL_SOURCES.includes(rawSource)
+    ? rawSource
+    : (readBoolean(config, 'followSessionModel', true) ? 'session' : 'fixed')
   return {
     enabled: readBoolean(config, 'enabled', true),
     style: readConfig(config, 'style', DEFAULT_STYLE_ID),
     outputLanguage,
     customPrompt: readConfig(config, 'customPrompt', ''),
     customFallbacks: readConfig(config, 'customFallbacks', ''),
-    followSessionModel: readBoolean(config, 'followSessionModel', true),
+    modelSource,
+    // 兼容字段与 modelSource 保持同步：true 当且仅当跟随会话
+    followSessionModel: modelSource === 'session',
     provider: readConfig(config, 'provider', 'auto'),
     model: readConfig(config, 'model', 'auto'),
     reasoningEffort: readConfig(config, 'reasoningEffort', 'auto'),
@@ -158,12 +180,16 @@ export const CONFIG_DEFAULTS = Config === undefined ? undefined : (() => {
     const box = raw[key]
     defaults[key] = box !== null && typeof box === 'object' && typeof box.get === 'function' ? box.get() : box
   }
+  // Schema 里 modelSource 的默认值是空串（防止老配置被静默覆盖，见其注释）；
+  // 对外暴露的默认值规范化为 'session'，与 followSessionModel: true 一致，设置页「恢复默认」据此重置。
+  if (defaults.modelSource === '') defaults.modelSource = 'session'
   return defaults
 })()
 
 const CONFIG_ENUMS = {
   style: [...STYLE_IDS, CUSTOM_STYLE_ID],
   outputLanguage: OUTPUT_LANGUAGES,
+  modelSource: MODEL_SOURCES,
 }
 const CONFIG_STRINGS = ['customPrompt', 'customFallbacks', 'provider', 'model', 'reasoningEffort']
 const CONFIG_BOOLEANS = [
@@ -204,6 +230,12 @@ export function validateConfigPatch(patch, config) {
     next[key] = value
   }
   if (Object.keys(next).length === 0) throw new Error('no recognized fields')
+  // modelSource 与兼容字段 followSessionModel 双向同步；两者同时传入且矛盾时以 modelSource 为准。
+  if ('modelSource' in next) {
+    next.followSessionModel = next.modelSource === 'session'
+  } else if ('followSessionModel' in next) {
+    next.modelSource = next.followSessionModel ? 'session' : 'fixed'
+  }
   // custom 风格不允许保存空提示词：否则运行时只能静默回退成其他风格，导致配置与行为不一致
   const cur = currentConfig(config)
   const effectiveStyle = 'style' in next ? next.style : cur.style

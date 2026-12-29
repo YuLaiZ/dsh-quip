@@ -154,6 +154,153 @@ function resolveRoute(ctx, providerConfig, modelConfig) {
   return { provider, model: model || undefined }
 }
 
+/**
+ * DSH 辅助模型「自动」模式的默认候选顺序（与 DSH 内置的 `@deepseek-ai/dsh-auxiliary-model` 默认一致）：
+ * 先 DeepSeek 登录账号的 `deepseek-flash`，再 API Key 的 `deepseek-flash`。
+ * DSH 配置里没有合法 `candidates` 数组时用它兜底。
+ */
+const AUXILIARY_CANDIDATES = [
+  { provider: 'deepseek-account', model: 'deepseek-flash' },
+  { provider: 'deepseek-official', model: 'deepseek-flash' },
+]
+
+/** 一个合法的精确路由 `{ provider, model }`（两者均为非空字符串）。 */
+function isRoute(value) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+    && typeof value.provider === 'string' && value.provider !== ''
+    && typeof value.model === 'string' && value.model !== ''
+}
+
+/**
+ * 实时读取 DSH 共享的辅助模型配置（宿主「设置 → 模型 → 辅助模型」，对应 Loader 行 `auxiliary-model`）。
+ * 每次生成与每次 /status 都重新读、不缓存：用户在宿主设置页改动后，下一次生成即生效，
+ * 无需重装或重启插件。经 `settings.describe` 软探测读取。
+ * 注意：`settings.describe()` 的 value 只投影 volatile 字段，DSH 的 `candidates` 不是 volatile，
+ * 这里读不到也不读——自动模式的候选与部署顺序只有宿主知道，由 `auxiliaryModel.previewAutomatic` 判定；
+ * 宿主没有该方法时才用内置的 {@link AUXILIARY_CANDIDATES} 降级。
+ * - `settings` 服务缺失、`describe()` 抛错/返回非数组，或 `auxiliary-model` 的值/`model` 字段结构非法 → `ok: false`
+ *   （调用方不得静默退回 `automatic`，以免把会话素材发给用户未选择的模型）；
+ * - `settings.describe()` 正常但无 `auxiliary-model` 条目（或 `value === undefined` / `value.model === undefined`）→ 视作宿主默认 `automatic`。
+ * @returns {{ ok: true, model: 'automatic' | { provider: string, model: string }, reasoningEffort: string | null }
+ *   | { ok: false, error: string, model: null, reasoningEffort: null }}
+ */
+function readAuxiliaryConfig(ctx) {
+  try {
+    const describe = ctx.get('settings')?.describe
+    if (typeof describe !== 'function') {
+      return { ok: false, error: 'settings service unavailable', model: null, reasoningEffort: null }
+    }
+    const entries = describe.call(ctx.get('settings'), { redactSecrets: true })
+    if (!Array.isArray(entries)) {
+      return { ok: false, error: 'settings.describe returned non-array', model: null, reasoningEffort: null }
+    }
+    const entry = entries.find((item) => item?.ns === 'auxiliary-model')
+    if (entry === undefined || entry.value === undefined) {
+      return { ok: true, model: 'automatic', reasoningEffort: null }
+    }
+    const value = entry.value
+    if (value === null || typeof value !== 'object' || Array.isArray(value)) {
+      return { ok: false, error: 'invalid auxiliary-model setting', model: null, reasoningEffort: null }
+    }
+    let model
+    if (value.model === undefined || value.model === 'automatic') {
+      model = 'automatic'
+    } else if (isRoute(value.model)) {
+      model = { provider: value.model.provider, model: value.model.model }
+    } else {
+      return { ok: false, error: 'invalid auxiliary-model setting', model: null, reasoningEffort: null }
+    }
+    const reasoningEffort = typeof value.reasoningEffort === 'string' && value.reasoningEffort !== ''
+      ? value.reasoningEffort
+      : null
+    return { ok: true, model, reasoningEffort }
+  } catch (error) {
+    return { ok: false, error: describeError(error).message, model: null, reasoningEffort: null }
+  }
+}
+
+/**
+ * 让一个不支持 `AbortSignal` 的异步调用（如 `listModels` / `isModelInCatalog` / `resolveModelInfo`）
+ * 受取消或超时信号控制：信号触发时立即 reject（`AbortError`），并对原 promise 吞掉后续拒绝以避免孤儿 unhandledRejection。
+ */
+function raceWithSignal(promise, signal) {
+  if (!signal) return promise
+  if (signal.aborted) {
+    Promise.resolve(promise).catch(() => {})
+    return Promise.reject(signal.reason ?? new Error('aborted'))
+  }
+  const { promise: aborted, reject } = Promise.withResolvers()
+  const onAbort = () => reject(signal.reason ?? new Error('aborted'))
+  signal.addEventListener('abort', onAbort, { once: true })
+  const wrapped = Promise.resolve(promise)
+  wrapped.catch(() => {})
+  return Promise.race([wrapped, aborted]).finally(() => {
+    signal.removeEventListener('abort', onAbort)
+  })
+}
+
+/**
+ * 一个模型是否在 provider 当前公布的目录里（与 DSH 辅助模型 automatic 的判定一致）。
+ * 优先 `ctx.llm.isModelInCatalog`；宿主没有该方法时降级用 `listModels` 匹配。
+ * provider 的目录查询失败时原样抛出，由调用方决定跳过还是中止。
+ */
+async function isModelListed(ctx, provider, model, signal) {
+  if (typeof ctx.llm.isModelInCatalog === 'function') {
+    return Boolean(await raceWithSignal(ctx.llm.isModelInCatalog(provider, model), signal))
+  }
+  const models = await raceWithSignal(ctx.llm.listModels(provider), signal)
+  return (Array.isArray(models) ? models : [])
+    .some((entry) => (entry !== null && typeof entry === 'object' ? entry.id : entry) === model)
+}
+
+/**
+ * 本地版 automatic 预览（宿主 `auxiliaryModel` 没有 `previewAutomatic` 方法时用）：
+ * 按候选顺序查已拉取的目录，命中即返回；某候选的 provider 拉取失败（null）时无法判定返回 null；
+ * 全部未命中返回 'primary'（与 DSH 的语义一致：回退调用方的会话模型）。
+ * @param {Array<{ provider: string, model: string }>} candidates - 候选顺序。
+ * @param {ReadonlyMap<string, readonly { id: string }[] | null>} catalog - provider id → 模型列表（拉取失败为 null）。
+ */
+function previewAutomaticLocally(candidates, catalog) {
+  for (const { provider, model } of candidates) {
+    const listing = catalog.get(provider)
+    if (listing === undefined) continue
+    if (listing === null) return null
+    if (listing.some((item) => item.id === model)) return { provider, model }
+  }
+  return 'primary'
+}
+
+/**
+ * 生成时为宿主 `previewAutomatic` 准备目录：按 `providerIds(ctx)` 逐个拉取模型列表，
+ * 构建 provider id → 模型 id 列表的 Map（单个 provider 拉取失败记 null 并 warn，不拖垮其他 provider）。
+ * 每次 await 前后都检查 `isCancelled()` 与 `signal?.aborted`：已取消 / 超时 / 已 dispose 的任务不再继续等待或拉取。
+ * @param {() => boolean} isCancelled - 任务是否已被取消。
+ * @param {string} warnPrefix - 日志前缀（PLUGIN_TAG）。
+ * @param {AbortSignal} [signal] - 本次生成的取消/超时信号。
+ * @returns {Promise<Map<string, Array<{ id: string }> | null> | null>} 取消或超时时为 null。
+ */
+async function buildProviderCatalog(ctx, isCancelled, warnPrefix, signal) {
+  const stopped = () => isCancelled() || Boolean(signal?.aborted)
+  const catalog = new Map()
+  for (const id of providerIds(ctx)) {
+    if (stopped()) return null
+    try {
+      const models = await raceWithSignal(ctx.llm.listModels(id), signal)
+      if (stopped()) return null
+      catalog.set(id, (Array.isArray(models) ? models : [])
+        .map((item) => (item !== null && typeof item === 'object' ? item.id : item))
+        .filter((modelId) => typeof modelId === 'string' && modelId !== '')
+        .map((modelId) => ({ id: modelId })))
+    } catch (error) {
+      if (stopped()) return null
+      ctx.logger.warn(`${warnPrefix}: provider %s catalog fetch failed (%s): %s`,
+        id, describeError(error).name, describeError(error).message)
+      catalog.set(id, null)
+    }
+  }
+  return catalog
+}
+
 /** 发送一个 JSON 响应。 */
 function sendJson(res, status, body) {
   const payload = JSON.stringify(body)
@@ -724,7 +871,8 @@ export function apply(ctx, config) {
    * 没有 model id（provider 默认模型）、宿主无此方法或查询失败时返回 null。
    * @returns {Promise<{ efforts: Array<{ id: string, name: string }>, defaultEffort: string | undefined, contextWindow?: number, defaultMaxTokens?: number } | null>}
    */
-  function modelMetaOf(provider, model) {
+  function modelMetaOf(provider, model, signal) {
+    if (signal?.aborted) return Promise.resolve(null)
     const key = `${provider}/${model}`
     let pending = modelMetaCache.get(key)
     if (pending === undefined) {
@@ -755,10 +903,14 @@ export function apply(ctx, config) {
       })()
       modelMetaCache.set(key, pending)
       void pending.then((meta) => {
-        if (meta === null) modelMetaCache.delete(key)
+        if (meta === null && modelMetaCache.get(key) === pending) modelMetaCache.delete(key)
       })
     }
-    return pending
+    if (!signal) return pending
+    return raceWithSignal(pending, signal).catch(() => {
+      if (modelMetaCache.get(key) === pending) modelMetaCache.delete(key)
+      return null
+    })
   }
 
   /**
@@ -772,6 +924,232 @@ export function apply(ctx, config) {
     if (efforts.length === 0) return undefined
     if (typeof configured !== 'string' || configured === '' || configured === 'auto') return efforts[0].id
     return configured
+  }
+
+  /**
+ * 跟随 DSH 辅助模型时的路由解析（每次生成都实时读 DSH 配置，不缓存）。
+ * - 宿主有 `auxiliaryModel` 服务（DSH 0.4+）：DSH 配置了固定 `{ provider, model }` 就直接用；
+ *   `automatic` 或未配置时，按 providerIds 拉一次各 provider 的模型目录交给宿主 `previewAutomatic(catalog)` 判定
+ *   （候选顺序与部署配置只有宿主知道）：返回合法路由即采用；返回 `'primary'`（候选全部未命中）回落当前会话模型，
+ *   再无则回落固定模型；返回 null（候选 provider 目录拉取失败，无法判定）或判定抛错时 warn 并同样安全回落。
+ *   单个 provider 目录拉取失败只 warn、不拖垮其他 provider。宿主没有 `previewAutomatic` 时（防御性降级）
+ *   按内置 AUXILIARY_CANDIDATES 顺序用 `isModelInCatalog` 查询，单个候选抛错只 warn 并继续下一个。
+ * - 宿主无服务（DSH 0.2 / 0.3 运行新配置）：安全回落会话模型，无会话模型再回落固定模型，不做目录查询，
+ *   `routeSource` 仍记 auxiliary（排查时能看出处于跟随辅助模式；实际路由看 provider/model）。
+ * 每次异步查询后都检查 `isCancelled()` 与 `signal?.aborted`：已取消 / 超时 / 已 dispose 的任务不再继续解析。
+ * @param {() => boolean} isCancelled - 任务是否已被取消（轮次回退、会话关闭）。
+ * @param {AbortSignal} [signal] - 本次生成的取消/超时信号。
+ * @returns {Promise<{ route: { provider: string, model: string } | null, configuredModel: 'automatic' | { provider: string, model: string } | null,
+ *   configuredEffort: string | null, fallbackSelection: { provider: string, model: string, reasoningEffort?: string } | undefined,
+ *   configError: string | null }>}
+ *   `fallbackSelection` 仅在 automatic 全未命中、回落到会话模型时带值（供沿用会话的思考等级）。
+ */
+  async function resolveAuxiliaryRoute(conf, taskSelection, isCancelled, signal) {
+    const stopped = () => isCancelled() || Boolean(signal?.aborted)
+    const result = {
+      route: null,
+      configuredModel: 'automatic',
+      configuredEffort: null,
+      fallbackSelection: undefined,
+      configError: null,
+    }
+    const fallbackToSession = () => {
+      if (taskSelection !== undefined) {
+        result.route = { provider: taskSelection.provider, model: taskSelection.model }
+        result.fallbackSelection = taskSelection
+      } else {
+        result.route = resolveRoute(ctx, conf.provider, conf.model)
+      }
+    }
+    const service = ctx.get('auxiliaryModel')
+    if (service === undefined || service === null) {
+      // 旧版宿主没有辅助模型服务：不读取 auxiliary-model 设置（与同步的取消路径口径一致），
+      // 按会话模型 / 固定模型安全回落，configuredEffort 为 null
+      fallbackToSession()
+      return result
+    }
+    const auxiliary = readAuxiliaryConfig(ctx)
+    if (!auxiliary.ok) {
+      // 读取辅助模型配置失败：停止模型调用，绝不静默落回 automatic（避免跨提供方发送素材）
+      ctx.logger.warn(`${PLUGIN_TAG}: failed to read auxiliary-model setting (%s); skipping model call`, auxiliary.error)
+      result.configuredModel = null
+      result.configuredEffort = null
+      result.configError = auxiliary.error
+      return result
+    }
+    result.configuredModel = auxiliary.model
+    result.configuredEffort = auxiliary.reasoningEffort
+    if (typeof auxiliary.model === 'object') {
+      result.route = { provider: auxiliary.model.provider, model: auxiliary.model.model }
+      return result
+    }
+    if (typeof service.previewAutomatic === 'function') {
+      // 与 DSH 辅助模型一致：目录交给宿主判定（candidates 不在 settings 里，只有宿主知道部署顺序）
+      const catalog = await buildProviderCatalog(ctx, isCancelled, PLUGIN_TAG, signal)
+      if (catalog === null) return result
+      let verdict = null
+      try {
+        verdict = service.previewAutomatic(catalog)
+      } catch (error) {
+        ctx.logger.warn(`${PLUGIN_TAG}: auxiliary previewAutomatic failed (%s): %s; falling back`,
+          describeError(error).name, describeError(error).message)
+      }
+      if (stopped()) return result
+      if (isRoute(verdict)) {
+        result.route = { provider: verdict.provider, model: verdict.model }
+        return result
+      }
+      if (verdict !== 'primary') {
+        ctx.logger.warn(`${PLUGIN_TAG}: auxiliary automatic could not be resolved (a candidate provider's catalog failed to load); falling back`)
+      }
+      fallbackToSession()
+      return result
+    }
+    // 宿主没有 previewAutomatic（防御性降级）：按内置默认候选顺序查目录，单个候选抛错只 warn 并继续下一个
+    for (const { provider, model } of AUXILIARY_CANDIDATES) {
+      if (stopped()) return result
+      try {
+        if (await isModelListed(ctx, provider, model, signal)) {
+          result.route = { provider, model }
+          return result
+        }
+      } catch (error) {
+        if (stopped()) return result
+        ctx.logger.warn(`${PLUGIN_TAG}: auxiliary candidate %s/%s catalog lookup failed (%s): %s; trying the next candidate`,
+          provider, model, describeError(error).name, describeError(error).message)
+      }
+    }
+    if (stopped()) return result
+    fallbackToSession()
+    return result
+  }
+
+  /**
+   * 一次生成的路由与思考等级解析（按 `modelSource` 分支）。
+ * - session：沿用入队时刻快照的会话选择（含思考等级），会话还没记录过选择时回落固定模型；
+ * - fixed：固定 provider/model，`auto` 等级取该模型最低档；
+ * - auxiliary：见 {@link resolveAuxiliaryRoute}。思考等级：DSH 显式指定 → 目标模型支持才传，不支持则 warn 并走默认
+ *   （模型元数据查不到或没有等级列表时同样不传，不强行塞一个可能被 adapter 拒绝的值）；DSH 为「默认」→ 不传，
+ *   走模型 / 适配器默认；automatic 全未命中回落到会话模型且 DSH 未指定等级时沿用会话等级。
+ * @returns {Promise<{ route: { provider: string, model: string | undefined } | null, routeSource: 'session' | 'config' | 'auxiliary',
+ *   sessionSelection: object | undefined, configuredReasoningEffort: string | null, reasoningEffort: string | undefined, modelMeta: object | null,
+ *   routeError: string | null }>}
+ */
+  async function resolveGenerationRoute(conf, taskSelection, isCancelled, signal) {
+    const stopped = () => isCancelled() || Boolean(signal?.aborted)
+    const metaOf = async (route) => {
+      if (route === null || typeof route.model !== 'string' || route.model === '' || stopped()) return null
+      return await modelMetaOf(route.provider, route.model, signal)
+    }
+    if (conf.modelSource === 'session') {
+      const route = taskSelection !== undefined
+        ? { provider: taskSelection.provider, model: taskSelection.model }
+        : resolveRoute(ctx, conf.provider, conf.model)
+      const modelMeta = await metaOf(route)
+      return {
+        route,
+        // 会话还没记录过选择、回落到固定配置时仍记 config，保持既有日志契约
+        routeSource: taskSelection !== undefined ? 'session' : 'config',
+        sessionSelection: taskSelection,
+        configuredReasoningEffort: taskSelection !== undefined ? (taskSelection.reasoningEffort ?? null) : conf.reasoningEffort,
+        reasoningEffort: taskSelection?.reasoningEffort ?? resolveReasoningEffort(modelMeta, conf.reasoningEffort),
+        modelMeta,
+        routeError: null,
+      }
+    }
+    if (conf.modelSource === 'auxiliary') {
+      const auxiliary = await resolveAuxiliaryRoute(conf, taskSelection, isCancelled, signal)
+      if (stopped() || auxiliary.configError !== null) {
+        // 目录查询期间被取消/超时，或读取辅助模型配置失败：不再查模型元数据，也不对「等级是否支持」做判定
+        return {
+          route: auxiliary.route,
+          routeSource: 'auxiliary',
+          sessionSelection: undefined,
+          configuredReasoningEffort: auxiliary.configuredEffort,
+          reasoningEffort: undefined,
+          modelMeta: null,
+          routeError: auxiliary.configError,
+        }
+      }
+      const modelMeta = await metaOf(auxiliary.route)
+      let reasoningEffort
+      if (!stopped() && auxiliary.configuredEffort !== null) {
+        const supported = (modelMeta?.efforts ?? []).some((effort) => effort.id === auxiliary.configuredEffort)
+        if (supported) {
+          reasoningEffort = auxiliary.configuredEffort
+        } else {
+          ctx.logger.warn(`${PLUGIN_TAG}: auxiliary reasoning effort "%s" is not offered by %s/%s; using the model default instead`,
+            auxiliary.configuredEffort, auxiliary.route?.provider ?? '(none)', auxiliary.route?.model ?? '(none)')
+        }
+      } else if (auxiliary.fallbackSelection !== undefined) {
+        reasoningEffort = auxiliary.fallbackSelection.reasoningEffort
+      }
+      return {
+        route: auxiliary.route,
+        routeSource: 'auxiliary',
+        sessionSelection: undefined,
+        configuredReasoningEffort: auxiliary.configuredEffort,
+        reasoningEffort,
+        modelMeta,
+        routeError: null,
+      }
+    }
+    const route = resolveRoute(ctx, conf.provider, conf.model)
+    const modelMeta = await metaOf(route)
+    return {
+      route,
+      routeSource: 'config',
+      sessionSelection: undefined,
+      configuredReasoningEffort: conf.reasoningEffort,
+      reasoningEffort: resolveReasoningEffort(modelMeta, conf.reasoningEffort),
+      modelMeta,
+      routeError: null,
+    }
+  }
+
+  /**
+   * /status 的 `auxiliary` 字段：宿主是否有 `auxiliaryModel` 服务（`available`），以及当前 DSH 辅助模型配置
+   * （`mode` / `configuredModel` / `configuredEffort`）与 automatic 的解析预览（`resolved`）。
+   * 复用本次 /status 已拉取的 providers 目录（provider 拉取失败记 null），不额外联系 provider。
+   * 预览优先调用宿主 `previewAutomatic(catalog)`；宿主没有该方法时按内置 AUXILIARY_CANDIDATES 本地匹配。
+   * 设置页当前只用 `available` 决定是否提供「跟随辅助」；`mode` / `configuredModel` / `configuredEffort` / `resolved`
+   * 保留给接口消费者与测试，页面不展示。
+   * @param {ReadonlyMap<string, readonly { id: string }[] | null>} catalog - provider id → 模型列表（拉取失败为 null）。
+   */
+  function auxiliaryStatus(catalog) {
+    const service = ctx.get('auxiliaryModel')
+    if (service === undefined || service === null) return { available: false }
+    const auxiliary = readAuxiliaryConfig(ctx)
+    if (!auxiliary.ok) {
+      return {
+        available: true,
+        mode: null,
+        configuredModel: null,
+        configuredEffort: null,
+        resolved: null,
+      }
+    }
+    const configuredModel = auxiliary.model
+    let resolved
+    if (typeof configuredModel === 'object') {
+      resolved = { provider: configuredModel.provider, model: configuredModel.model }
+    } else if (typeof service.previewAutomatic === 'function') {
+      try {
+        resolved = service.previewAutomatic(catalog)
+      } catch {
+        resolved = null
+      }
+    } else {
+      resolved = previewAutomaticLocally(AUXILIARY_CANDIDATES, catalog)
+    }
+    return {
+      available: true,
+      mode: typeof configuredModel === 'object' ? 'fixed' : 'automatic',
+      configuredModel,
+      configuredEffort: auxiliary.reasoningEffort,
+      /** `{ provider, model }`（已解析出的辅助模型）/ 'primary'（自动模式全部未命中，回退会话模型）/ null（有 provider 目录拉取失败，暂无法判定）。 */
+      resolved: resolved ?? null,
+    }
   }
 
   function resolveEffectiveStyle(conf, { warn = false } = {}) {
@@ -801,6 +1179,7 @@ export function apply(ctx, config) {
     configuredReasoningEffort,
     modelMeta,
     sessionSelection,
+    routeSource,
     routeMs,
     timeoutMs,
     materialText,
@@ -836,8 +1215,11 @@ export function apply(ctx, config) {
       temperature: conf.temperature,
       // 辅助调用分类
       purpose: CALL_PURPOSE,
-      /** 路由来源：session（跟随会话选择）/ config（回落到固定配置）。 */
-      routeSource: sessionSelection !== undefined ? 'session' : 'config',
+      /**
+       * 路由来源（配置的来源模式）：session（跟随会话选择）/ config（固定模型）/ auxiliary（跟随 DSH 辅助模型，
+       * 含 automatic 未命中回落与旧宿主无服务时的回退——排查时据此看出处于跟随辅助模式，实际路由看 provider/model）。
+       */
+      routeSource: routeSource ?? (sessionSelection !== undefined ? 'session' : 'config'),
       // 发给模型的用户消息全文（不截断）
       material: materialText,
       systemPrompt,
@@ -924,13 +1306,42 @@ export function apply(ctx, config) {
     const conf = currentConfig(config)
     const effectiveStyle = resolveEffectiveStyle(conf)
     const effectiveLang = outputLanguageOf(conf.outputLanguage, sessionUiLanguages.get(sessionId))
-    const sessionSelection = conf.followSessionModel ? task.sessionSelection : undefined
-    const route = sessionSelection !== undefined
-      ? { provider: sessionSelection.provider, model: sessionSelection.model }
-      : resolveRoute(ctx, conf.provider, conf.model)
-    const configuredReasoningEffort = sessionSelection !== undefined
-      ? (sessionSelection.reasoningEffort ?? null)
-      : conf.reasoningEffort
+    // 同步路径不做异步目录查询（不等待 provider），只记「此刻会用的路由」：
+    // - session：入队时快照的会话模型，无则固定模型；
+    // - fixed：固定模型；
+    // - auxiliary：只认 DSH 配置里的固定 { provider, model }；automatic 或旧宿主无服务时回落会话模型，
+    //   再回落固定模型。routeSource 一律记 auxiliary——排查时能看出取消发生在跟随辅助模式下。
+    const snapshot = { route: null, routeSource: 'config', sessionSelection: undefined, configuredReasoningEffort: conf.reasoningEffort }
+    const selection = task.sessionSelection
+    const sessionRoute = selection !== undefined ? { provider: selection.provider, model: selection.model } : null
+    const sessionEffort = selection !== undefined ? (selection.reasoningEffort ?? null) : conf.reasoningEffort
+    const fixedRoute = () => resolveRoute(ctx, conf.provider, conf.model)
+    if (conf.modelSource === 'session') {
+      // 会话还没记录过选择、回落到固定配置时仍记 config（与 resolveGenerationRoute 的契约一致）
+      snapshot.routeSource = selection !== undefined ? 'session' : 'config'
+      snapshot.sessionSelection = selection
+      snapshot.route = sessionRoute ?? fixedRoute()
+      snapshot.configuredReasoningEffort = sessionEffort
+    } else if (conf.modelSource === 'auxiliary') {
+      snapshot.routeSource = 'auxiliary'
+      const service = ctx.get('auxiliaryModel')
+      // 旧宿主无服务时不读取 auxiliary-model 设置（与异步路径口径一致）：直接回落，等级记 null
+      const auxiliary = service === undefined || service === null ? null : readAuxiliaryConfig(ctx)
+      if (auxiliary !== null && !auxiliary.ok) {
+        snapshot.route = null
+        snapshot.configuredReasoningEffort = null
+      } else if (auxiliary !== null && typeof auxiliary.model === 'object') {
+        snapshot.route = { provider: auxiliary.model.provider, model: auxiliary.model.model }
+        snapshot.configuredReasoningEffort = auxiliary.reasoningEffort
+      } else {
+        // automatic 或旧宿主无服务：回落会话模型，再回落固定模型。configuredReasoningEffort 与运行时口径一致——
+        // 记 DSH 辅助模型配置的等级（未指定或无服务为 null），不记回落模型的等级
+        snapshot.route = sessionRoute ?? fixedRoute()
+        snapshot.configuredReasoningEffort = auxiliary?.reasoningEffort ?? null
+      }
+    } else {
+      snapshot.route = fixedRoute()
+    }
     const trace = createBaseTrace({
       sessionId,
       material: task.material,
@@ -938,11 +1349,12 @@ export function apply(ctx, config) {
       conf,
       effectiveStyle,
       effectiveLang,
-      route,
+      route: snapshot.route,
       reasoningEffort: undefined,
-      configuredReasoningEffort,
+      configuredReasoningEffort: snapshot.configuredReasoningEffort,
       modelMeta: null,
-      sessionSelection,
+      sessionSelection: snapshot.sessionSelection,
+      routeSource: snapshot.routeSource,
       routeMs: null,
       timeoutMs: generationTimeoutMs(conf),
       materialText: '',
@@ -1108,20 +1520,10 @@ export function apply(ctx, config) {
       clearTimeout(timer)
     }
     // 跟随会话：使用入队时刻快照的模型选择，避免后续轮次切模型污染排在前面的旧轮次；
-    // 会话还没记录过选择时才回落到配置的 provider/model。
-    const sessionSelection = conf.followSessionModel ? task.sessionSelection : undefined
-    const route = sessionSelection !== undefined
-      ? { provider: sessionSelection.provider, model: sessionSelection.model }
-      : resolveRoute(ctx, conf.provider, conf.model)
-    // 生成与诊断字段复用同一份模型元数据。
-    const modelMeta = route !== null && typeof route.model === 'string' && route.model !== ''
-      ? await modelMetaOf(route.provider, route.model)
-      : null
-    const reasoningEffort = sessionSelection?.reasoningEffort
-      ?? resolveReasoningEffort(modelMeta, conf.reasoningEffort)
-    const configuredReasoningEffort = sessionSelection !== undefined
-      ? (sessionSelection.reasoningEffort ?? null)
-      : conf.reasoningEffort
+    // 会话还没记录过选择时才回落到配置的 provider/model。固定模型与跟随 DSH 辅助模型见 resolveGenerationRoute。
+    const {
+      route, routeSource, sessionSelection, configuredReasoningEffort, reasoningEffort, modelMeta, routeError,
+    } = await resolveGenerationRoute(conf, task.sessionSelection, isCancelled, controller.signal)
     /** 路由与思考等级解析完成的时刻（相对发起时刻）：之后的耗时都算模型的。 */
     const routeMs = Date.now() - startedAt
     const effectiveStyle = resolveEffectiveStyle(conf, { warn: true })
@@ -1179,6 +1581,7 @@ export function apply(ctx, config) {
       configuredReasoningEffort,
       modelMeta,
       sessionSelection,
+      routeSource,
       routeMs,
       timeoutMs,
       materialText,
@@ -1196,6 +1599,9 @@ export function apply(ctx, config) {
       let source = 'fallback'
       if (isCancelled()) {
         recordCancellation()
+      } else if (timedOut) {
+        trace.outcome = 'timeout'
+        trace.error = `generation exceeded ${timeoutMs} ms`
       } else if (route !== null) {
         try {
           const result = await collectStreamResult(ctx.llm.stream({
@@ -1274,6 +1680,10 @@ export function apply(ctx, config) {
           trace.error = describeError(error).message
           ctx.logger.warn(`${PLUGIN_TAG}: generation failed (%s): %s`, describeError(error).name, trace.error)
         }
+      } else if (routeError !== null) {
+        trace.outcome = 'error'
+        trace.failure = { code: 'auxiliary-config-error', message: routeError }
+        trace.error = withFailure('failed to read auxiliary-model setting', trace.failure)
       } else {
         trace.outcome = 'no-provider'
         trace.source = 'no-provider'
@@ -1282,7 +1692,7 @@ export function apply(ctx, config) {
       if (isCancelled() || trace.failure?.code === 'session-disposed') return
       if (text === '' && conf.fallback) {
         text = fallbackQuip(effectiveStyle, effectiveLang, conf.customFallbacks)
-        source = route === null ? 'no-provider' : 'fallback'
+        source = trace.outcome === 'no-provider' ? 'no-provider' : 'fallback'
       }
       if (text !== '') {
         // 只限制异常长的展示文本；rawText 保留完整模型输出。
@@ -1859,6 +2269,12 @@ export function apply(ctx, config) {
         if (reqUiLanguage === 'zh' || reqUiLanguage === 'en') lastClientUiLanguage = reqUiLanguage
         const conf = currentConfig(config)
         const providers = []
+        /**
+         * 本次 /status 拉取的 provider 目录（provider id → 模型 id 列表；拉取失败为 null），
+         * 供下方 auxiliary.automatic 预览复用，不再为预览额外请求 provider。
+         * 注意区分「拉取失败」（null，预览无法判定）与「空目录」（[]，该候选不命中）。
+         */
+        const catalog = new Map()
         for (const id of providerIds(ctx)) {
           const entry = { id, models: [] }
           try {
@@ -1866,6 +2282,7 @@ export function apply(ctx, config) {
             const ids = (Array.isArray(models) ? models : [])
               .map((item) => (item && typeof item === 'object' ? { id: item.id ?? item.model ?? item.name, name: item.name } : { id: item, name: undefined }))
               .filter((item) => typeof item.id === 'string' && item.id !== '')
+            catalog.set(id, ids.map(({ id: modelId }) => ({ id: modelId })))
             // 每个模型附带可选思考等级（设置卡下拉用）；单个模型查不到不影响其他
             entry.models = await Promise.all(ids.map(async ({ id: modelId, name }) => {
               const meta = await modelMetaOf(id, modelId)
@@ -1876,7 +2293,10 @@ export function apply(ctx, config) {
                 defaultEffort: meta?.defaultEffort,
               }
             }))
-          } catch { /* 单个 provider 失败不拖垮整个目录 */ }
+          } catch {
+            // 单个 provider 失败不拖垮整个目录；目录里记 null，辅助模型预览据此报「暂无法解析」而不是误判为未命中
+            catalog.set(id, null)
+          }
           providers.push(entry)
         }
         const dataDir = generationStore.directory()
@@ -1924,6 +2344,8 @@ export function apply(ctx, config) {
         sendJson(res, 200, {
           config: conf,
           providers,
+          // 宿主是否支持 DSH 辅助模型，以及当前辅助模型配置与 automatic 的解析预览（设置页「跟随辅助」用）
+          auxiliary: auxiliaryStatus(catalog),
           styles: STYLE_IDS.concat([CUSTOM_STYLE_ID]),
           outputLanguages: OUTPUT_LANGUAGES,
           autoLanguage,

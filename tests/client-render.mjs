@@ -161,10 +161,12 @@ let outputRulesAutoByLangMock = {
 let stylePromptTemplatesByLangMock = null
 let outputRuleTemplatesByLangMock = null
 let outputRuleTemplatesAutoByLangMock = null
+// /status 的 auxiliary：宿主对 DSH 辅助模型的支持与解析结果（设置页只用 available）；undefined = 响应不带该字段（旧版 host）
+let auxiliaryMock = undefined
 // /status 的 defaults：host 从 schema 现算的全量默认值，「恢复默认」按钮的数据来源；
 // 整体置 null 可模拟旧版 host（响应不带该字段），用完恢复
 let defaultsMock = {
-  enabled: true, style: 'bigfish', outputLanguage: 'auto', customPrompt: '', customFallbacks: '', followSessionModel: true,
+  enabled: true, style: 'bigfish', outputLanguage: 'auto', customPrompt: '', customFallbacks: '', modelSource: 'session', followSessionModel: true,
   provider: 'auto', model: 'auto', reasoningEffort: 'auto',
   maxChars: 64, temperature: 1.2, timeoutSeconds: 120,
   includeInterrupted: false, includeReasoning: true, includeRecentContext: false, redact: true,
@@ -211,6 +213,8 @@ globalThis.fetch = dom.window.fetch = async (url, init) => {
         outputRuleTemplatesAutoByLang: outputRuleTemplatesAutoByLangMock,
         // 全部配置字段的默认值（旧版 host 场景由 defaultsMock = null 模拟）
         defaults: defaultsMock,
+        // 宿主对 DSH 辅助模型的支持与解析结果（旧版 host 场景由 auxiliaryMock = undefined 模拟：响应不带该字段）
+        ...(auxiliaryMock === undefined ? {} : { auxiliary: auxiliaryMock }),
         // 记录目录的真实路径：面板「打开记录文件夹」把它交给宿主
         dataDir: '/mock/quip/generations',
       }),
@@ -593,17 +597,25 @@ assert.ok(!injected.has('settings.section.icon'), 'legacy settings.section.icon 
   // 控件态：风格下拉 + 风格标签
   assert.ok(html.includes('qp-select'), 'selects rendered')
   assert.ok(html.includes('俏皮'), 'style labels rendered')
-  // 默认跟随会话模型：固定模型行不出现，模型选项也不渲染
+  // 默认跟随会话模型：固定模型行不出现，模型选项也不渲染。mock /status 没有 auxiliary 字段
+  // （旧版宿主形态）：模型来源只有「跟随会话 / 固定模型」两项，没有「跟随辅助」
   assert.ok(!html.includes('glm-5.3-flash'), 'fixed model row hidden while following the session')
-  const followToggle = container.querySelector('[role="switch"][aria-label="跟随会话模型"]')
-  assert.ok(followToggle !== null, 'follow-session toggle rendered')
-  assert.equal(followToggle.getAttribute('aria-checked'), 'true', 'follow-session defaults on')
+  const sourceSegments = container.querySelector('#qp-model-source')
+  assert.ok(sourceSegments !== null, 'model source segmented control rendered')
+  assert.equal(sourceSegments.getAttribute('role'), 'radiogroup')
+  const sourceRadios = [...sourceSegments.querySelectorAll('[role="radio"]')]
+  assert.deepEqual(sourceRadios.map((node) => node.textContent), ['跟随会话', '固定模型'], 'without the host auxiliary service only two sources are offered')
+  assert.equal(sourceRadios[0].getAttribute('aria-checked'), 'true', 'follow-session defaults on')
+  assert.equal(sourceRadios[0].tabIndex, 0, 'the checked segment is the single tab stop')
+  assert.ok(html.includes('与你在输入框上方选的保持一致'), 'the session hint is shown under the selected source')
+  assert.equal(container.querySelector('[role="switch"][aria-label="跟随会话模型"]'), null, 'the legacy follow-session toggle is gone')
 
-  // 关掉跟随：固定模型行出现，模型选项可见
-  await actFn(async () => { followToggle.dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true })) })
+  // 切到固定模型：固定模型行出现，模型选项可见
+  await actFn(async () => { sourceRadios[1].dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true })) })
   await actFn(async () => { await new Promise((resolve) => setImmediate(resolve)) })
   const afterUnfollow = container.innerHTML
-  assert.ok(afterUnfollow.includes('glm-5.3-flash'), 'model options rendered once not following')
+  assert.ok(afterUnfollow.includes('glm-5.3-flash'), 'model options rendered once a fixed model is chosen')
+  assert.equal(container.querySelector('#qp-model-source [role="radio"][aria-checked="true"]').textContent, '固定模型', 'the fixed segment is now checked')
   // auto 模型时不该出现思考等级下拉（auto 时不知道具体模型，无法定等级）
   assert.ok(container.querySelector('.qp-select--narrow') === null, 'no effort select while the model is auto')
 
@@ -1991,12 +2003,14 @@ const openGenLog = async (settings) => {
     await actFn(async () => { container.querySelector('.qp-adv-head').click() })
     assert.equal(container.querySelector('input[type="number"][aria-label="生成超时"]').value, '300', 'config non-boolean fields still fill the draft (timeout)')
     assert.equal(container.querySelector('input[type="number"][aria-label="单句长度设置"]').value, '100', 'config non-boolean fields still fill the draft (maxChars)')
-    const booleanOnLabels = ['启用大肥鱼碎碎念', '跟随会话模型', '素材带上思考过程', '素材脱敏', '失败时用兜底句']
+    const booleanOnLabels = ['启用大肥鱼碎碎念', '素材带上思考过程', '素材脱敏', '失败时用兜底句']
     for (const label of booleanOnLabels) {
       const box = container.querySelector(`[role="switch"][aria-label="${label}"]`)
       assert.ok(box !== null, `boolean checkbox rendered for ${label}`)
       assert.equal(box.getAttribute('aria-checked'), 'true', `config missing boolean fields falls back to on (${label})`)
     }
+    // config 缺 modelSource 与兼容字段 followSessionModel：模型来源按「跟随会话」推导（draftFrom 与 host 的 currentConfig 同口径）
+    assert.equal(container.querySelector('#qp-model-source [role=\"radio\"][aria-checked=\"true\"]')?.textContent, '跟随会话', 'config missing modelSource derives the session source')
     const interruptedBox = container.querySelector('[role="switch"][aria-label="中断的轮次也生成"]')
     assert.ok(interruptedBox !== null, 'includeInterrupted checkbox rendered')
     assert.equal(interruptedBox.getAttribute('aria-checked'), 'false', 'config missing boolean fields falls back to off (includeInterrupted)')
@@ -2019,6 +2033,7 @@ const openGenLog = async (settings) => {
     assert.equal(container.querySelector('[role="switch"][aria-label="素材带上轻量前情"]').getAttribute('aria-checked'), 'false', 'defaults missing boolean fields falls back to off (includeRecentContext)')
     assert.equal(container.querySelector('[role="switch"][aria-label="写入会话日志"]').getAttribute('aria-checked'), 'false', 'missing defaults keep session writing off')
     assert.equal(postBodies.length, 0, 'restore of a boolean-less defaults still sends no save request')
+    assert.equal(container.querySelector('#qp-model-source [role=\"radio\"][aria-checked=\"true\"]')?.textContent, '跟随会话', 'defaults missing modelSource also derive the session source')
   } finally {
     await actFn(async () => root.unmount())
     for (const key of Object.keys(statusConfig)) delete statusConfig[key]
@@ -2400,7 +2415,14 @@ const openGenLog = async (settings) => {
     assert.ok(container.querySelector('[data-host-disclosure="高级选项"] input[aria-label="生成超时"]'))
     assert.equal(container.querySelector('.qp-save-bar button[data-variant="primary"]').getAttribute('data-size'), 'sm')
     assert.equal(container.querySelector('.qp-save-bar button[data-variant="outline"]').textContent, '恢复默认')
-    await actFn(async () => { container.querySelector('[role="switch"][aria-label="跟随会话模型"]').dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true })) })
+    // 模型来源同样复用宿主 SegmentedControl（role=tablist、根节点不带 id）；切到「固定模型」后刷新按钮出现
+    const sourceSegments = container.querySelector('[role="tablist"][aria-label="生成模型来源"][data-host="segments"]')
+    assert.ok(sourceSegments !== null, 'the model source control also uses the host SegmentedControl')
+    assert.equal(sourceSegments.getAttribute('id'), null, 'host SegmentedControl keeps the root free of the id for the model source too')
+    const fixedTab = sourceSegments.querySelector('#qp-model-source-fixed[role="tab"]')
+    assert.equal(fixedTab.getAttribute('aria-selected'), 'false')
+    await click(fixedTab)
+    assert.equal(fixedTab.getAttribute('aria-selected'), 'true', 'the model source switches to fixed through the host segmented control')
     await settle(1)
     const reloadBtn = container.querySelector('button[aria-label="刷新模型列表"]')
     assert.ok(reloadBtn !== null, 'reload button rendered for the tooltip check')
@@ -3034,4 +3056,237 @@ const openGenLog = async (settings) => {
 
 dom.window.close()
 assert.deepEqual(unexpectedMessages, [], 'no unexpected console.error or console.warn calls')
+// ---- 跟随辅助模型：三选一分段控件、三种模式下方内容、固定行刷新同步 auxiliary、保存 payload 与恢复默认 ----
+{
+  const savedAuxiliary = auxiliaryMock
+  const savedConfig = { ...statusConfig }
+  auxiliaryMock = {
+    available: true, mode: 'automatic', configuredModel: 'automatic', configuredEffort: 'high',
+    // providers 里有展示名（WorkBuddy · Hy4 flash，等级 high 的展示名 High）：预览优先用展示名
+    resolved: { provider: 'workbuddy', model: 'hy4flash-free' },
+  }
+  statusConfig.modelSource = 'session'
+  statusConfig.followSessionModel = true
+  const container = document.createElement('div')
+  document.body.appendChild(container)
+  const root = createRoot(container)
+  const click = (node) => actFn(async () => { node.click() })
+  const radios = () => [...container.querySelectorAll('#qp-model-source [role="radio"]')]
+  const radio = (label) => radios().find((node) => node.textContent === label)
+  const save = () => [...container.querySelectorAll('button')].find((b) => b.textContent === '保存')
+  const auxRow = () => container.querySelector('.qp-aux-row')
+  const statusCalls = () => fetchCalls.filter((url) => url.includes('/status')).length
+  try {
+    await actFn(async () => { root.render(React.createElement(settingsEntry.component, {})) })
+    await settle()
+    // 三项：跟随会话 / 跟随辅助 / 固定模型；已保存的 session 高亮
+    assert.deepEqual(radios().map((node) => node.textContent), ['跟随会话', '跟随辅助', '固定模型'], 'three sources are offered when the host supports the auxiliary model')
+    assert.equal(radio('跟随会话').getAttribute('aria-checked'), 'true', 'the saved session source is checked')
+    assert.ok(container.textContent.includes('与你在输入框上方选的保持一致'), 'the session hint sits under the control')
+    assert.equal(auxRow(), null, 'no auxiliary row under the session source')
+    assert.equal(container.querySelector('select[aria-label="生成模型"]'), null, 'no fixed model row under the session source')
+
+    // 切到跟随辅助：仅展示精简说明（含 DSH 设置路径，无标题/预览/刷新按钮）；固定模型行不出现
+    await click(radio('跟随辅助'))
+    await settle(1)
+    assert.equal(radio('跟随辅助').getAttribute('aria-checked'), 'true')
+    assert.equal(auxRow().textContent, '跟随 DSH「设置 → 模型 → 辅助模型」里的默认辅助模型与推理等级，每次生成实时读取。', 'the auxiliary row shows only the concise hint')
+    assert.equal(auxRow().querySelector('button'), null, 'no refresh button rendered in the auxiliary row')
+    assert.equal(container.querySelector('select[aria-label="生成模型"]'), null, 'the fixed model row stays hidden under auxiliary')
+    assert.ok(container.querySelector('.qp-status').textContent.includes('有未保存的更改'), 'switching the source marks the draft dirty')
+
+    // 固定模型行保留刷新按钮并重新拉取 /status（顺带刷新 providers）
+    await click(radio('固定模型'))
+    await settle(1)
+    const modelRow = container.querySelector('.qp-model-row')
+    assert.ok(modelRow !== null, 'the fixed model row appears under fixed')
+    assert.ok(modelRow.textContent.includes('固定模型：使用下方选择的 provider / 模型与思考等级。'), 'the fixed model hint sits in the row')
+    assert.ok(!modelRow.textContent.includes('生成模型'), 'no redundant "生成模型" heading inside the fixed row')
+    const refresh = [...modelRow.querySelectorAll('button')].find((b) => b.textContent === '刷新')
+    assert.ok(refresh !== undefined, 'refresh button stays in the fixed model row')
+    const before = statusCalls()
+    await click(refresh)
+    await settle(2)
+    assert.equal(statusCalls(), before + 1, 'refresh re-fetches /status')
+    await click(radio('跟随辅助'))
+    await settle(1)
+
+    // 保存：payload 带 modelSource 与同步后的兼容字段；保存后草稿与已保存一致
+    await click(save())
+    await settle(2)
+    assert.equal(postBodies.at(-1).body.config.modelSource, 'auxiliary')
+    assert.equal(postBodies.at(-1).body.config.followSessionModel, false, 'the legacy field is submitted in sync with modelSource')
+    assert.equal(radio('跟随辅助').getAttribute('aria-checked'), 'true', 'the saved auxiliary source stays checked')
+    assert.ok(!container.querySelector('.qp-status').textContent.includes('有未保存的更改'), 'saving clears the dirty note')
+
+    // 切到固定模型：模型行出现、辅助预览消失；保存 payload 为 fixed
+    await click(radio('固定模型'))
+    await settle(1)
+    assert.ok(container.querySelector('select[aria-label="生成模型"]') !== null, 'the fixed model row appears under fixed')
+    assert.equal(auxRow(), null, 'the auxiliary preview disappears under fixed')
+    await click(save())
+    await settle(2)
+    assert.equal(postBodies.at(-1).body.config.modelSource, 'fixed')
+    assert.equal(postBodies.at(-1).body.config.followSessionModel, false)
+
+    // 切回跟随会话并保存：兼容字段同步为 true
+    await click(radio('跟随会话'))
+    await settle(1)
+    await click(save())
+    await settle(2)
+    assert.equal(postBodies.at(-1).body.config.modelSource, 'session')
+    assert.equal(postBodies.at(-1).body.config.followSessionModel, true)
+
+    // 恢复默认：来源回到 defaults.modelSource（session），只重置草稿不发请求
+    await click(radio('固定模型'))
+    await settle(1)
+    const restore = [...container.querySelectorAll('button')].find((b) => b.textContent === '恢复默认')
+    const postsBeforeRestore = postBodies.length
+    await click(restore)
+    await settle(1)
+    assert.equal(postBodies.length, postsBeforeRestore, 'restore sends no save request')
+    assert.equal(radio('跟随会话').getAttribute('aria-checked'), 'true', 'restore defaults resets the model source from defaults.modelSource')
+  } finally {
+    auxiliaryMock = savedAuxiliary
+    for (const key of Object.keys(statusConfig)) delete statusConfig[key]
+    Object.assign(statusConfig, savedConfig)
+    nextSaveResponse = null
+    await actFn(async () => root.unmount())
+    container.remove()
+  }
+}
+
+// ---- 宿主不支持 DSH 辅助模型（auxiliary.available !== true）：隐藏第三项；已保存的 auxiliary 回退高亮跟随会话并提示 ----
+{
+  const savedAuxiliary = auxiliaryMock
+  const savedConfig = { ...statusConfig }
+  auxiliaryMock = { available: false }
+  statusConfig.modelSource = 'auxiliary'
+  statusConfig.followSessionModel = false
+  const container = document.createElement('div')
+  document.body.appendChild(container)
+  const root = createRoot(container)
+  const click = (node) => actFn(async () => { node.click() })
+  const radios = () => [...container.querySelectorAll('#qp-model-source [role="radio"]')]
+  const radio = (label) => radios().find((node) => node.textContent === label)
+  const save = () => [...container.querySelectorAll('button')].find((b) => b.textContent === '保存')
+  try {
+    await actFn(async () => { root.render(React.createElement(settingsEntry.component, {})) })
+    await settle()
+    assert.deepEqual(radios().map((node) => node.textContent), ['跟随会话', '固定模型'], 'the auxiliary option is hidden when the host has no auxiliary service')
+    // 控件 value 直传草稿值（auxiliary 不在选项中）→ 两项均不高亮；降级实现以首项作为键盘停靠点
+    assert.deepEqual(radios().map((node) => node.getAttribute('aria-checked')), ['false', 'false'], 'neither segment is highlighted while the saved source is unsupported on this host')
+    assert.equal(radio('跟随会话').tabIndex, 0, 'the fallback implementation keeps a tab stop on the first segment when none is checked')
+    const warning = container.querySelector('.qp-aux-warning')
+    assert.ok(warning !== null && warning.textContent.includes('当前宿主不支持 DSH 辅助模型'), 'an explicit notice explains the fallback')
+    assert.equal(container.querySelector('.qp-aux-row'), null, 'no auxiliary preview without host support')
+    assert.equal(container.querySelector('select[aria-label="生成模型"]'), null, 'no fixed model row while the session hint is shown as the fallback explanation')
+    assert.equal(container.querySelector('.qp-status').textContent, '', 'an untouched draft is not dirty even when its source is unsupported')
+    // 改选固定模型：提示消失；保存后 payload 为 fixed
+    await click(radio('固定模型'))
+    await settle(1)
+    assert.equal(container.querySelector('.qp-aux-warning'), null, 'the notice disappears once another source is picked')
+    assert.ok(container.querySelector('select[aria-label="生成模型"]') !== null)
+    await click(save())
+    await settle(2)
+    assert.equal(postBodies.at(-1).body.config.modelSource, 'fixed')
+    assert.equal(postBodies.at(-1).body.config.followSessionModel, false)
+    // 响应完全不带 auxiliary 字段的旧版 host 形态由上方「真渲染设置卡」覆盖（mock 默认不返回该字段）
+  } finally {
+    auxiliaryMock = savedAuxiliary
+    for (const key of Object.keys(statusConfig)) delete statusConfig[key]
+    Object.assign(statusConfig, savedConfig)
+    nextSaveResponse = null
+    await actFn(async () => root.unmount())
+    container.remove()
+  }
+}
+// ---- 宿主 SegmentedControl 点击已激活项不触发 onChange：sourceUnsupported 时点「跟随会话」必须能切走（不留交互死路） ----
+{
+  // 复刻宿主 primitives.SegmentedControl 的关键行为：onClick 只在 !active 时调用 onChange；其余 primitives 缺省（走降级实现）
+  const h = React.createElement
+  const primitivesStub = {
+    SegmentedControl({ id, value, options, onChange, label, disabled }) {
+      return h('div', { role: 'tablist', 'aria-label': label, 'data-host': 'segments' },
+        options.map((option) => {
+          const active = value === option.value
+          return h('button', {
+            key: option.value, id: `${id}-${option.value}`, type: 'button', role: 'tab',
+            'aria-selected': active, tabIndex: active ? 0 : -1, disabled,
+            onClick: () => { if (!active) onChange(option.value) },
+          }, option.label)
+        }))
+    },
+  }
+  const stubbedRequire = (id) => (id === '@deepseek-ai/dsh-client-ui-primitives' ? primitivesStub : require(id))
+  // 用同一份源码重新实例化 factory，让 primitives 的 require 命中桩（只影响这个块里的组件实例）
+  const instantiateClient = new Function('window', source)
+  const prevLoader = dom.window.__ModuleLoader__
+  let stubLoaded = null
+  dom.window.__ModuleLoader__ = { load(def) { stubLoaded = def } }
+  const savedAuxiliary = auxiliaryMock
+  const savedConfig = { ...statusConfig }
+  auxiliaryMock = { available: false }
+  statusConfig.modelSource = 'auxiliary'
+  statusConfig.followSessionModel = false
+  const container = document.createElement('div')
+  document.body.appendChild(container)
+  const root = createRoot(container)
+  const click = (node) => actFn(async () => { node.click() })
+  try {
+    instantiateClient(dom.window)
+    const stubExports = stubLoaded.factory(stubbedRequire)
+    const stubRegistered = new Map()
+    let stubSlotName = ''
+    stubExports.apply({
+      effect(setup) { const dispose = setup?.(); return () => dispose?.() },
+      on() {},
+      remote: mockCtx.remote,
+      slots: {
+        inject(name, callback) { stubSlotName = name; callback() },
+        register(options, component) { stubRegistered.set(`${stubSlotName}:${options.id ?? options.key}`, { options, component }) },
+      },
+    })
+    const stubSettings = stubRegistered.get('plugins.bundle.config:@yulaiz/dsh-quip')
+    assert.ok(stubSettings !== undefined, 'stubbed instance registers the settings slot')
+    await actFn(async () => { root.render(React.createElement(stubSettings.component, {})) })
+    await settle()
+    // sourceUnsupported 时来源控件不走宿主 SegmentedControl（value 不匹配 option 会让宿主版 selected=-1：
+    // 指示器左溢、全部 tab 失焦），改走零构建降级实现（role=radiogroup / radio，首项为键盘停靠点）
+    const sourceGroup = () => container.querySelector('#qp-model-source')
+    const radios = () => [...container.querySelectorAll('#qp-model-source [role="radio"]')]
+    assert.equal(sourceGroup()?.getAttribute('role'), 'radiogroup', 'the source control falls back to the built-in radiogroup while unsupported')
+    assert.equal(container.querySelector('[role="tablist"][aria-label="生成模型来源"]'), null, 'the host SegmentedControl is bypassed only in this state')
+    assert.deepEqual(radios().map((radio) => radio.textContent), ['跟随会话', '固定模型'], 'the auxiliary option is hidden without host support')
+    assert.deepEqual(radios().map((radio) => radio.getAttribute('aria-checked')), ['false', 'false'], 'the control value is the draft source, so neither segment is checked')
+    assert.equal(radios()[0].tabIndex, 0, 'the first segment keeps a keyboard tab stop')
+    assert.equal(radios()[1].tabIndex, -1)
+    assert.ok(container.textContent.includes('与你在输入框上方选的保持一致'), 'the session hint still renders as the fallback explanation')
+    assert.ok(container.querySelector('.qp-aux-warning') !== null, 'the unsupported-source notice still renders')
+    assert.equal(container.querySelector('.qp-status').textContent, '', 'the draft starts clean')
+    // 关键：按提示直接点「跟随会话」（降级实现无论激活与否都触发 onChange）→ 草稿切到 session、提示消失、变脏
+    await click(radios()[0])
+    await settle(1)
+    // 切到 session 后草稿已受支持：控件立即回到宿主 SegmentedControl（role=tab / aria-selected），降级实现退场
+    const hostSelected = () => container.querySelector('[role="tablist"][aria-label="生成模型来源"] [role="tab"][aria-selected="true"]')?.textContent
+    assert.equal(hostSelected(), '跟随会话', 'clicking the session segment selects it and the control switches back to the host version at once')
+    assert.equal(container.querySelector('#qp-model-source [role="radio"]'), null)
+    assert.equal(container.querySelector('.qp-aux-warning'), null, 'the notice disappears once the user follows it')
+    assert.ok(container.querySelector('.qp-status').textContent.includes('有未保存的更改'), 'the switch marks the draft dirty')
+    await click([...container.querySelectorAll('button')].find((b) => b.textContent === '保存'))
+    await settle(2)
+    assert.equal(postBodies.at(-1).body.config.modelSource, 'session', 'saving after the direct click writes session')
+    assert.equal(postBodies.at(-1).body.config.followSessionModel, true)
+    // 保存后 status.config 回填为 session：仍由宿主 SegmentedControl 承载
+    assert.equal(hostSelected(), '跟随会话', 'the host SegmentedControl stays in charge after the save')
+  } finally {
+    dom.window.__ModuleLoader__ = prevLoader
+    auxiliaryMock = savedAuxiliary
+    for (const key of Object.keys(statusConfig)) delete statusConfig[key]
+    Object.assign(statusConfig, savedConfig)
+    nextSaveResponse = null
+    await actFn(async () => root.unmount())
+    container.remove()
+  }
+}
 console.log('client jsdom render smoke: ALL OK')

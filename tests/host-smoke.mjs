@@ -18,7 +18,7 @@ import { tmpdir } from 'node:os'
 import { join, dirname } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import semver from 'semver'
-import { validateConfigPatch } from '../src/config.js'
+import { MODEL_SOURCES, currentConfig, validateConfigPatch } from '../src/config.js'
 import { NEUTRAL_FALLBACKS, NEUTRAL_FALLBACKS_EN, SKIP_SENTINEL, STYLE_IDS, buildOutputRules, buildSystemPrompt, fallbackPoolOf, isSkipSentinel } from '../src/styles.js'
 
 process.on('unhandledRejection', (err) => { throw err })
@@ -98,6 +98,8 @@ const rewindLogFixtures = new Map()
 const configEdits = []
 let localePreference = 'zh'
 let settingsDescribeThrows = false
+/** DSH 0.4 辅助模型配置行（settings.describe 里 ns 为 auxiliary-model 的 value）；undefined = 宿主没有这一行（旧版宿主）。 */
+let auxiliarySettingsValue = undefined
 let applyConfigEdits = false
 let mockConnection = {}
 
@@ -293,7 +295,10 @@ const ctx = {
       return {
         describe: () => {
           if (settingsDescribeThrows) throw new Error('settings service unavailable')
-          return [{ ns: 'locale', value: { preference: localePreference } }]
+          return [
+            { ns: 'locale', value: { preference: localePreference } },
+            ...(auxiliarySettingsValue === undefined ? [] : [{ ns: 'auxiliary-model', value: auxiliarySettingsValue }]),
+          ]
         },
       }
     }
@@ -425,7 +430,7 @@ let volatileSubagentHeader = { origin: 'subagent', delegationDepth: 1 }
 function logFixtureOf(id) {
   if (rewindLogFixtures.has(id)) return rewindLogFixtures.get(id)
   if (id === 'session-rewind-quips') return { events: rewindEvents }
-  if (id === 'session-fresh' || id.startsWith('session-regression-')) return { events: [] }
+  if (id === 'session-fresh' || id.startsWith('session-regression-') || id.startsWith('session-aux-')) return { events: [] }
   if (id === 'session-lang-auto') return { events: [], session: { origin: null, delegationDepth: 0 } }
   // 不在活会话表、但冷读能拿到有效 header 的会话：/quips 凭 header 接受其语言上报
   if (id === 'session-lang-cold-report') return { events: [], session: { origin: null, delegationDepth: 0 } }
@@ -870,13 +875,17 @@ assert.deepEqual(fakeSession.calls[0].data.usage, { inputTokens: 321, outputToke
 // defaults 的测试基准：Schema 里每个字段的 .default(...) 值（与 currentConfig
 // 的兜底值一一对应）。host 不另抄常量表，接口数据直接来自 Config({})；
 // 这里先锁死 Config({}) 的行为本身，再断言接口字段
+// modelSource 的 Schema 默认是空串（老配置只有 followSessionModel: false 时不被静默覆盖成 session），
+// /status 的 defaults 再把它规范化为 'session'（见下方 statusDefaults）。
 const schemaDefaults = {
-  enabled: true, style: 'bigfish', outputLanguage: 'auto', customPrompt: '', customFallbacks: '', followSessionModel: true,
+  enabled: true, style: 'bigfish', outputLanguage: 'auto', customPrompt: '', customFallbacks: '', modelSource: '', followSessionModel: true,
   provider: 'auto', model: 'auto', reasoningEffort: 'auto',
   maxChars: 64, temperature: 1.2, timeoutSeconds: 120,
   includeInterrupted: false, includeReasoning: true, includeRecentContext: false, redact: true,
   fallback: true, historyPerSession: 32, writeSessionLog: false,
 }
+/** /status 下发的 defaults：与 schemaDefaults 仅 modelSource 不同（规范化为 session）。 */
+const statusDefaults = { ...schemaDefaults, modelSource: 'session' }
 {
   const raw = Config({})
   assert.ok(raw !== null && typeof raw === 'object', 'Config({}) returns the per-field default object')
@@ -886,6 +895,24 @@ const schemaDefaults = {
     const got = box !== null && typeof box === 'object' && typeof box.get === 'function' ? box.get() : box
     assert.equal(got, want, `Config({}).${key} resolves to the schema default (${JSON.stringify(want)})`)
   }
+  // 配置向后兼容：老配置文件只有 followSessionModel: false、没有 modelSource——经 Schema 解析后 modelSource
+  // 必须仍是空串（不被默认值覆盖），currentConfig 再据此推导为 fixed；true 时推导为 session
+  const legacyOff = Config({ followSessionModel: false })
+  assert.equal(legacyOff.modelSource.get(), '', 'a legacy config without modelSource is not silently filled with a default')
+  assert.equal(currentConfig(legacyOff).modelSource, 'fixed', 'legacy followSessionModel: false derives modelSource fixed')
+  assert.equal(currentConfig(legacyOff).followSessionModel, false)
+  const legacyOn = Config({ followSessionModel: true })
+  assert.equal(currentConfig(legacyOn).modelSource, 'session', 'legacy followSessionModel: true derives modelSource session')
+  assert.equal(currentConfig(legacyOn).followSessionModel, true)
+  // 显式 modelSource 优先于兼容字段；非法值按兼容字段推导
+  assert.equal(currentConfig(Config({ modelSource: 'auxiliary', followSessionModel: true })).modelSource, 'auxiliary')
+  assert.equal(currentConfig(Config({ modelSource: 'auxiliary', followSessionModel: true })).followSessionModel, false, 'followSessionModel stays in sync with modelSource')
+  assert.throws(() => Config({ modelSource: 'bogus' }), 'the schema rejects a modelSource outside the enum')
+  assert.equal(currentConfig({ modelSource: 'bogus', followSessionModel: false }).modelSource, 'fixed', 'an invalid modelSource (no-schema env) falls back to the legacy field')
+  // 无 Schema 环境的普通对象配置同样推导
+  assert.equal(currentConfig({ followSessionModel: false }).modelSource, 'fixed')
+  assert.equal(currentConfig({}).modelSource, 'session')
+  assert.equal(currentConfig({ modelSource: 'auxiliary' }).followSessionModel, false)
 }
 {
   const res = makeRes()
@@ -898,10 +925,13 @@ const schemaDefaults = {
   assert.equal(body.providers[0].models[1].defaultEffort, 'max')
   assert.equal(body.config.style, 'playful')
   assert.equal(body.config.reasoningEffort, 'auto')
+  // 当前测试配置是老形态（只有 followSessionModel: false）：status 同步下发推导后的 modelSource 与同步后的兼容字段
+  assert.equal(body.config.modelSource, 'fixed', 'status config derives modelSource from the legacy field')
+  assert.equal(body.config.followSessionModel, false, 'status config keeps the legacy field in sync')
   // defaults：全部配置字段的默认值，设置卡「恢复默认」的数据来源
   // 存在性断言先行：字段缺失时让消息可见，而不是在 undefined 上抛 TypeError
   assert.ok(body.defaults !== null && typeof body.defaults === 'object', 'status carries defaults for the restore action')
-  assert.deepEqual(body.defaults, schemaDefaults, 'status defaults equal the schema defaults field by field')
+  assert.deepEqual(body.defaults, statusDefaults, 'status defaults equal the schema defaults field by field (modelSource normalized to session)')
   // stylePrompts：恰好 4 个内置风格、不含 custom，值与 generate() 的系统提示词同口径
   // 存在性断言先行：字段缺失时让消息可见，而不是在 Object.keys(undefined) 上抛 TypeError
   assert.ok(body.stylePrompts !== null && typeof body.stylePrompts === 'object', 'status carries stylePrompts')
@@ -938,7 +968,7 @@ const schemaDefaults = {
     assert.equal(body72.stylePrompts.playful, buildSystemPrompt('playful', '', { maxChars: 72 }), 'stylePrompts recompute against the new maxChars on the next request')
     assert.equal(body72.outputRules, buildOutputRules({ maxChars: 72 }), 'outputRules recomputes against the new maxChars on the next request')
     // defaults 与当前配置无关：config.maxChars 已改成 72，defaults 仍是 schema 的 64
-    assert.deepEqual(body72.defaults, schemaDefaults, 'defaults stay at the schema defaults while the config changes')
+    assert.deepEqual(body72.defaults, statusDefaults, 'defaults stay at the schema defaults while the config changes')
   }
   // 换一个字段再验一遍：timeoutSeconds 改过之后 defaults.timeoutSeconds 仍为 schema 默认
   config.timeoutSeconds = 300
@@ -4226,6 +4256,620 @@ const regressionSession = (name) => ({
   } finally {
     ctx.llm.listModels = listModels
     ctx.llm.resolveModelInfo = resolveModelInfo
+  }
+}
+
+// ---- 跟随 DSH 辅助模型（modelSource: auxiliary）：配置联动、路由与思考等级、实时生效、旧宿主降级、/status ----
+{
+  // 1. 配置兼容：枚举、双向同步与矛盾时以 modelSource 为准
+  assert.deepEqual(MODEL_SOURCES, ['session', 'auxiliary', 'fixed'])
+  const base = { followSessionModel: false }
+  assert.deepEqual(validateConfigPatch({ modelSource: 'auxiliary' }, base), { modelSource: 'auxiliary', followSessionModel: false })
+  assert.deepEqual(validateConfigPatch({ modelSource: 'session' }, base), { modelSource: 'session', followSessionModel: true })
+  assert.deepEqual(validateConfigPatch({ modelSource: 'fixed' }, base), { modelSource: 'fixed', followSessionModel: false })
+  assert.deepEqual(validateConfigPatch({ followSessionModel: true }, base), { followSessionModel: true, modelSource: 'session' }, 'the legacy field alone derives modelSource')
+  assert.deepEqual(validateConfigPatch({ followSessionModel: false }, base), { followSessionModel: false, modelSource: 'fixed' })
+  assert.deepEqual(validateConfigPatch({ modelSource: 'auxiliary', followSessionModel: true }, base), { modelSource: 'auxiliary', followSessionModel: false }, 'a conflicting pair follows modelSource')
+  assert.deepEqual(validateConfigPatch({ modelSource: 'session', followSessionModel: false }, base), { modelSource: 'session', followSessionModel: true })
+  assert.throws(() => validateConfigPatch({ modelSource: 'bogus' }, base), /^Error: modelSource must be one of: session, auxiliary, fixed$/)
+  const editsBeforeAux = configEdits.length
+  const savedAux = await postConfig({ modelSource: 'auxiliary' })
+  assert.equal(savedAux.status, 200, savedAux.body)
+  assert.equal(configEdits.at(-1).modelSource, 'auxiliary', 'POST /config writes modelSource')
+  assert.equal(configEdits.at(-1).followSessionModel, false, 'POST /config keeps the legacy field in sync with modelSource')
+  assert.equal((await postConfig({ followSessionModel: false })).status, 200)
+  assert.equal(configEdits.at(-1).modelSource, 'fixed', 'POST /config with only the legacy field writes the derived modelSource too')
+  assert.equal(configEdits.at(-1).followSessionModel, false)
+  assert.equal(configEdits.length, editsBeforeAux + 2)
+
+  // 2–5. 路由与思考等级：宿主有 auxiliaryModel 服务
+  const originalGet = ctx.get
+  const originalResolveModelInfo = ctx.llm.resolveModelInfo
+  const originalListModels = ctx.llm.listModels
+  const hadIsModelInCatalog = 'isModelInCatalog' in ctx.llm
+  const originalIsModelInCatalog = ctx.llm.isModelInCatalog
+  const originalProviders = providers
+  /** isModelInCatalog 桩（仅在宿主没有 previewAutomatic 的降级路径使用）：listed 里的 provider/model 视为在目录中；throwing 里的查询抛错。 */
+  let listed = new Set()
+  let throwing = new Set()
+  const catalogCalls = []
+  /** listModels 桩：记录每次调用；listModelsThrowing 里的 provider 抛错（模拟目录拉取失败）。 */
+  const listModelsCalls = []
+  let listModelsThrowing = new Set()
+  ctx.llm.listModels = async (id) => {
+    listModelsCalls.push(id)
+    if (listModelsThrowing.has(id)) throw new Error(`catalog down for ${id}`)
+    return originalListModels(id)
+  }
+  /**
+   * previewAutomatic 桩：记录每次收到的 catalog（验证 /status 与生成路径都复用了各自拉取的目录）。
+   * 默认直接返回 previewReturns；previewFromCatalog 为 true 时按 DSH 语义对收到的 catalog 本地判定
+   * （候选固定为内置默认顺序 deepseek-account → deepseek-official；某候选 provider 拉取失败 → null）；previewThrows 为 true 时抛错。
+   */
+  let previewReturns = 'primary'
+  let previewFromCatalog = false
+  let previewThrows = false
+  const previewCalls = []
+  const auxService = {
+    previewAutomatic(catalog) {
+      previewCalls.push(catalog)
+      if (previewThrows) throw new Error('preview down')
+      if (!previewFromCatalog) return previewReturns
+      for (const { provider, model } of [{ provider: 'deepseek-account', model: 'deepseek-flash' }, { provider: 'deepseek-official', model: 'deepseek-flash' }]) {
+        const listing = catalog.get(provider)
+        if (listing === undefined) continue
+        if (listing === null) return null
+        if (listing.some((item) => item.id === model)) return { provider, model }
+      }
+      return 'primary'
+    },
+  }
+  ctx.get = (name) => (name === 'auxiliaryModel' ? auxService : originalGet(name))
+  ctx.llm.isModelInCatalog = async (provider, model) => {
+    catalogCalls.push(`${provider}/${model}`)
+    if (throwing.has(`${provider}/${model}`)) throw new Error(`catalog down for ${provider}`)
+    return listed.has(`${provider}/${model}`)
+  }
+  ctx.llm.resolveModelInfo = async (provider, model) => ({
+    provider, id: model, name: model,
+    // 只有名字以 -efforts 结尾的模型声明思考等级（全新的模型 id，不与前面测试的元数据缓存撞键）
+    ...(model.endsWith('-efforts') ? { reasoning: { efforts: [{ id: 'low', name: 'Low' }, { id: 'high', name: 'High' }] } } : {}),
+  })
+  const sess = { id: 'session-aux-main', header: { origin: null, delegationDepth: 0 } }
+  const lastCall = () => generatedCalls.at(-1)
+  /** warnings 记的是 logger.warn 的原始参数（格式串与参数分离）：每个 needle 都要在某个参数里出现。 */
+  const warnedSince = (from, ...needles) => warnings.slice(from)
+    .some((args) => needles.every((needle) => args.some((arg) => String(arg).includes(needle))))
+  try {
+    // 2. 固定模型路由 + trace.routeSource === 'auxiliary'；DSH 显式等级且目标模型支持时传入
+    config.modelSource = 'auxiliary'
+    auxiliarySettingsValue = { model: { provider: 'aux-p', model: 'aux-fixed-efforts' }, reasoningEffort: 'high' }
+    await runTurnOn(sess, 1, '辅助固定模型轮')
+    assert.equal(lastCall().provider, 'aux-p', 'a fixed DSH auxiliary model is used as the route')
+    assert.equal(lastCall().model, 'aux-fixed-efforts')
+    assert.equal(lastCall().reasoningEffort, 'high', 'an explicit DSH effort supported by the target model is passed')
+    assert.equal(catalogCalls.length, 0, 'a fixed auxiliary model needs no catalog lookup')
+    let trace = await fullTraceOf(1, sess.id)
+    assert.equal(trace.routeSource, 'auxiliary')
+    assert.equal(trace.provider, 'aux-p')
+    assert.equal(trace.configuredReasoningEffort, 'high')
+    assert.equal(trace.reasoningEffort, 'high')
+
+    // DSH 显式等级但目标模型不支持：warn 并走默认（不传 reasoningEffort）
+    auxiliarySettingsValue = { model: { provider: 'aux-p', model: 'aux-fixed-efforts' }, reasoningEffort: 'max' }
+    const warnsBefore = warnings.length
+    await runTurnOn(sess, 2, '辅助等级不支持轮')
+    assert.equal(lastCall().model, 'aux-fixed-efforts')
+    assert.equal('reasoningEffort' in lastCall(), false, 'an unsupported DSH effort is dropped instead of rejected by the adapter')
+    assert.ok(warnings.length > warnsBefore, 'the unsupported effort is reported at warn level')
+    assert.ok(warnedSince(warnsBefore, 'auxiliary reasoning effort', 'max', 'aux-p', 'aux-fixed-efforts'), 'the warning names the rejected effort and the route')
+    trace = await fullTraceOf(2, sess.id)
+    assert.equal(trace.configuredReasoningEffort, 'max', 'the trace still records the DSH-configured effort')
+    assert.equal(trace.reasoningEffort, null)
+
+    // 模型元数据查不到：保守不传（不强行塞一个可能被 adapter 拒绝的值）
+    ctx.llm.resolveModelInfo = async () => { throw new Error('meta down') }
+    auxiliarySettingsValue = { model: { provider: 'aux-p', model: 'aux-nometa' }, reasoningEffort: 'low' }
+    const warnsBeforeMeta = warnings.length
+    await runTurnOn(sess, 3, '辅助元数据缺失轮')
+    assert.equal(lastCall().model, 'aux-nometa')
+    assert.equal('reasoningEffort' in lastCall(), false, 'without model metadata the explicit effort is not forced')
+    assert.ok(warnings.length > warnsBeforeMeta)
+    ctx.llm.resolveModelInfo = async (provider, model) => ({
+      provider, id: model, name: model,
+      ...(model.endsWith('-efforts') ? { reasoning: { efforts: [{ id: 'low', name: 'Low' }, { id: 'high', name: 'High' }] } } : {}),
+    })
+
+    // DSH 里为「默认」（空串）：不传，走模型/适配器默认；trace 记 null
+    auxiliarySettingsValue = { model: { provider: 'aux-p', model: 'aux-fixed-efforts' }, reasoningEffort: '' }
+    await runTurnOn(sess, 4, '辅助等级默认轮')
+    assert.equal('reasoningEffort' in lastCall(), false, 'the DSH default effort is not passed')
+    trace = await fullTraceOf(4, sess.id)
+    assert.equal(trace.configuredReasoningEffort, null)
+    assert.equal(trace.reasoningEffort, null)
+    // 未配置 reasoningEffort 键同样视为默认
+    auxiliarySettingsValue = { model: { provider: 'aux-p', model: 'aux-fixed-efforts' } }
+    await runTurnOn(sess, 5, '辅助等级未配置轮')
+    assert.equal('reasoningEffort' in lastCall(), false)
+
+    // 3a. automatic：宿主 previewAutomatic 判定命中（自定义候选，含 deepseek-account 之外的 provider/model）→ 直接采用。
+    //     插件只按 providerIds 拉一次目录交给宿主，不再逐候选查 isModelInCatalog（settings 里读不到 candidates，部署顺序只有宿主知道）
+    previewReturns = { provider: 'custom-p', model: 'custom-m' }
+    listModelsCalls.length = 0
+    catalogCalls.length = 0
+    previewCalls.length = 0
+    auxiliarySettingsValue = { model: 'automatic' }
+    await runTurnOn(sess, 6, '辅助自动命中轮')
+    assert.deepEqual(listModelsCalls, ['deepseek'], 'automatic fetches each registered provider catalog once for the host verdict')
+    assert.deepEqual(previewCalls.at(-1).get('deepseek'), [{ id: 'deepseek-chat' }, { id: 'deepseek-reasoner' }], 'previewAutomatic receives the freshly fetched catalog')
+    assert.equal(catalogCalls.length, 0, 'the per-candidate isModelInCatalog path is not used when the host provides previewAutomatic')
+    assert.equal(lastCall().provider, 'custom-p', 'a route verdict from the host is used as-is')
+    assert.equal(lastCall().model, 'custom-m')
+    assert.equal((await fullTraceOf(6, sess.id)).routeSource, 'auxiliary')
+
+    // 3b. 判定指向第二个候选形态：同样直接采用
+    previewReturns = { provider: 'aux-p', model: 'aux-pro' }
+    await runTurnOn(sess, 7, '辅助自动第二候选轮')
+    assert.equal(lastCall().provider, 'aux-p')
+    assert.equal(lastCall().model, 'aux-pro')
+
+    // 3c. 候选 provider 目录拉取失败 → 宿主判定 null：warn 并安全回落会话模型（其他 provider 不被拖垮）
+    emit({ type: 'model/selection', data: { provider: 'sess-p', model: 'sess-m', reasoningEffort: 'max' }, seq: 9501 }, sess)
+    providers = [...originalProviders, { id: 'deepseek-account', name: 'Account' }]
+    listModelsThrowing = new Set(['deepseek-account'])
+    previewFromCatalog = true
+    const warnsBeforeBlocked = warnings.length
+    await runTurnOn(sess, 8, '辅助自动目录失败轮')
+    assert.equal(previewCalls.at(-1).get('deepseek-account'), null, 'a failed provider catalog is handed to the host as null')
+    assert.deepEqual(previewCalls.at(-1).get('deepseek'), [{ id: 'deepseek-chat' }, { id: 'deepseek-reasoner' }], 'other providers are still delivered')
+    assert.ok(warnedSince(warnsBeforeBlocked, 'catalog fetch failed', 'deepseek-account'), 'the failed provider fetch is logged at warn level')
+    assert.ok(warnedSince(warnsBeforeBlocked, 'could not be resolved'), 'the blocked verdict is logged at warn level')
+    assert.equal(lastCall().provider, 'sess-p', 'a blocked verdict falls back to the session model')
+    assert.equal(lastCall().model, 'sess-m')
+    assert.equal((await fullTraceOf(8, sess.id)).routeSource, 'auxiliary')
+    // 目录正常但候选全部未命中 → 宿主判定 'primary'：同样回落会话模型；DSH 未指定等级时沿用会话等级；trace 仍记 auxiliary
+    listModelsThrowing = new Set()
+    await runTurnOn(sess, 9, '辅助自动全未命中轮')
+    assert.equal(lastCall().provider, 'sess-p', "a 'primary' verdict falls back to the session model")
+    assert.equal(lastCall().model, 'sess-m')
+    assert.equal(lastCall().reasoningEffort, 'max', 'the session effort is inherited on fallback when DSH leaves the effort at default')
+    trace = await fullTraceOf(9, sess.id)
+    assert.equal(trace.routeSource, 'auxiliary', 'fallback keeps routeSource auxiliary for troubleshooting')
+    assert.equal(trace.configuredReasoningEffort, null)
+    // previewAutomatic 自身抛错：warn 并视为无法判定 → 安全回落
+    previewThrows = true
+    const warnsBeforeThrows = warnings.length
+    await runTurnOn(sess, 22, '辅助判定抛错轮')
+    assert.ok(warnedSince(warnsBeforeThrows, 'previewAutomatic failed'), 'a throwing host verdict is logged at warn level')
+    assert.equal(lastCall().provider, 'sess-p', 'a throwing verdict falls back safely')
+    previewThrows = false
+    previewFromCatalog = false
+    providers = originalProviders
+    // 回落会话模型但 DSH 显式指定了等级：按目标（会话）模型的元数据判定是否支持
+    previewReturns = 'primary'
+    auxiliarySettingsValue = { model: 'automatic', reasoningEffort: 'low' }
+    await runTurnOn(sess, 10, '辅助回退显式等级轮')
+    assert.equal(lastCall().provider, 'sess-p')
+    assert.equal('reasoningEffort' in lastCall(), false, 'an explicit DSH effort unsupported by the fallback session model is dropped')
+    assert.equal((await fullTraceOf(10, sess.id)).configuredReasoningEffort, 'low')
+    auxiliarySettingsValue = { model: 'automatic' }
+
+    // 3e. 全部未命中且会话没有模型：回落固定模型（本插件 provider/model）
+    const sessNoModel = { id: 'session-aux-nomodel', header: { origin: null, delegationDepth: 0 } }
+    config.provider = 'deepseek'
+    config.model = 'deepseek-reasoner'
+    await runTurnOn(sessNoModel, 1, '辅助自动无会话模型轮')
+    assert.equal(lastCall().provider, 'deepseek', 'without a session model automatic falls back to the fixed config route')
+    assert.equal(lastCall().model, 'deepseek-reasoner')
+    assert.equal('reasoningEffort' in lastCall(), false, 'the fixed mode auto→lowest rule does not apply under auxiliary')
+    assert.equal((await fullTraceOf(1, sessNoModel.id)).routeSource, 'auxiliary')
+    config.provider = 'auto'
+    config.model = 'auto'
+
+    // 3f. 宿主判定 'primary'（DSH 原生 candidates: [] 即此结果）：不走候选、直接回落会话模型；
+    //     DSH 未指定等级时沿用会话等级，DSH 显式指定且会话模型支持时透传该等级
+    emit({ type: 'model/selection', data: { provider: 'sess-p', model: 'sess-m-efforts', reasoningEffort: 'low' }, seq: 9505 }, sess)
+    listModelsCalls.length = 0
+    previewCalls.length = 0
+    auxiliarySettingsValue = { model: 'automatic' }
+    await runTurnOn(sess, 17, '辅助空候选轮')
+    assert.equal(previewCalls.length, 1, 'an empty candidate list still goes through the host verdict')
+    assert.equal(listModelsCalls.length, 1, 'the catalog is fetched once for that verdict')
+    assert.equal(lastCall().provider, 'sess-p', "a 'primary' verdict falls straight back to the session model")
+    assert.equal(lastCall().model, 'sess-m-efforts')
+    assert.equal(lastCall().reasoningEffort, 'low', 'the session effort is inherited when DSH leaves the effort at default')
+    assert.equal((await fullTraceOf(17, sess.id)).routeSource, 'auxiliary')
+    auxiliarySettingsValue = { model: 'automatic', reasoningEffort: 'high' }
+    await runTurnOn(sess, 18, '辅助空候选显式等级轮')
+    assert.equal(lastCall().reasoningEffort, 'high', 'an explicit DSH effort supported by the fallback session model is passed through')
+    trace = await fullTraceOf(18, sess.id)
+    assert.equal(trace.configuredReasoningEffort, 'high')
+    assert.equal(trace.reasoningEffort, 'high')
+    auxiliarySettingsValue = { model: 'automatic' }
+
+    // 3g. 宿主没有 previewAutomatic（防御性降级）：按内置默认候选顺序用 isModelInCatalog 查询；单个候选抛错只 warn 并继续
+    ctx.get = (name) => (name === 'auxiliaryModel' ? {} : originalGet(name))
+    listed = new Set(['deepseek-official/deepseek-flash'])
+    throwing = new Set()
+    catalogCalls.length = 0
+    previewCalls.length = 0
+    await runTurnOn(sess, 19, '辅助降级默认候选轮')
+    assert.deepEqual(catalogCalls, ['deepseek-account/deepseek-flash', 'deepseek-official/deepseek-flash'], 'without previewAutomatic the built-in default candidate order is used')
+    assert.equal(previewCalls.length, 0)
+    assert.equal(lastCall().provider, 'deepseek-official')
+    listed = new Set()
+    throwing = new Set(['deepseek-account/deepseek-flash'])
+    catalogCalls.length = 0
+    const warnsBeforeThrow = warnings.length
+    await runTurnOn(sess, 23, '辅助降级候选抛错轮')
+    assert.deepEqual(catalogCalls, ['deepseek-account/deepseek-flash', 'deepseek-official/deepseek-flash'])
+    assert.ok(warnedSince(warnsBeforeThrow, 'catalog lookup failed', 'deepseek-account', 'deepseek-flash'), 'a throwing candidate is logged at warn level and skipped')
+    assert.equal(lastCall().provider, 'sess-p', 'the degraded path falls back to the session model when nothing is listed')
+    throwing = new Set()
+    ctx.get = (name) => (name === 'auxiliaryModel' ? auxService : originalGet(name))
+
+    // 4. 目录拉取期间被取消：短路返回——不再请求宿主判定、不查模型元数据，也不打「等级不支持」的误导性 warn
+    {
+      const sessCancel = { id: 'session-aux-cancel', header: { origin: null, delegationDepth: 0 } }
+      const { promise: gateCancel, resolve: releaseCancel } = Promise.withResolvers()
+      const listModelsBefore = ctx.llm.listModels
+      ctx.llm.listModels = async () => { await gateCancel; return [] }
+      const warnsBeforeCancel = warnings.length
+      previewCalls.length = 0
+      auxiliarySettingsValue = { model: 'automatic', reasoningEffort: 'high' }
+      emitTurnOn(sessCancel, 1, '辅助目录拉取期间取消轮')
+      await drain()
+      disposeSession(sessCancel)
+      releaseCancel()
+      await wait(120)
+      ctx.llm.listModels = listModelsBefore
+      assert.equal(previewCalls.length, 0, 'the host verdict is never requested once cancelled')
+      assert.ok(!warnedSince(warnsBeforeCancel, 'is not offered by'), 'no misleading effort warning after a cancelled catalog fetch')
+      const cancelledTrace = await fullTraceOf(1, sessCancel.id)
+      assert.equal(cancelledTrace.outcome, 'aborted')
+      assert.equal(cancelledTrace.routeSource, 'auxiliary')
+      assert.equal(cancelledTrace.configuredReasoningEffort, 'high', 'the DSH effort is still recorded on the cancelled trace')
+      assert.equal(cancelledTrace.reasoningEffort, null)
+    }
+
+    // 5. 运行期改 DSH 辅助模型配置：同一插件实例下一次生成即生效（不重装、不重启）
+    auxiliarySettingsValue = { model: { provider: 'aux-p', model: 'aux-fixed-efforts' } }
+    await runTurnOn(sess, 11, '辅助实时生效前一轮')
+    assert.equal(lastCall().model, 'aux-fixed-efforts')
+    auxiliarySettingsValue = { model: { provider: 'aux-p2', model: 'aux-switched' }, reasoningEffort: 'high' }
+    await runTurnOn(sess, 12, '辅助实时生效后一轮')
+    assert.equal(lastCall().provider, 'aux-p2', 'a DSH auxiliary config change applies to the very next generation')
+    assert.equal(lastCall().model, 'aux-switched')
+    // 宿主配置行缺失（旧版 0.4 布局没有该行）：按 automatic 处理，交给宿主判定
+    auxiliarySettingsValue = undefined
+    previewReturns = { provider: 'aux-p', model: 'aux-missing-row' }
+    previewCalls.length = 0
+    await runTurnOn(sess, 13, '辅助配置行缺失轮')
+    assert.equal(previewCalls.length, 1, 'a missing config row is treated as automatic and resolved by the host')
+    assert.equal(lastCall().provider, 'aux-p')
+    previewReturns = 'primary'
+
+    // 排队取消的同步路径（recordQueuedCancellation 不做目录查询）：先用一个阻塞轮占住会话队列，
+    // 让后面的 auxiliary 轮次停留在排队态，再用同轮 turn/start 触发回退取消它们。
+    // 固定模型记 DSH 配置的路由与等级；automatic 记回落的会话模型；routeSource 一律 auxiliary。
+    const sessQueue = { id: 'session-aux-queue', header: { origin: null, delegationDepth: 0 } }
+    const { promise: gateQueue, resolve: releaseQueue } = Promise.withResolvers()
+    const { promise: queueBlockerIn, resolve: signalQueueBlocker } = Promise.withResolvers()
+    streamOverride = (options) => {
+      if (options.sessionId !== sessQueue.id) return okStream('ok')
+      signalQueueBlocker()
+      return (async function* () {
+        await gateQueue
+        yield { type: 'finish', reason: { kind: 'stop' } }
+      })()
+    }
+    try {
+      emitTurnOn(sessQueue, 1, '辅助排队阻塞轮')
+      await queueBlockerIn
+      auxiliarySettingsValue = { model: { provider: 'aux-p', model: 'aux-fixed-efforts' }, reasoningEffort: 'high' }
+      emitTurnOn(sessQueue, 2, '辅助排队取消固定轮')
+      catalogCalls.length = 0
+      listModelsCalls.length = 0
+      previewCalls.length = 0
+      // 取消时刻实时读 DSH 配置：固定模型 → 记 DSH 的路由与等级
+      emit({ type: 'turn/start', time: Date.now(), data: { turn: 2 }, seq: 9602 }, sessQueue)
+      const cancelledFixed = await fullTraceOf(2, sessQueue.id)
+      assert.equal(cancelledFixed.outcome, 'aborted')
+      assert.equal(cancelledFixed.failure?.code, 'turn-rewound')
+      assert.equal(cancelledFixed.routeSource, 'auxiliary')
+      assert.equal(cancelledFixed.provider, 'aux-p', 'a queued cancellation under a fixed auxiliary model records the DSH route')
+      assert.equal(cancelledFixed.configuredReasoningEffort, 'high')
+      emit({ type: 'model/selection', data: { provider: 'sess-p', model: 'sess-m', reasoningEffort: 'max' }, seq: 9603 }, sessQueue)
+      auxiliarySettingsValue = { model: 'automatic' }
+      emitTurnOn(sessQueue, 3, '辅助排队取消自动轮')
+      // automatic → 同步回落会话模型（入队时快照的选择），不做目录查询
+      emit({ type: 'turn/start', time: Date.now(), data: { turn: 3 }, seq: 9604 }, sessQueue)
+      const cancelledAuto = await fullTraceOf(3, sessQueue.id)
+      assert.equal(cancelledAuto.outcome, 'aborted')
+      assert.equal(cancelledAuto.failure?.code, 'turn-rewound')
+      assert.equal(cancelledAuto.routeSource, 'auxiliary')
+      assert.equal(cancelledAuto.provider, 'sess-p', 'a queued cancellation under automatic records the session fallback route')
+      assert.equal(cancelledAuto.configuredReasoningEffort, null)
+      assert.equal(catalogCalls.length, 0, 'queued cancellations never query the catalog per candidate')
+      assert.equal(listModelsCalls.length, 0, 'queued cancellations never fetch provider catalogs')
+      assert.equal(previewCalls.length, 0, 'queued cancellations never request a host verdict')
+    } finally {
+      releaseQueue()
+      await wait(120)
+      streamOverride = null
+    }
+
+    // 7. /status 的 auxiliary 字段：有服务时实时读配置并复用本次拉取的目录
+    previewReturns = { provider: 'preview-p', model: 'preview-m' }
+    previewCalls.length = 0
+    auxiliarySettingsValue = { model: 'automatic', reasoningEffort: 'high' }
+    let statusRes = makeRes()
+    await routes.get('/api/quip/v1/status').handler({}, statusRes)
+    let auxiliary = JSON.parse(statusRes.body).auxiliary
+    assert.equal(previewCalls.length, 1, 'status delegates the automatic preview to previewAutomatic')
+    assert.deepEqual(previewCalls[0].get('deepseek'), [{ id: 'deepseek-chat' }, { id: 'deepseek-reasoner' }], 'previewAutomatic receives the catalog fetched by this very status call')
+    assert.deepEqual(auxiliary, { available: true, mode: 'automatic', configuredModel: 'automatic', configuredEffort: 'high', resolved: { provider: 'preview-p', model: 'preview-m' } })
+    previewReturns = 'primary'
+    statusRes = makeRes()
+    await routes.get('/api/quip/v1/status').handler({}, statusRes)
+    assert.equal(JSON.parse(statusRes.body).auxiliary.resolved, 'primary', "the host's 'primary' verdict is passed through")
+    previewReturns = null
+    statusRes = makeRes()
+    await routes.get('/api/quip/v1/status').handler({}, statusRes)
+    assert.equal(JSON.parse(statusRes.body).auxiliary.resolved, null, "the host's null verdict (blocked lookup) is passed through")
+    // 固定模型：不调 previewAutomatic，resolved 即配置的路由
+    previewCalls.length = 0
+    auxiliarySettingsValue = { model: { provider: 'aux-p', model: 'aux-fixed-efforts' }, reasoningEffort: '' }
+    statusRes = makeRes()
+    await routes.get('/api/quip/v1/status').handler({}, statusRes)
+    auxiliary = JSON.parse(statusRes.body).auxiliary
+    assert.equal(previewCalls.length, 0)
+    assert.deepEqual(auxiliary, { available: true, mode: 'fixed', configuredModel: { provider: 'aux-p', model: 'aux-fixed-efforts' }, configuredEffort: null, resolved: { provider: 'aux-p', model: 'aux-fixed-efforts' } })
+    // 非法配置值不静默落回 automatic：/status 报读取失败态（mode/configuredModel/configuredEffort/resolved 全 null）
+    auxiliarySettingsValue = { model: { provider: '', model: 'x' }, reasoningEffort: 42 }
+    previewReturns = 'primary'
+    statusRes = makeRes()
+    await routes.get('/api/quip/v1/status').handler({}, statusRes)
+    assert.deepEqual(JSON.parse(statusRes.body).auxiliary, { available: true, mode: null, configuredModel: null, configuredEffort: null, resolved: null })
+
+    // 7b. P1-1 回归：settings.describe() 抛错时，即使 previewAutomatic 可返回自动候选，
+    // 也不得发起模型调用；生成记录记 error + auxiliary-config-error，/status 返回全 null 状态
+    settingsDescribeThrows = true
+    previewReturns = { provider: 'leak-p', model: 'leak-m' }
+    statusRes = makeRes()
+    await routes.get('/api/quip/v1/status').handler({}, statusRes)
+    assert.deepEqual(JSON.parse(statusRes.body).auxiliary, { available: true, mode: null, configuredModel: null, configuredEffort: null, resolved: null })
+    const callsBeforeCfgErr = generatedCalls.length
+    await runTurnOn(sess, 22, '辅助配置读取抛错轮')
+    assert.equal(generatedCalls.length, callsBeforeCfgErr, 'failed auxiliary setting read must never call an automatic candidate model')
+    trace = await fullTraceOf(22, sess.id)
+    assert.equal(trace.routeSource, 'auxiliary')
+    assert.equal(trace.outcome, 'error')
+    assert.equal(trace.failure?.code, 'auxiliary-config-error')
+    assert.equal(trace.source, 'fallback', 'fallback after auxiliary config error records source fallback')
+    settingsDescribeThrows = false
+    previewReturns = 'primary'
+
+    // 7c. P1-2 回归：目录查询挂起受生成超时控制，超时后记 timeout、不发模型调用，且不阻塞同会话后续轮次
+    {
+      const sessCatalogTimeout = { id: 'session-aux-catalog-timeout', header: { origin: null, delegationDepth: 0 } }
+      const savedTimeout = process.env.QUIP_TIMEOUT_MS
+      const savedListModels = ctx.llm.listModels
+      const { promise: stuckCatalog, release: releaseStuck } = (() => {
+        const { promise, resolve } = Promise.withResolvers()
+        return { promise, release: () => resolve([]) }
+      })()
+      const { promise: firstLookupEntered, resolve: signalFirstLookup } = Promise.withResolvers()
+      let lookupCount = 0
+      process.env.QUIP_TIMEOUT_MS = '80'
+      auxiliarySettingsValue = { model: 'automatic' }
+      previewReturns = { provider: 'aux-p', model: 'aux-after-timeout' }
+      ctx.llm.listModels = async () => {
+        lookupCount += 1
+        if (lookupCount === 1) {
+          signalFirstLookup()
+          return stuckCatalog
+        }
+        return [{ id: 'aux-after-timeout' }]
+      }
+      const callsBeforeTimeout = generatedCalls.length
+      try {
+        emitTurnOn(sessCatalogTimeout, 1, '目录查询超时轮')
+        await firstLookupEntered
+        emitTurnOn(sessCatalogTimeout, 2, '超时后恢复轮')
+        await wait(350)
+        const t1 = await fullTraceOf(1, sessCatalogTimeout.id)
+        const t2 = await fullTraceOf(2, sessCatalogTimeout.id)
+        assert.ok(t1, 'timed-out catalog lookup still records a trace')
+        assert.equal(t1.outcome, 'timeout')
+        assert.equal(t1.timedOut, true)
+        assert.equal(t1.routeSource, 'auxiliary')
+        assert.ok(t2, 'the second queued turn runs after the first turn times out')
+        assert.equal(t2.outcome, 'ok')
+        assert.equal(t2.provider, 'aux-p')
+        assert.equal(t2.model, 'aux-after-timeout')
+        assert.equal(generatedCalls.length, callsBeforeTimeout + 1, 'only the second turn calls the model; the timed-out first turn does not')
+      } finally {
+        releaseStuck()
+        ctx.llm.listModels = savedListModels
+        if (savedTimeout === undefined) delete process.env.QUIP_TIMEOUT_MS
+        else process.env.QUIP_TIMEOUT_MS = savedTimeout
+        previewReturns = 'primary'
+      }
+    }
+
+    // 7d. P2-2 回归：模型元数据查询超时后释放挂起的 modelMetaCache 项，后续同模型轮次可重新查询并恢复成功
+    {
+      const sessMetaTimeout = { id: 'session-aux-meta-timeout', header: { origin: null, delegationDepth: 0 } }
+      const savedTimeout = process.env.QUIP_TIMEOUT_MS
+      const savedResolveModelInfo = ctx.llm.resolveModelInfo
+      const { promise: stuckMeta, resolve: releaseMeta } = Promise.withResolvers()
+      let metaCalls = 0
+      process.env.QUIP_TIMEOUT_MS = '80'
+      auxiliarySettingsValue = { model: { provider: 'aux-p', model: 'aux-meta-timeout' }, reasoningEffort: 'high' }
+      ctx.llm.resolveModelInfo = async (provider, model) => {
+        if (provider === 'aux-p' && model === 'aux-meta-timeout') {
+          metaCalls += 1
+          if (metaCalls === 1) return stuckMeta
+          return { reasoning: { efforts: [{ id: 'high', name: 'High' }] } }
+        }
+        return savedResolveModelInfo(provider, model)
+      }
+      try {
+        await runTurnOn(sessMetaTimeout, 1, '元数据查询超时轮')
+        const t1 = await fullTraceOf(1, sessMetaTimeout.id)
+        assert.ok(t1, 'timed-out metadata lookup still records a trace')
+        assert.equal(t1.outcome, 'timeout')
+        assert.equal(t1.timedOut, true)
+        await runTurnOn(sessMetaTimeout, 2, '元数据超时后恢复轮')
+        const t2 = await fullTraceOf(2, sessMetaTimeout.id)
+        assert.ok(t2, 'the second turn runs after metadata cache eviction')
+        assert.equal(metaCalls, 2, 'timed-out metadata entry is evicted so the next turn queries resolveModelInfo again')
+        assert.equal(t2.outcome, 'ok')
+        assert.equal(lastCall().reasoningEffort, 'high')
+      } finally {
+        releaseMeta(null)
+        ctx.llm.resolveModelInfo = savedResolveModelInfo
+        if (savedTimeout === undefined) delete process.env.QUIP_TIMEOUT_MS
+        else process.env.QUIP_TIMEOUT_MS = savedTimeout
+        auxiliarySettingsValue = undefined
+      }
+    }
+
+    // 宿主服务没有 previewAutomatic：按内置默认候选本地匹配，且区分「目录拉取失败」与「空目录」
+    ctx.get = (name) => (name === 'auxiliaryModel' ? {} : originalGet(name))
+    providers = [{ id: 'deepseek-account', name: 'Account' }, { id: 'deepseek-official', name: 'Official' }]
+    auxiliarySettingsValue = { model: 'automatic' }
+    listModelsThrowing = new Set(['deepseek-account'])
+    statusRes = makeRes()
+    await routes.get('/api/quip/v1/status').handler({}, statusRes)
+    let body = JSON.parse(statusRes.body)
+    assert.equal(body.auxiliary.resolved, null, 'a failed catalog fetch blocks the local preview instead of reading as a miss')
+    assert.deepEqual(body.providers.map((p) => p.id), ['deepseek-account', 'deepseek-official'])
+    assert.deepEqual(body.providers[0].models, [], 'a failed provider still lists no models')
+    listModelsThrowing = new Set()
+    const listModelsStub = ctx.llm.listModels
+    ctx.llm.listModels = async (id) => (id === 'deepseek-official' ? [{ id: 'deepseek-flash' }] : [])
+    statusRes = makeRes()
+    await routes.get('/api/quip/v1/status').handler({}, statusRes)
+    assert.deepEqual(JSON.parse(statusRes.body).auxiliary.resolved, { provider: 'deepseek-official', model: 'deepseek-flash' }, 'an empty catalog is a miss and the next default candidate wins')
+    ctx.llm.listModels = async () => []
+    statusRes = makeRes()
+    await routes.get('/api/quip/v1/status').handler({}, statusRes)
+    assert.equal(JSON.parse(statusRes.body).auxiliary.resolved, 'primary', 'no listed candidate resolves to primary')
+    ctx.llm.listModels = listModelsStub
+    providers = originalProviders
+
+    // 6. 旧宿主无 auxiliaryModel 服务：/status 报不可用；生成安全回落会话模型，无会话模型再回落固定模型
+    ctx.get = originalGet
+    statusRes = makeRes()
+    await routes.get('/api/quip/v1/status').handler({}, statusRes)
+    assert.deepEqual(JSON.parse(statusRes.body).auxiliary, { available: false })
+    catalogCalls.length = 0
+    listModelsCalls.length = 0
+    previewCalls.length = 0
+    await runTurnOn(sess, 16, '旧宿主辅助回退会话轮')
+    assert.equal(lastCall().provider, 'sess-p', 'without the host service auxiliary falls back to the session model')
+    assert.equal(lastCall().reasoningEffort, 'low', 'the session effort (sess-m-efforts, set in 3f) is inherited')
+    assert.equal(catalogCalls.length, 0, 'no per-candidate lookup without the host service')
+    assert.equal(listModelsCalls.length, 0, 'no catalog fetch without the host service')
+    assert.equal(previewCalls.length, 0, 'no host verdict without the host service')
+    trace = await fullTraceOf(16, sess.id)
+    assert.equal(trace.routeSource, 'auxiliary', 'the legacy-host fallback is still recorded as auxiliary mode')
+    config.provider = 'deepseek'
+    config.model = 'deepseek-chat'
+    await runTurnOn(sessNoModel, 2, '旧宿主辅助回退固定轮')
+    assert.equal(lastCall().provider, 'deepseek', 'without the host service and a session model auxiliary falls back to the fixed route')
+    assert.equal((await fullTraceOf(2, sessNoModel.id)).routeSource, 'auxiliary')
+    // 旧宿主的排队取消：同样同步回落（无会话模型 → 固定模型）
+    const sessLegacyQueue = { id: 'session-aux-legacy-queue', header: { origin: null, delegationDepth: 0 } }
+    const { promise: gateLegacy, resolve: releaseLegacy } = Promise.withResolvers()
+    const { promise: legacyBlockerIn, resolve: signalLegacyBlocker } = Promise.withResolvers()
+    streamOverride = (options) => {
+      if (options.sessionId !== sessLegacyQueue.id) return okStream('ok')
+      signalLegacyBlocker()
+      return (async function* () {
+        await gateLegacy
+        yield { type: 'finish', reason: { kind: 'stop' } }
+      })()
+    }
+    try {
+      emitTurnOn(sessLegacyQueue, 1, '旧宿主排队阻塞轮')
+      await legacyBlockerIn
+      emitTurnOn(sessLegacyQueue, 2, '旧宿主辅助排队取消轮')
+      emit({ type: 'turn/start', time: Date.now(), data: { turn: 2 }, seq: 9800 }, sessLegacyQueue)
+      const legacyCancelled = await fullTraceOf(2, sessLegacyQueue.id)
+      assert.equal(legacyCancelled.outcome, 'aborted')
+      assert.equal(legacyCancelled.routeSource, 'auxiliary')
+      assert.equal(legacyCancelled.provider, 'deepseek', 'a queued cancellation on a legacy host records the fixed fallback route')
+      assert.equal(legacyCancelled.configuredReasoningEffort, null, 'a legacy-host cancellation records no DSH effort (none exists on that host)')
+    } finally {
+      releaseLegacy()
+      await wait(120)
+      streamOverride = null
+    }
+    config.provider = 'auto'
+    config.model = 'auto'
+    // 5b. 无服务时不读取 auxiliary-model 设置：即便 settings 里塞了固定模型行与等级，仍回落会话/固定模型且等级记 null
+    auxiliarySettingsValue = { model: { provider: 'aux-p', model: 'aux-fixed-efforts' }, reasoningEffort: 'high' }
+    await runTurnOn(sess, 20, '旧宿主不读辅助设置轮')
+    assert.equal(lastCall().provider, 'sess-p', 'without the host service the auxiliary-model setting is ignored and the session model is used')
+    assert.equal(lastCall().reasoningEffort, 'low', 'the session effort (low, from the 3f selection) is inherited, not the DSH one (high)')
+    trace = await fullTraceOf(20, sess.id)
+    assert.equal(trace.routeSource, 'auxiliary')
+    assert.equal(trace.configuredReasoningEffort, null, 'no DSH effort is recorded without the host service')
+    auxiliarySettingsValue = undefined
+
+    // 3. session 模式：有会话选择记 session；无选择回落固定配置时仍记 config（既有日志契约，运行时与排队取消两条路径）
+    config.modelSource = 'session'
+    config.provider = 'deepseek'
+    config.model = 'deepseek-chat'
+    await runTurnOn(sess, 21, '会话模式有选择轮')
+    assert.equal(lastCall().provider, 'sess-p')
+    assert.equal((await fullTraceOf(21, sess.id)).routeSource, 'session', 'session mode with a selection records routeSource session')
+    await runTurnOn(sessNoModel, 4, '会话模式无选择回落轮')
+    assert.equal(lastCall().provider, 'deepseek', 'session mode without a selection falls back to the fixed config route')
+    assert.equal((await fullTraceOf(4, sessNoModel.id)).routeSource, 'config', 'session mode without a selection records routeSource config')
+    {
+      const sessSourceQueue = { id: 'session-source-queue', header: { origin: null, delegationDepth: 0 } }
+      const { promise: gateSource, resolve: releaseSource } = Promise.withResolvers()
+      const { promise: sourceBlockerIn, resolve: signalSourceBlocker } = Promise.withResolvers()
+      streamOverride = (options) => {
+        if (options.sessionId !== sessSourceQueue.id) return okStream('ok')
+        signalSourceBlocker()
+        return (async function* () {
+          await gateSource
+          yield { type: 'finish', reason: { kind: 'stop' } }
+        })()
+      }
+      try {
+        emitTurnOn(sessSourceQueue, 1, '会话模式排队阻塞轮')
+        await sourceBlockerIn
+        emitTurnOn(sessSourceQueue, 2, '会话模式排队取消轮')
+        emit({ type: 'turn/start', time: Date.now(), data: { turn: 2 }, seq: 9900 }, sessSourceQueue)
+        const sourceCancelled = await fullTraceOf(2, sessSourceQueue.id)
+        assert.equal(sourceCancelled.outcome, 'aborted')
+        assert.equal(sourceCancelled.routeSource, 'config', 'a queued session-mode cancellation without a selection records routeSource config')
+        assert.equal(sourceCancelled.provider, 'deepseek')
+      } finally {
+        releaseSource()
+        await wait(120)
+        streamOverride = null
+      }
+    }
+    config.provider = 'auto'
+    config.model = 'auto'
+  } finally {
+    ctx.get = originalGet
+    ctx.llm.resolveModelInfo = originalResolveModelInfo
+    ctx.llm.listModels = originalListModels
+    providers = originalProviders
+    if (hadIsModelInCatalog) ctx.llm.isModelInCatalog = originalIsModelInCatalog
+    else delete ctx.llm.isModelInCatalog
+    auxiliarySettingsValue = undefined
+    delete config.modelSource
+    config.provider = 'auto'
+    config.model = 'auto'
   }
 }
 
