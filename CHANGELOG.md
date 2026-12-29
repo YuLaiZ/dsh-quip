@@ -2,6 +2,20 @@
 
 本文件记录 `@yulaiz/dsh-quip`（大肥鱼碎碎念）各版本的用户可见变更，格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 
+## [0.1.6] - 2026-12-29
+
+### 新增
+- **跟随 DSH 辅助模型模式（`modelSource: "auxiliary"`）**：模型来源升级为三选一——跟随会话模型（`session`）、跟随 DSH 0.4+「设置 → 模型 → 辅助模型」（`auxiliary`，每次生成实时读取；旧版宿主无该服务时自动回退会话模型）或指定固定模型（`fixed`）；保留旧配置 `followSessionModel` 兼容并双向同步，同时优化设置页模型区域布局。
+- **新版大肥鱼图标与横幅**：更新插件图标（`icon.png`），新增设置页与双语 README 顶部横幅（`assets/quip.webp`，通过 `/api/quip/v1/banner` 提供）。
+
+### 变更
+- **设置页迁移至插件详情页配置槽位**：配置入口迁至 DSH 插件页「大肥鱼碎碎念 → 设置」标签页，并支持在切换界面语言时实时刷新设置页文案。
+- **非 `calm` 风格直接展示并持久化跳过哨兵原文**：仅 `calm` 风格在模型输出跳过哨兵时静默跳过，其余风格直接展示并按模型输出持久化原文。
+- **切换固定生成模型时自动重置思考等级**：在设置页切换生成模型时，统一将思考等级重置为 `auto`，避免残留不兼容的旧档位。
+
+### 工程
+- **自动化 npm 发布工作流**：新增基于 GitHub Release 的 npm 自动发布工作流（`.github/workflows/publish.yml`），发布前校验 tag 与 `package.json` 版本一致并启用 provenance 签名。
+
 ## [0.1.5] - 2026-12-28
 
 ### 兼容性
@@ -64,7 +78,9 @@
 - 支持跟随会话模型或指定固定模型与思考等级、自动/指定中英文输出、素材脱敏（`redact`）、近 5 条同风格去重与可选「轻量前情」（最近 3 轮摘要）。
 - 提供热更新设置页、本机分文件生成记录（`generations/`）与诊断面板，以及可选的 `plugin:dsh-quip/quip`（`v = 1`）会话日志持久化。
 
+[0.1.6]: https://github.com/YuLaiZ/dsh-quip/compare/v0.1.5...v0.1.6
 [0.1.5]: https://github.com/YuLaiZ/dsh-quip/compare/v0.1.4...v0.1.5
+[0.1.4]: https://github.com/YuLaiZ/dsh-quip/compare/v0.1.3...v0.1.4
 [0.1.3]: https://github.com/YuLaiZ/dsh-quip/compare/v0.1.2...v0.1.3
 [0.1.2]: https://github.com/YuLaiZ/dsh-quip/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/YuLaiZ/dsh-quip/compare/v0.1.0...v0.1.1
