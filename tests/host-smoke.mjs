@@ -30,10 +30,10 @@ const { version: packageVersion, engines } = JSON.parse(readFileSync(new URL('..
   const lock = JSON.parse(readFileSync(new URL('../package-lock.json', import.meta.url), 'utf8'))
   assert.equal(lock.packages[''].engines.dsh, engines.dsh, 'package-lock.json 的 engines.dsh 应与 package.json 一致')
   const supports = version => semver.satisfies(version, engines.dsh, { includePrerelease: true })
-  for (const version of ['0.2.0-rc.1', '0.2.2-rc.5', '0.2.2', '0.3.0-alpha.1', '0.3.0-rc.5', '0.3.1', '0.4.0-rc.1', '0.4.0', '0.4.1']) {
+  for (const version of ['0.2.0-rc.1', '0.2.2-rc.5', '0.2.2', '0.3.0-alpha.1', '0.3.0-rc.5', '0.3.1', '0.4.0-alpha.3', '0.4.0-rc.0', '0.4.0-rc.1', '0.4.0', '0.4.1-alpha.1', '0.4.1']) {
     assert.ok(supports(version), `应支持 DSH ${version}`)
   }
-  for (const version of ['0.2.0-rc.0', '0.4.0-alpha.3', '0.4.0-rc.0', '0.5.0-alpha.1', '0.5.0']) {
+  for (const version of ['0.2.0-rc.0', '0.5.0-alpha.1', '0.5.0']) {
     assert.ok(!supports(version), `应排除 DSH ${version}`)
   }
 }
