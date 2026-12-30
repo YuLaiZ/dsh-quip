@@ -2,6 +2,14 @@
 
 本文件记录 `@yulaiz/dsh-quip`（大肥鱼碎碎念）各版本的用户可见变更，格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 
+## [0.1.7] - 2026-12-30
+
+### 优化
+- **适配 DeepSeek Harness 超椭圆主题**：为等待态小圆点、开关控件与生成记录胶囊标签补齐 `corner-shape: round`，避免在支持超椭圆的宿主环境下端部偏方。
+
+### 兼容性
+- **简化宿主版本兼容范围**：将 `engines.dsh` 简化为连续区间 `>=0.2.0-rc.1 <0.5.0-0`（同时放行此前排除的 `0.4.0` 预发布版 alpha / rc.0），并同步中英文数据格式文档与兼容性回归测试。
+
 ## [0.1.6] - 2026-12-29
 
 ### 新增
@@ -78,6 +86,7 @@
 - 支持跟随会话模型或指定固定模型与思考等级、自动/指定中英文输出、素材脱敏（`redact`）、近 5 条同风格去重与可选「轻量前情」（最近 3 轮摘要）。
 - 提供热更新设置页、本机分文件生成记录（`generations/`）与诊断面板，以及可选的 `plugin:dsh-quip/quip`（`v = 1`）会话日志持久化。
 
+[0.1.7]: https://github.com/YuLaiZ/dsh-quip/compare/v0.1.6...v0.1.7
 [0.1.6]: https://github.com/YuLaiZ/dsh-quip/compare/v0.1.5...v0.1.6
 [0.1.5]: https://github.com/YuLaiZ/dsh-quip/compare/v0.1.4...v0.1.5
 [0.1.4]: https://github.com/YuLaiZ/dsh-quip/compare/v0.1.3...v0.1.4
